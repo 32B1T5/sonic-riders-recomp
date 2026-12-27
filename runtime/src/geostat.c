@@ -26,7 +26,7 @@ static const char* const k_class[NCLASS] = {"new", "same, again in this step", "
 int g_geostat;
 static int g_win = -1;
 static Entry* g_tab;
-static uint32_t g_line[LINES], g_page[PAGES], g_seq = 1, g_frame, g_steps, g_full;
+static uint32_t *g_line, *g_page, g_seq = 1, g_frame, g_steps, g_full;
 static Sum g_sum[2][NCLASS];           /* [display list][class] */
 static Sum g_det[2][2][2];             /* [lines, 4 KB pages][changed][notice] */
 static Sum g_part[GEO_PARTS];          /* changed draws: which part of the vertex */
@@ -39,7 +39,9 @@ void geostat_init(void) {
     g_geostat = e && atoi(e) != 0;
     if (!g_geostat) return;
     g_tab = calloc(SLOTS, sizeof *g_tab);
-    if (!g_tab) rt_fatal("out of memory (SR_GEOSTAT)");
+    g_line = calloc(LINES, sizeof *g_line);
+    g_page = calloc(PAGES, sizeof *g_page);
+    if (!g_tab || !g_line || !g_page) rt_fatal("out of memory (SR_GEOSTAT)");
     rt_log("[geostat] on");
 }
 
