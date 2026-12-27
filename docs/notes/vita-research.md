@@ -396,8 +396,29 @@ GPU 222 / xbar 166**, no overclock. The game loads from the user's ISO and both 
 - Near the first Vita's numbers at 500 MHz (35-39 ms and 32-38 ms mean, GP 51-65 ms). Not a like-for-like comparison:
   other clock, other compiler snapshot, one run against a +-10 % noise.
 - GP windows: the `[perf]` lines of the race with over 20,000 vertices per frame (6 in 1P, 7 in 2P).
-- Still to do for stage 2: three runs at CPU 500, and the RAM hash of the det route against the PC (11,306 steps
-  recorded on PC).
+
+**Baseline at CPU 500 / bus 222 / GPU 222 / xbar 166 (three runs, same day; Wi-Fi Turbo plugin installed since the run
+above)** [confirmed]. Game ms per step (mean) and GP thread ms per drawn frame (busy race windows):
+
+| Run | 1P game | 2P game | 1P GP | 2P GP |
+| --- | --- | --- | --- | --- |
+| 1 | 35.2 | 32.6 | 46.0 | 35.2 |
+| 2 | 37.1 | 31.1 | 47.5 | 34.1 |
+| 3 | 34.5 | 31.9 | 44.8 | 36.1 |
+| mean | **35.6** | **31.9** | **46.1** | **35.1** |
+
+- 500 MHz is refused to a plain app (`scePowerSetArmClockFrequency` 0x802B0000): PSVshell must hold it (profile saved
+  for the probe). These runs still had the FPU setting below; speed after that fix is not measured.
+
+**RAM compared with the PC (det route)** [confirmed: 1,131 of 1,131 compared steps identical, every 10th of 11,306]. Two
+things had to be fixed first:
+- `SR_DETCLOCK`'s host-clock backstop fired on the slow console (step 347): use `SR_DETSTRICT=1`.
+- **The Vita starts threads with FPSCR 0x03000000 (flush denormals to zero, default NaN).** The game copies integers
+  through paired-single registers; a small integer is a denormal single there and came out 0 (80BBFE64: 0x429C on PC,
+  0 on the Vita; also ~1e-22 residues next to the camera, 81A0611C). `fpu_ieee()` in platform_vita.c clears both bits
+  in every runtime thread; after it, no step differs. A new thread on the Vita must go through `rt_thread_start`.
+- Rerun: `SR_PERFTEST=1 SR_DETCLOCK=1 SR_DETSTRICT=1 SR_FRAMERATE=0 SR_RAMHASH=11500 SR_RAMHASH_EVERY=10` (~16 min on the
+  Vita), then compare the `[hash]` lines with a PC log.
 
 ## Sources (read 2026-11-03)
 

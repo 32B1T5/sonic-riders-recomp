@@ -595,3 +595,11 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - The `vita` branch no longer linked (main.c called the desktop-only platform_bug_report): fixed.
 - **Tested (hardware, CPU 444 / GPU 222, one run):** boots, loads the ISO, finishes both demo races: 39.1 / 37.4 ms game
   time per step. Table: docs/notes/vita-research.md. Not done: 500 MHz runs, RAM hash against the PC.
+
+## 2026-12-27 (evening): Vita stage 2 done: 500 MHz baseline and RAM identical to the PC
+
+- **Tested (hardware, CPU 500 / GPU 222, three runs):** game 35.6 / 31.9 ms per step (1P / 2P), GP thread 46 / 35 ms.
+- **RAM hash against the PC:** differed from step 347 (host-clock backstop on a slow machine; new `SR_DETSTRICT=1`), then
+  in one or two words from step 3950. RAM dumps showed an integer turned into 0: the Vita's threads start with the FPU
+  flushing denormals to zero. Fixed in platform_vita.c; 1,131 of 1,131 compared steps now match [confirmed].
+- New: test queue `env.<n>.txt`, `SR_RAMHASH_EVERY`. Unproven: speed after the FPU fix, anything outside the two demo races.

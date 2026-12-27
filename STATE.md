@@ -93,10 +93,10 @@ PS4/PS5 on hold; iOS paused by the user.
 
 - Stage 1, how much geometry repeats: **done on PC 2026-12-27** (notes/vita-research.md, `SR_GEOSTAT=1`). ~90 % of the
   vertices could come from a cache; dcbf/dcbst/dcbi + DMA announced every change in the two demo races.
-- Stage 2, repeat the author's no-picture speed test on the fork owner's Vita (PCH-1101, 3.65): **in progress**. First
-  run at CPU 444: 39.1 ms (1P) / 37.4 ms (2P) game time per step, both races finish. Left: three runs at CPU 500 /
-  GPU 222 and the RAM hash against the PC.
-- Stage 3, vertex cache + compact vertices, checked on PC: not started. Renderer only after it is measured on a Vita.
+- Stage 2, the author's no-picture speed test on the fork owner's Vita (PCH-1101, 3.65): **done 2026-12-27**. CPU 500 /
+  GPU 222, mean of three runs: game 35.6 ms (1P) / 31.9 ms (2P) per step, GP thread 46 / 35 ms per drawn frame. RAM
+  identical to the PC in every compared step of the det route (after the FPU fix; its speed effect is not measured).
+- Stage 3, vertex cache + compact vertices, checked on PC: **next** (waits for the user). Renderer only after it is measured on a Vita.
 
 ## Online play (not worked on 2026-11-07; after the release)
 

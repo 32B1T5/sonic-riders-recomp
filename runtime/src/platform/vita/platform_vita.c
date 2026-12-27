@@ -284,7 +284,18 @@ void platform_local_time(int* year, int* month, int* day, int* hour, int* minute
 static struct { SceUID tid; void* fn; } g_threads[MAX_THREADS];
 static _Atomic int g_nthreads;
 typedef struct { int (*fn)(void*); void* arg; } Start;
+/* The Vita starts threads with the FPU set to flush denormals to zero (FPSCR FZ, bit 24; DN, bit 25). The
+ * game copies integers through paired-single registers, where a small integer is a denormal and came out 0
+ * (found with SR_RAMHASH against the PC, 2026-12-27) */
+static void fpu_ieee(void) {
+    unsigned f = __builtin_arm_get_fpscr();
+    __builtin_arm_set_fpscr(f & ~(3u << 24));
+    static atomic_int logged;
+    if (!atomic_exchange(&logged, 1)) rt_log("[vita] FPSCR was %08X, now %08X", f, (unsigned)__builtin_arm_get_fpscr());
+}
+
 static void* trampoline(void* p) {
+    fpu_ieee();
     Start s = *(Start*)p;
     free(p);
     int i = atomic_fetch_add(&g_nthreads, 1);
