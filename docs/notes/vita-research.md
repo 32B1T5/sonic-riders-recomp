@@ -410,6 +410,31 @@ full `GxVertex`, so there the compact draws are expanded again at the end of the
 - Left for the Vita: compact draws carry no indices (the primitive type and count say them); the renderer (stage 5) needs
   one shared index table per primitive type. Not covered: other tracks, story mode, 3-4 players, videos, `SR_REPLAY`.
 
+## Extra round: texture lookups (2026-12-27, PCH-1101) [confirmed, three runs each]
+
+`SR_GPPROF=1` samples what the GP thread is doing every 1 ms (parts: gx.h `GPP_*`). 1P race, % of its busy time: finding the kept
+vertices 18, parsing 14, texture hash 14, texture lookup 11, push 7, palette hash 7, draw setup 5, state 5, converting 5. Only
+~260-360 of the ~4,460 draws per frame follow a state change. So (`SR_TEXKEEP=0` = as before):
+
+- a draw with no BP write since the last one takes that draw's textures;
+- with kept vertices on, a texture is sampled again only when a page of it was reported changed since. The full hash every 16th
+  frame stays, so a write nobody reported is still found, as late as before.
+
+Same build, runs alternated, `SR_PERFTEST=1`, CPU 500 / bus 222 / GPU 222 / xbar 166, no renderer:
+
+| Mean of three runs (each run) | New | `SR_TEXKEEP=0` | Difference |
+| --- | --- | --- | --- |
+| 1P GP thread, ms per drawn frame (busy windows) | **22.8** (22.8, 22.4, 23.1) | 32.6 (32.0, 33.4, 32.4) | -30 % |
+| 2P GP thread | **19.0** (18.4, 19.1, 19.4) | 27.7 (28.3, 27.3, 27.4) | -31 % |
+| 1P game, ms per step | 33.5 (34.0, 32.1, 34.4) | 33.4 (32.3, 34.3, 33.8) | none proven |
+| 2P game | 31.0 (29.5, 30.9, 32.5) | 32.2 (32.6, 32.8, 31.1) | none proven |
+
+- The plan's gate (33 ms) is met in both races, also by the slowest single window (28.7 ms). Before stage 3: 47.9 / 37.8 ms.
+- **The race itself is not faster**: ~29 of 60 steps/s, 11-12 fps in both columns. The game thread (~33 ms per step) is the limit now.
+- PC: 0 mismatches in ~35 M draws and ~760,000 textures (`SR_DECODECHECK=1`; demo races, attract mode), 124 captures
+  identical (74 demo races against the build before stage 3, 50 menus and race with `SR_TEXKEEP=0/1`). Not covered: videos, story mode, 3-4 players.
+- Largest parts left: finding kept vertices per strip, and parsing (strips average 8 vertices).
+
 ## What the kept vertices gain on the Vita (stage 4, 2026-12-27, PCH-1101) [confirmed, three runs each]
 
 Same build, runs alternated `SR_VCACHE=1` / `0`, `SR_PERFTEST=1`, CPU 500 / bus 222 / GPU 222 / xbar 166, no renderer.
@@ -423,7 +448,7 @@ Same build, runs alternated `SR_VCACHE=1` / `0`, `SR_PERFTEST=1`, CPU 500 / bus 
 
 - The plan's gate is 33 ms: 1P misses it by 1.6 ms (single windows reach 42 ms), 2P meets it.
 - What is left goes with the number of draws, not vertices: ~7.6 us per draw (10.6 before), ~4,460 draws per 1P frame.
-  Not split further yet: candidates are texture lookups, state snapshots and FIFO parsing (`SR_GX_TIMERS=1` separates them).
+  Split in the extra round above.
 - Listing the ~27,000 cache flushes per step costs the game thread nothing measurable.
 - "As before" is slower than the stage 2 runs (GP 46.1 / 35.1 ms, no overlap between the two sets): +4 % in 1P, +8 % in 2P. Between
   them came the FPU fix (denormals are kept) and the stage 3 code; which one costs it is not measured [uncertain].

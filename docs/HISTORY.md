@@ -618,3 +618,13 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   27.3 ms per drawn frame), game step unchanged [confirmed]. 1P is 1.6 ms over the plan's 33 ms.
 - The test queue takes `env.1.txt` to `env.99.txt`. A power cut stopped the PC in the last run; the Vita finished it alone.
 - Unproven: where the remaining ~7.6 us per draw go; anything with a picture.
+
+## 2026-12-27 (night): Vita extra round: texture lookups
+
+- **Found with** a sampler of the GP thread (`SR_GPPROF=1`): a third of its time was looking up and hashing textures, repeated for
+  every strip of an unchanged state.
+- **Fix:** the last draw's textures are reused until a BP write or a new frame; texture bytes are sampled only after a change
+  notice, with the full hash every 16th frame kept as a net. `SR_TEXKEEP=0` turns it off.
+- **Tested (hardware, CPU 500 / GPU 222, three runs each way):** GP thread 1P 32.6 -> 22.8 ms, 2P 27.7 -> 19.0 ms per drawn frame
+  [confirmed]; game step and fps unchanged. PC: 0 mismatches, 124 captures identical.
+- Unproven: videos, story mode, 3-4 players; anything with a picture on the Vita.

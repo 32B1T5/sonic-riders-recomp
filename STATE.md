@@ -99,8 +99,10 @@ PS4/PS5 on hold; iOS paused by the user.
 - Stage 3, kept vertices + compact vertex (gx_vcache.c): **done on PC 2026-12-27**, ~89 % of the vertices reused, data, guest
   RAM and pictures identical to before (notes/vita-research.md). Speed not measured.
 - Stage 4, gain measured on the Vita: **done 2026-12-27**, CPU 500 / GPU 222, three runs each: GP thread 1P 47.9 -> 34.6 ms, 2P
-  37.8 -> 27.3 ms per drawn frame; game step unchanged (~34 / 31 ms). Gate of 33 ms missed by 1.6 ms in 1P: the plan asks for
-  one more round on the biggest cost left (~7.6 us per draw), then the user decides about the renderer. Waits for the user.
+  37.8 -> 27.3 ms per drawn frame; game step unchanged (~34 / 31 ms). Extra round on texture lookups,
+  same day: 1P **22.8 ms**, 2P **19.0 ms** (gate of 33 ms met). The race is not faster: the game thread (~33 ms per step, 16.7 needed)
+  is the limit.
+- Stage 5 (first picture, GXM renderer), **next**: not started, waits for the user's decision.
 
 ## Online play (not worked on 2026-11-07; after the release)
 
