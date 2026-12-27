@@ -4,7 +4,7 @@
  * Files (ux0:data/sonicriders/):
  *   *.iso               the user's own disc image (GXEE8P, the first .iso/.gcm found)
  *   env.txt             KEY=VALUE lines (SR_PERFTEST=1, SR_VITA_CPU=444, ...), there being no environment
- *   env.1.txt .. 9      a queue of test runs without a PC: each start takes the first one whose log
+ *   env.1.txt .. 99     a queue of test runs without a PC: each start takes the first one whose log
  *                       (sonicriders.<n>.log) is not there yet, then env.txt once all are done
  *   saves/card_a.raw    memory card in slot A
  *   sonicriders.log     log of the last session (the previous one: sonicriders.prev.log)
@@ -198,7 +198,7 @@ void platform_init(void) {
     mkdir(BASE_DIR "/saves", 0777);
     char env[64] = BASE_DIR "/env.txt", log[64] = BASE_DIR "/sonicriders.log";
     int run = 0;
-    for (int i = 1; i <= 9 && !run; i++) {
+    for (int i = 1; i <= 99 && !run; i++) {
         char e[64], l[64];
         struct stat st;
         snprintf(e, sizeof e, BASE_DIR "/env.%d.txt", i);

@@ -611,3 +611,10 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Tested on PC:** 0 mismatches in ~815 M vertices compared, guest RAM identical in 11,306 steps, 268 captures identical to
   the build before (demo races on / off / 16:9, menus and a Normal Race) [confirmed]. The control build without flush notices fails.
 - The Vita build links; nothing was sent to a console. Unproven: any speed gain, other tracks, story mode, 3-4 players.
+
+## 2026-12-27 (late): Vita stage 4: kept vertices measured on the console
+
+- **Tested (hardware, CPU 500 / GPU 222, three runs each way):** GP thread -28 % in both races (1P 47.9 -> 34.6 ms, 2P 37.8 ->
+  27.3 ms per drawn frame), game step unchanged [confirmed]. 1P is 1.6 ms over the plan's 33 ms.
+- The test queue takes `env.1.txt` to `env.99.txt`. A power cut stopped the PC in the last run; the Vita finished it alone.
+- Unproven: where the remaining ~7.6 us per draw go; anything with a picture.

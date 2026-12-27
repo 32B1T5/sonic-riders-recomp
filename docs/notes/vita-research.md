@@ -410,6 +410,23 @@ full `GxVertex`, so there the compact draws are expanded again at the end of the
 - Left for the Vita: compact draws carry no indices (the primitive type and count say them); the renderer (stage 5) needs
   one shared index table per primitive type. Not covered: other tracks, story mode, 3-4 players, videos, `SR_REPLAY`.
 
+## What the kept vertices gain on the Vita (stage 4, 2026-12-27, PCH-1101) [confirmed, three runs each]
+
+Same build, runs alternated `SR_VCACHE=1` / `0`, `SR_PERFTEST=1`, CPU 500 / bus 222 / GPU 222 / xbar 166, no renderer.
+
+| Mean of three runs (each run) | Kept | As before | Difference |
+| --- | --- | --- | --- |
+| 1P GP thread, ms per drawn frame (busy windows) | **34.6** (33.5, 35.4, 34.8) | 47.9 (47.6, 47.7, 48.3) | -28 % |
+| 2P GP thread | **27.3** (27.0, 28.0, 26.9) | 37.8 (39.4, 36.8, 37.2) | -28 % |
+| 1P game, ms per step | 34.1 (32.8, 34.9, 34.5) | 34.2 (33.7, 36.0, 33.0) | none proven |
+| 2P game | 31.1 (31.0, 32.0, 30.2) | 33.2 (32.0, 35.0, 32.8) | none proven |
+
+- The plan's gate is 33 ms: 1P misses it by 1.6 ms (single windows reach 42 ms), 2P meets it.
+- What is left goes with the number of draws, not vertices: ~7.6 us per draw (10.6 before), ~4,460 draws per 1P frame.
+  Not split further yet: candidates are texture lookups, state snapshots and FIFO parsing (`SR_GX_TIMERS=1` separates them).
+- Listing the ~27,000 cache flushes per step costs the game thread nothing measurable.
+- The FPU fix did not slow anything measurable either: "as before" is within the spread of the runs without it (46.1 / 35.1).
+
 ## Second Vita: first run (2026-12-27, PCH-1101, firmware 3.65) [confirmed, one run]
 
 Same probe (branch `vita`, no renderer), VitaSDK snapshot 2026-12-26 (GCC 15.2.0), granted clocks **CPU 444 / bus 222 /
