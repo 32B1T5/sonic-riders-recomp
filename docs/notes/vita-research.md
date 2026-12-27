@@ -425,6 +425,42 @@ No renderer, CPU 500 / bus 222 / GPU 222 / xbar 166, `SR_PERFTEST=1`. Game threa
 - Partial decompilations, useful to name functions only: RidersBoulevard/sonicriderste (Tournament Edition, GPL-3.0, last
   change 2025-12) and doldecomp/sonicriders (barely started, 2022).
 
+## Cheaper recompiled code for the game thread (2026-12-27, PCH-1101)
+
+**Where the instructions go** (tools/vita/codecost.py: block counts from a PC run of the 1P demo race x the Vita objects; game code
+only) [confirmed]: a drawn step runs 2.48 M PowerPC instructions, 5.6 ARM instructions each in the five hot files. The time is flat (top
+function 7 %), so no single rewrite helps. About 855,000 loads and stores per step only ever see cached RAM and 34,000 do not; each of
+them paid for the device test and the address mask.
+
+**Test switches, all off by default** (the normal output is unchanged, checked file by file):
+- `RECOMP_GQRCONST=1` + `RECOMP_RAMSITES=<list>`: constant paired-single formats; no device test or mask at the listed sites.
+- `RECOMP_CRPRIV=1`: functions with calls keep scratch CR bits in locals; mfcr + rlwinm of one bit reads that bit.
+
+| Hot-file ARM instructions per drawn step | M | per PowerPC instruction |
+| --- | --- | --- |
+| before | 13.78 | 5.55 |
+| first cut (GQRCONST + RAMSITES) | 9.08 | 3.66 |
+| second cut (+ CRPRIV) | 8.46 | 3.41 |
+
+**Exactness** [confirmed on the PC demo route]: both cuts give the same RAM hash in 11,306 steps and 74 identical captures. The ARM-only branch of
+`psq_quant` (saturating conversion, always on in 32-bit ARM builds) is not covered by that: checked by reading only.
+
+**Speed**, 30 fps mode, no renderer, CPU 500 / bus 222 / GPU 222 / xbar 166, runs alternated; drawn / undrawn ms and share of full speed:
+
+| | 1P | 2P |
+| --- | --- | --- |
+| before (runs 30, 32) | 51.3 / 21.5, 49.6 / 21.2; 40, 41 % | 49.5 / 18.9, 50.0 / 19.2; 42, 42 % |
+| first cut (29, 31) [confirmed] | 38.6 / 15.7, 41.8 / 16.5; 52, 48 % | 40.6 / 14.9, 40.0 / 15.0; 50, 50 % |
+| second cut (33) [likely, one run] | 36.8 / 15.0; 54 % | 37.2 / 13.8; 54 % |
+
+- 34 % fewer instructions gave about 20 % less time per drawn step. A straight line through those two points leaves ~19 ms of a drawn step
+  that does not shrink with the instruction count [uncertain: two points]. Likely cause: waiting for memory; a step runs through ~400 KB
+  of different code with a 32 KB instruction cache.
+- **Not ready for players:** the list of sites comes from one demo route and is game-derived (local file, never commit). A listed site that
+  meets a device or uncached address would crash. It needs a fault handler (kubridge has one to register) or a proof per site.
+- Tried without gain: `RECOMP_FLOATLOC=1` + `PPC_FLOAT_LOCALS` on top (8.80 M, more). ScePerf counters crashed the app at start; cause
+  not confirmed, do not use them.
+
 ## First picture: GXM renderer in plain colours (stage 5, 2026-12-27, PCH-1101) [confirmed in one run, 1P race]
 
 `runtime/src/platform/vita/gxm_vita.c`, on the render thread (core 1). Vertex or material colour times the average colour of the

@@ -52,6 +52,16 @@ HOT = os.environ.get("RECOMP_HOT", "1") != "0"
 # back to g_ppc_cur_fn, so the sampling profiler (SR_PROFILE) charges the caller's code to the caller
 # instead of to the function it called last. One store per call.
 PROFEXACT = os.environ.get("RECOMP_PROFEXACT", "0") == "1"
+# counting builds only (RECOMP_COUNT=1, PC): every basic block counts its runs (perftest.c writes them out per step)
+COUNT = os.environ.get("RECOMP_COUNT", "0") == "1"
+# RECOMP_RAMSITES=<file>: addresses (hex, one per line) of loads and stores that only ever saw cached RAM addresses
+# (0x80000000-0xBFFFFFFF) in a counting build: they use the ...k forms of ppc.h, without device test and address mask
+RAMSITES = os.environ.get("RECOMP_RAMSITES")
+_MEM = re.compile(r"\b(ld8|ld16|ld32|ld64|st8|st16|st32|st64|ldf32|ldf64|stf32|stf64)r?\(|\b(psq_load_lg?|psq_store_lg?)\(")
+CRPRIV = os.environ.get("RECOMP_CRPRIV", "0") == "1"  # leaflocal.private_cr
+# RECOMP_GQRCONST=1: paired loads and stores whose GQR the same function set to a constant get that value (ppc.h psq_*_lg)
+GQRCONST = os.environ.get("RECOMP_GQRCONST", "0") == "1"
+_PSQ = re.compile(r"\b(psq_load|psq_store)_l\((c, [^;]*, [01]), ([0-7])\)")
 _PROF_CALL = re.compile(r"(?<!return )\b(?:f_[0-9A-F]{8}(?:_orig)?|ppc_dispatch|site_[0-9A-F]{8}|imp_\w+)\(c\);")
 
 # Where the REL module lives in guest memory: just above the 24 MiB of MEM1 (the runtime backs a few
@@ -384,6 +394,12 @@ class GcRecompiler:
                 body = [(a, w, s) for (a, w, _), s in zip(body, stmts)]
                 out += ["    %s" % p for p in prologue]
                 self.nonleaf_count += 1
+                priv = leaflocal.private_cr(stmts, [a for a, _, _ in body], self.labels) if CRPRIV else None
+                if priv:
+                    out += ["    %s" % p for p in priv[0]]
+                    body = [(a, w, s) for (a, w, _), s in zip(body, priv[1])]
+                    tail_wb = (tail_wb + " " + priv[2]).strip()
+                    self.crpriv_count += 1
         # reads of ppc_fs locals are double (PPC_FD): C would do an expression whose operands are all
         # float in float (ps_madd's to_single(a * c + b) rounded the product); in PPC_SOP the cast back
         # to float is exact and the compiler drops it
@@ -402,9 +418,21 @@ class GcRecompiler:
         if PROFEXACT:
             mark = r"\g<0> g_ppc_cur_fn = 0x%08Xu;" % start
             body = [(a, w, _PROF_CALL.sub(mark, s)) for a, w, s in body]
+        gqr = self.const_gqrs(body) if GQRCONST else {}
+        leader = True
         for a, w, s in body:
+            if gqr and "psq_" in s:
+                s = _PSQ.sub(lambda m: "%s_lg(%s, %s, 0x%08Xu)" % (m[1], m[2], m[3], gqr[int(m[3])]) if int(m[3]) in gqr else m[0], s)
             if a in self.labels:
                 out.append("L_%08X: ;" % a)
+            if COUNT and (leader or a in self.labels):
+                out.append("    g_block_runs[0x%Xu]++;" % (a - 0x80000000 >> 2))
+            leader = w >> 26 in (16, 18, 19)
+            if _MEM.search(s):
+                if COUNT:
+                    out.append("    g_site = 0x%08Xu;" % a)
+                elif a in self.ram_sites:
+                    s = _MEM.sub(lambda m: (m[1] or m[2]) + "k(", s)
             out.append("    %s /* %08X: %08X */" % (s, a, w))
         if self.cur_end < self.img.region_end(start):
             nxt = ("f_%08X_orig" if self.cur_end in self.hooks else "f_%08X") % self.cur_end
@@ -413,6 +441,49 @@ class GcRecompiler:
             out.append("    ppc_unimplemented(c, 0x%08Xu, 0); /* fell off end of text */" % self.cur_end)
         out.append("}")
         return "\n".join(out), len(body)
+
+    def const_gqrs(self, body):
+        """{GQR: value} for the GQRs a function writes once, with a constant, before its first branch or label."""
+        def gqr_of(w):  # mtspr GQRn, rS
+            spr = ((w >> 16) & 31) | (((w >> 11) & 31) << 5)
+            return spr - 912 if w >> 26 == 31 and (w >> 1) & 0x3FF == 467 and 912 <= spr <= 919 else None
+        writes = collections.Counter(g for _, w, _ in body for g in [gqr_of(w)] if g is not None)
+        reg, out = {}, {}
+        for a, w, _ in body:
+            op, d, ra, rb = w >> 26, (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31
+            if a in self.labels or op == 16 or (op == 18 and not w & 1) or op == 19:
+                break
+            g = gqr_of(w)
+            if g is not None:
+                if writes[g] == 1 and d in reg:
+                    out[g] = reg[d]
+            elif op in (14, 15):  # addi, addis
+                imm = sext(w & 0xFFFF, 16) << (16 if op == 15 else 0)
+                base = 0 if ra == 0 else reg.get(ra)
+                reg.pop(d, None)
+                if base is not None:
+                    reg[d] = (base + imm) & 0xFFFFFFFF
+            elif op == 24:  # ori rA, rS
+                v = reg.get(d)
+                reg.pop(ra, None)
+                if v is not None:
+                    reg[ra] = v | (w & 0xFFFF)
+            elif op == 21 and not w & 1:  # rlwinm rA, rS, SH, MB, ME
+                v, mb, me = reg.get(d), (w >> 6) & 31, (w >> 1) & 31
+                reg.pop(ra, None)
+                if v is not None and mb <= me:
+                    reg[ra] = (v << rb | v >> (32 - rb)) & (0xFFFFFFFF >> mb) & (0xFFFFFFFF << (31 - me)) & 0xFFFFFFFF
+            elif op == 31 and (w >> 1) & 0x3FF == 444:  # or rA, rS, rB
+                v, x = reg.get(d), reg.get(rb)
+                reg.pop(ra, None)
+                if v is not None and x is not None:
+                    reg[ra] = v | x
+            elif op == 18:  # a call
+                reg = {}
+            elif op not in (36, 37, 38, 44, 47, 48, 50, 52, 54, 56, 60):  # stores and FP loads and stores change no other register here
+                reg.pop(d, None)
+                reg.pop(ra, None)
+        return out
 
     def static_float_gqrs(self):
         """GQRs that always hold 0 (plain floats): no mtspr writes anything else to them. Writes that
@@ -446,7 +517,9 @@ class GcRecompiler:
     def run(self, outdir, per_file):
         os.makedirs(outdir, exist_ok=True)
         self.unhandled = collections.Counter()
+        self.ram_sites = set(int(l, 16) for l in open(RAMSITES)) if RAMSITES else set()
         self.cr_stats = [0, 0]
+        self.crpriv_count = 0
         self.hot_count = 0
         self.single_stats = [0, 0]
         self.leaf_count = self.nonleaf_count = 0
@@ -487,6 +560,8 @@ class GcRecompiler:
             text = '#include "funcs.h"\n\n' + "\n\n".join(funcs) + "\n"
             if not os.path.exists(path) or open(path).read() != text:  # keep mtimes for ninja
                 open(path, "w").write(text)
+        if CRPRIV:
+            print("functions with calls and private CR locals: %d" % self.crpriv_count)
         self.write_headers(outdir)
         self.write_report(outdir, len(files))
 

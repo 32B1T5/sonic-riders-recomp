@@ -174,8 +174,15 @@ void mmio_write64(uint32_t ea, uint64_t v);
 /* the guest memory accesses: GCC's size heuristics otherwise leave many of them as calls in the
  * large generated functions (on the Switch nearly all of them were) */
 #define PPC_ALWAYS_INLINE __attribute__((always_inline))
-static inline uint8_t* ppc_ptr(uint32_t ea) { return PPC_MEM_BASE + (ea & PPC_PHYS_MASK); }
-#define PPC_MMIO_UNLIKELY(ea) __builtin_expect(PPC_IS_MMIO(ea), 0)
+#ifdef RECOMP_SITES  /* counting build (RECOMP_COUNT=1, PC): which loads and stores leave cached RAM */
+extern uint32_t g_site;
+extern uint8_t g_site_bad[];
+#define PPC_SITE(ea) ((void)(((ea) >> 30) != 2 ? g_site_bad[(g_site & 0x7FFFFFFF) >> 2] = 1 : 0))
+#else
+#define PPC_SITE(ea) ((void)0)
+#endif
+static inline uint8_t* ppc_ptr(uint32_t ea) { PPC_SITE(ea); return PPC_MEM_BASE + (ea & PPC_PHYS_MASK); }
+#define PPC_MMIO_UNLIKELY(ea) (PPC_SITE(ea), __builtin_expect(PPC_IS_MMIO(ea), 0))
 static inline PPC_ALWAYS_INLINE uint8_t ld8(uint32_t ea) {
     if (PPC_MMIO_UNLIKELY(ea)) return (uint8_t)mmio_read(ea, 1);
     return *ppc_ptr(ea);
@@ -219,6 +226,22 @@ static inline PPC_ALWAYS_INLINE void st8r(uint32_t ea, uint8_t v) { *ppc_ptr(ea)
 static inline PPC_ALWAYS_INLINE void st16r(uint32_t ea, uint16_t v) { v = __builtin_bswap16(v); memcpy(ppc_ptr(ea), &v, 2); }
 static inline PPC_ALWAYS_INLINE void st32r(uint32_t ea, uint32_t v) { v = __builtin_bswap32(v); memcpy(ppc_ptr(ea), &v, 4); }
 static inline PPC_ALWAYS_INLINE void st64r(uint32_t ea, uint64_t v) { v = __builtin_bswap64(v); memcpy(ppc_ptr(ea), &v, 8); }
+
+/* for loads and stores known to see only cached RAM addresses (gcrecomp.py RECOMP_RAMSITES). On the Vita the
+ * address needs no mask: anything else lands in unmapped memory and faults. */
+#if defined(__vita__) && defined(PPC_VITA_BASE)
+#define PPC_PTRK(ea) ((uint8_t*)(uintptr_t)((ea) + ((PPC_VITA_BASE) - 0x80000000u)))
+#else
+#define PPC_PTRK(ea) ppc_ptr(ea)
+#endif
+static inline PPC_ALWAYS_INLINE uint8_t ld8k(uint32_t ea) { return *PPC_PTRK(ea); }
+static inline PPC_ALWAYS_INLINE uint16_t ld16k(uint32_t ea) { uint16_t v; memcpy(&v, PPC_PTRK(ea), 2); return __builtin_bswap16(v); }
+static inline PPC_ALWAYS_INLINE uint32_t ld32k(uint32_t ea) { uint32_t v; memcpy(&v, PPC_PTRK(ea), 4); return __builtin_bswap32(v); }
+static inline PPC_ALWAYS_INLINE uint64_t ld64k(uint32_t ea) { uint64_t v; memcpy(&v, PPC_PTRK(ea), 8); return __builtin_bswap64(v); }
+static inline PPC_ALWAYS_INLINE void st8k(uint32_t ea, uint8_t v) { *PPC_PTRK(ea) = v; }
+static inline PPC_ALWAYS_INLINE void st16k(uint32_t ea, uint16_t v) { v = __builtin_bswap16(v); memcpy(PPC_PTRK(ea), &v, 2); }
+static inline PPC_ALWAYS_INLINE void st32k(uint32_t ea, uint32_t v) { v = __builtin_bswap32(v); memcpy(PPC_PTRK(ea), &v, 4); }
+static inline PPC_ALWAYS_INLINE void st64k(uint32_t ea, uint64_t v) { v = __builtin_bswap64(v); memcpy(PPC_PTRK(ea), &v, 8); }
 
 /* where a guest thread starts (main.c, sched.c): the Switch's generated code finds the base in x28 */
 static inline void ppc_enter_guest_thread(void) {
@@ -274,6 +297,10 @@ static inline PPC_ALWAYS_INLINE double ldf32r(uint32_t ea) { return (double)u32_
 static inline PPC_ALWAYS_INLINE double ldf64r(uint32_t ea) { return u64_as_f64(ld64r(ea)); }
 static inline PPC_ALWAYS_INLINE void stf32r(uint32_t ea, double d) { st32r(ea, f32_as_u32((float)snan_chk64(d, ea, 1))); }
 static inline PPC_ALWAYS_INLINE void stf64r(uint32_t ea, double d) { st64r(ea, f64_as_u64(d)); }
+static inline PPC_ALWAYS_INLINE double ldf32k(uint32_t ea) { return (double)u32_as_f32(ld32k(ea)); }
+static inline PPC_ALWAYS_INLINE double ldf64k(uint32_t ea) { return u64_as_f64(ld64k(ea)); }
+static inline PPC_ALWAYS_INLINE void stf32k(uint32_t ea, double d) { st32k(ea, f32_as_u32((float)d)); }
+static inline PPC_ALWAYS_INLINE void stf64k(uint32_t ea, double d) { st64k(ea, f64_as_u64(d)); }
 
 /* ---- integer helpers ---- */
 static inline uint32_t rotl32(uint32_t v, uint32_t sh) { sh &= 31; return sh ? (v << sh) | (v >> (32 - sh)) : v; }
@@ -570,6 +597,17 @@ static inline float psq_dequant(uint32_t data, uint32_t type, uint32_t scale) {
 static inline uint32_t psq_quant(float v, uint32_t type, uint32_t scale) {
     if (type < 4) return f32_as_u32(v);
     float s = psq_pow2((int)((int32_t)(scale << 26) >> 26));
+#if defined(__arm__)  /* the conversion saturates, so no compares (each waits for the FPU); same values, NaN gives 0 as below */
+    float t;
+    __asm__("vcvt.s32.f32 %0, %1" : "=t"(t) : "t"(v * s));
+    int32_t n = (int32_t)f32_as_u32(t);
+    switch (type) {
+    case 4: return (uint8_t)__builtin_arm_usat(n, 8);
+    case 5: return (uint16_t)__builtin_arm_usat(n, 16);
+    case 6: return (uint8_t)__builtin_arm_ssat(n, 8);
+    default: return (uint16_t)__builtin_arm_ssat(n, 16);
+    }
+#endif
     switch (type) {
     case 4: v *= s; v = v < 0 ? 0 : v > 255 ? 255 : v; return (uint8_t)(uint32_t)v;
     case 5: v *= s; v = v < 0 ? 0 : v > 65535 ? 65535 : v; return (uint16_t)(uint32_t)v;
@@ -612,11 +650,11 @@ static __attribute__((noinline)) void psq_store_slow_l(Cpu* c, double v0, double
  * Sofdec's video decoder (the intro FMV) runs them for every pixel. One device test per pair, the
  * element size known from the type; device addresses go to the generic code. Same values as
  * psq_dequant / psq_quant. */
-static inline __attribute__((always_inline)) int psq_load_q(double* p0, double* p1, uint32_t ea, int w, uint32_t g) {
+static inline __attribute__((always_inline)) int psq_load_q(double* p0, double* p1, uint32_t ea, int w, uint32_t g, int ram) {
     uint32_t type = (g >> 16) & 7;
-    if (__builtin_expect(PPC_IS_MMIO(ea), 0)) return 0;
+    if (!ram && __builtin_expect(PPC_IS_MMIO(ea), 0)) return 0;
     float s = psq_pow2(-((int32_t)(g << 2) >> 26));  /* scale: GQR bits 24-29, signed */
-    const uint8_t* p = ppc_ptr(ea);
+    const uint8_t* p = ram ? PPC_PTRK(ea) : ppc_ptr(ea);
     uint16_t h0, h1;
     switch (type) {
     case 4: *p0 = (float)p[0] * s; if (w) *p1 = 1.0; else *p1 = (float)p[1] * s; return 1;
@@ -636,11 +674,11 @@ static inline __attribute__((always_inline)) int psq_load_q(double* p0, double* 
     }
     return 0;
 }
-static inline __attribute__((always_inline)) int psq_store_q(double v0, double v1, uint32_t ea, int w, uint32_t g) {
+static inline __attribute__((always_inline)) int psq_store_q(double v0, double v1, uint32_t ea, int w, uint32_t g, int ram) {
     uint32_t type = g & 7;
-    if (__builtin_expect(PPC_IS_MMIO(ea) || type < 4, 0)) return 0;
+    if (__builtin_expect((!ram && PPC_IS_MMIO(ea)) || type < 4, 0)) return 0;
     uint32_t scale = (g >> 8) & 0x3F;
-    uint8_t* p = ppc_ptr(ea);
+    uint8_t* p = ram ? PPC_PTRK(ea) : ppc_ptr(ea);
     uint32_t d0 = psq_quant((float)v0, type, scale);
     if (type == 4 || type == 6) {
         p[0] = (uint8_t)d0;
@@ -661,7 +699,7 @@ static inline __attribute__((always_inline)) void psq_load_l(Cpu* c, double* p0,
         *p1 = w ? 1.0 : (double)u32_as_f32(snan_chk32(ld32(ea + 4), ea + 4, 2));
         return;
     }
-    if (psq_load_q(p0, p1, ea, w, c->gqr[i])) return;
+    if (psq_load_q(p0, p1, ea, w, c->gqr[i], 0)) return;
     psq_load_slow_l(c, p0, p1, ea, w, i);
 }
 static inline __attribute__((always_inline)) void psq_store_l(Cpu* c, double v0, double v1, uint32_t ea, int w, int i) {
@@ -670,8 +708,35 @@ static inline __attribute__((always_inline)) void psq_store_l(Cpu* c, double v0,
         if (!w) st32(ea + 4, f32_as_u32((float)snan_chk64(v1, ea + 4, 3)));
         return;
     }
-    if (psq_store_q(v0, v1, ea, w, c->gqr[i])) return;
+    if (psq_store_q(v0, v1, ea, w, c->gqr[i], 0)) return;
     psq_store_slow_l(c, v0, v1, ea, w, i);
+}
+static inline __attribute__((always_inline)) void psq_load_lk(Cpu* c, double* p0, double* p1, uint32_t ea, int w, int i) {
+    if (!((PPC_GQR_STATIC_FLOAT >> i) & 1)) { psq_load_l(c, p0, p1, ea, w, i); return; }
+    *p0 = u32_as_f32(ld32k(ea));
+    *p1 = w ? 1.0 : (double)u32_as_f32(ld32k(ea + 4));
+}
+static inline __attribute__((always_inline)) void psq_store_lk(Cpu* c, double v0, double v1, uint32_t ea, int w, int i) {
+    if (!((PPC_GQR_STATIC_FLOAT >> i) & 1)) { psq_store_l(c, v0, v1, ea, w, i); return; }
+    st32k(ea, f32_as_u32((float)v0));
+    if (!w) st32k(ea + 4, f32_as_u32((float)v1));
+}
+/* the GQR was set to g (a constant) by the same function: the format is known when compiling */
+#define PSQ_LG(ram)                                                                                              \
+    if (__builtin_expect(c->gqr[i] == g, 1) && psq_load_q(p0, p1, ea, w, g, ram)) return
+#define PSQ_SG(ram)                                                                                              \
+    if (__builtin_expect(c->gqr[i] == g, 1) && psq_store_q(v0, v1, ea, w, g, ram)) return
+static inline __attribute__((always_inline)) void psq_load_lg(Cpu* c, double* p0, double* p1, uint32_t ea, int w, int i, uint32_t g) {
+    PSQ_LG(0); psq_load_slow_l(c, p0, p1, ea, w, i);
+}
+static inline __attribute__((always_inline)) void psq_load_lgk(Cpu* c, double* p0, double* p1, uint32_t ea, int w, int i, uint32_t g) {
+    PSQ_LG(1); psq_load_slow_l(c, p0, p1, ea, w, i);
+}
+static inline __attribute__((always_inline)) void psq_store_lg(Cpu* c, double v0, double v1, uint32_t ea, int w, int i, uint32_t g) {
+    PSQ_SG(0); psq_store_slow_l(c, v0, v1, ea, w, i);
+}
+static inline __attribute__((always_inline)) void psq_store_lgk(Cpu* c, double v0, double v1, uint32_t ea, int w, int i, uint32_t g) {
+    PSQ_SG(1); psq_store_slow_l(c, v0, v1, ea, w, i);
 }
 static inline __attribute__((always_inline)) void psq_load(Cpu* c, int fd, uint32_t ea, int w, int i) {
     psq_load_l(c, &c->f[fd].ps0, &c->f[fd].ps1, ea, w, i);

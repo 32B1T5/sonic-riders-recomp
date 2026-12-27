@@ -55,6 +55,36 @@ typedef struct {
     int done;
 } Scene;
 
+#ifdef RECOMP_COUNT  /* recompiled with RECOMP_COUNT=1: block runs of the 1P window, [0] drawn and [1] undrawn steps */
+#define NBLOCKS 0x800000u
+uint32_t g_block_runs[NBLOCKS], g_site;
+uint8_t g_site_bad[NBLOCKS], g_block_ever[NBLOCKS];
+static uint64_t g_runs[2][NBLOCKS];
+static void count_step(int idx, int skip) {
+    if (idx == 0) for (uint32_t i = 0; i < NBLOCKS; i++) g_runs[skip][i] += g_block_runs[i];
+    for (uint32_t i = 0; i < NBLOCKS; i++) g_block_ever[i] |= g_block_runs[i] != 0;
+    memset(g_block_runs, 0, sizeof g_block_runs);
+}
+static void sites_write(void) {
+    FILE* f = fopen("build/block_sites.bin", "wb");
+    if (!f) return;
+    fwrite(g_block_ever, 1, NBLOCKS, f);
+    fwrite(g_site_bad, 1, NBLOCKS, f);
+    fclose(f);
+}
+static void count_write(const Scene* s) {
+    FILE* f = fopen("build/block_runs.bin", "wb");
+    if (!f) return;
+    fwrite(s->kind_n, sizeof s->kind_n[0], 2, f);
+    fwrite(g_runs, 1, sizeof g_runs, f);
+    fclose(f);
+}
+#else
+#define count_step(idx, skip) ((void)0)
+#define count_write(s) ((void)0)
+#define sites_write() ((void)0)
+#endif
+
 static int g_on = -1;
 static Scene g_sc[NSCENES];
 static int g_long_scenes;        /* scenes that lasted 100+ frames so far (1 = boot and title) */
@@ -154,6 +184,7 @@ void perftest_frame_begin(void) {
             double ms = g_end_ns ? (double)(now - g_end_ns) / 1e6 : 0;
             int skip = ld32(FRAME_SKIP) != 0;
             if (s->n < 4096) s->work[s->n++] = (float)ms;
+            count_step(idx, skip);
             s->kind_ms[skip] += ms;
             s->kind_n[skip]++;
             if (key >= s->k0 + WIN_LEN) {
@@ -162,10 +193,12 @@ void perftest_frame_begin(void) {
                 s->f1 = gx_frames_presented();
                 s->done = 1;
                 rt_log("[perftest] %s measured", k_names[idx]);
-                if (idx == NSCENES - 1) { finish(); return; }
+                if (idx == 0) count_write(s);
+                if (idx == NSCENES - 1) { sites_write(); finish(); return; }
             }
         }
     }
+    if (win < 0) count_step(-1, 0);
     geostat_step(win);
 }
 

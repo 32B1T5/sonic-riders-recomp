@@ -68,6 +68,8 @@ Environment variables read by `tools/recomp/gcrecomp.py` when generating code (a
 - `RECOMP_HOT=0`: don't emit `config/GXEE8P/hot_functions.txt` functions first.
 - `RECOMP_SUMMARY=0`: no register summaries at calls; `RECOMP_SUMMARY_CHECK=1`: checking build.
 - `RECOMP_FLOAT=1` (off by default) / `RECOMP_FLOAT_CHECK=1`: single-precision ops computed in float (no gain).
+- Vita speed tests, off by default (notes/vita-research.md, "Cheaper recompiled code"): `RECOMP_GQRCONST=1`, `RECOMP_RAMSITES=<list>`,
+  `RECOMP_CRPRIV=1`. The list comes from a counting PC build (`RECOMP_COUNT=1`, C flags in tools/vita/codecost.py) and stays local.
 - `RECOMP_PROFEXACT=1` (profiling builds only): after each call the caller writes its own address back to
   `g_ppc_cur_fn`, so `SR_PROFILE` charges a caller's code to the caller (default: to the last function entered).
   One store per call. Recompile into its own folder (`gcrecomp.py config/GXEE8P baserom <dir>`).

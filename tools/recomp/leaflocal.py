@@ -492,3 +492,104 @@ def transform_nonleaf(stmts, addrs, states=None):
         prologue += lines
         final = _FloatHalves.psq(final, fregs)
     return prologue, final, wb(last)
+
+
+# RECOMP_CRPRIV=1: functions with calls keep the scratch CR fields (cr0, cr1, cr5-cr7) in locals too. Bit 6 (cr1.eq, read
+# by variadic callees) stays in the struct. As crlive.py assumes: no caller or callee looks at the others.
+_PRIV = (set(range(8)) | set(range(20, 32))) - {6}
+_CR_WHOLE = re.compile(r"\bppc_mfcr\b|\bppc_mtcrf\b|\bppc_stwcx\b|\bppc_cr_read\(|&c->cr\[")
+_ANY_CALL = re.compile(r"(?<!MUSTTAIL return )\b(?:f_[0-9A-F]{8}(?:_orig)?|imp_\w+|ppc_dispatch|site_[0-9A-F]{8})\(c\b")
+_CR_WRITE = re.compile(r"(?<!&)\bc->cr\[(\d+)\]\s*=(?!=)")
+_MFCR = re.compile(r"^r(\d+) = ppc_mfcr\(c\);$")
+_BIT = re.compile(r"\brotl32\(r(\d+), (\d+)\) & 0x00000001u")
+
+
+def _reg_dead(stmts, addrs, start, r):
+    """No statement from start on reads scratch register r before it is set (a call or return ends its life)."""
+    index = {a: i for i, a in enumerate(addrs)}
+    seen, work = set(), [start]
+    while work:
+        i = work.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        if i >= len(stmts) or len(seen) > 60 or r not in ("0", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"):
+            return False
+        s = stmts[i].replace("c->r[%s] = r%s;" % (r, r), "")
+        if _ANY_CALL.search(s):
+            if r != "0" or re.search(r"\br0\b", s[:_ANY_CALL.search(s).start()]):
+                return False
+            continue
+        if re.search(r"\br%s\b" % r, s):
+            if re.match(r"r%s = [^;]*;" % r, s) and not re.search(r"\br%s\b" % r, s.split("=", 1)[1]):
+                continue
+            if not (i == start and re.match(r"r%s = " % r, s)):
+                return False
+            continue
+        if _TAIL.search(s):
+            return False
+        if s.strip() == "return;" or re.match(r"\{ .*return; \}$", s) and "goto" not in s and "if" not in s:
+            if r != "0":
+                return False
+            continue
+        work.append(i + 1)
+        work += [index[int(t, 16)] for t in _GOTO.findall(s) if int(t, 16) in index]
+    return True
+
+
+def private_cr(stmts, addrs, labels):
+    """(prologue, statements, write-back for falling off the end), or None if a statement may read a scratch bit that
+    a call came after (then the callee's value would be needed)."""
+    n = len(stmts)
+    stmts = list(stmts)
+    for i in range(n - 1):  # mfcr rA; rlwinm rB, rA, sh, 31, 31: the one bit, without packing the register
+        m, b = _MFCR.match(stmts[i]), _BIT.search(stmts[i + 1])
+        if m and b and b.group(1) == m.group(1) and int(b.group(2)) > 0 and addrs[i + 1] not in labels:
+            stmts[i + 1] = stmts[i + 1].replace(b.group(0), "(uint32_t)c->cr[%d]" % (int(b.group(2)) - 1))
+            if _reg_dead(stmts, addrs, i + 1, m.group(1)):
+                stmts[i] = ";"
+    index = {a: i for i, a in enumerate(addrs)}
+    reads, writes, calls = [], [], []
+    for s in stmts:
+        w = {int(x) for x in _CR_WRITE.findall(s)}
+        for m in _CR_SET.finditer(s):
+            w |= set(range(4 * int(m.group(3)), 4 * int(m.group(3)) + 4))
+        if _CR0_RC.search(s):
+            w |= {0, 1, 2, 3}
+        reads.append({int(x) for x in _CR.findall(_CR_WRITE.sub("", s))} & _PRIV)
+        writes.append(w & _PRIV)
+        calls.append(bool(_ANY_CALL.search(s)))
+    ok = [None] * n
+    ok[0] = set(_PRIV)
+    work = [0]
+    while work:
+        i = work.pop()
+        d = (set() if calls[i] else ok[i]) | writes[i]
+        if "ppc_mtcrf" in stmts[i]:
+            d = set(_PRIV)
+        for j in ([i + 1] if i + 1 < n else []) + [index[int(t, 16)] for t in _GOTO.findall(stmts[i]) if int(t, 16) in index]:
+            if ok[j] is None or not ok[j] <= d:
+                ok[j] = set(d) if ok[j] is None else ok[j] & d
+                work.append(j)
+    used = set().union(*reads, *writes)
+    if not used or any(r and (not r <= (ok[i] or set()) or calls[i]) for i, r in enumerate(reads)):
+        return None
+    sync = " ".join("c->cr[%d] = cr%d;" % (b, b) for b in sorted(used))
+    load = " ".join("cr%d = c->cr[%d];" % (b, b) for b in sorted(used))
+
+    def ptrs(f):
+        return ", ".join("&cr%d" % b if b in _PRIV else "&c->cr[%d]" % b for b in range(4 * f, 4 * f + 4)) + ", c, "
+
+    def local(m):
+        return "cr%s" % m.group(1) if int(m.group(1)) in _PRIV else m.group(0)
+    out = []
+    for s in stmts:
+        if _CR_WHOLE.search(s):
+            s = "%s %s%s" % (sync, s, "" if "ppc_mfcr" in s else " " + load)
+        else:
+            s = _CR_SET.sub(lambda m: "crl_set_%s%s(%s" % (m.group(1), m.group(2) or "", ptrs(int(m.group(3))))
+                            if int(m.group(3)) not in (2, 3, 4) else m.group(0), s)
+            s = _CR0_RC.sub(lambda m: "crl0_rc%s(%s" % (m.group(1) or "", ptrs(0)), s)
+            s = _CR.sub(local, s)
+        out.append(_TAIL.sub(lambda m: "{ %s %s }" % (sync, m.group(0)), s))
+    return ["uint8_t %s;" % ", ".join("cr%d = c->cr[%d]" % (b, b) for b in sorted(used))], out, sync

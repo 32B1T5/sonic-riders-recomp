@@ -106,7 +106,10 @@ PS4/PS5 on hold; iOS paused by the user.
   PC in five frames; sending 6.9 ms (1P) / 5.3 ms (2P), GPU 8.0 / 7.1 ms per frame (gate of 15 ms met). Open: split screen not
   compared, holes in the title screen's panels (frames 8100, 8700).
 - The game's 30 fps mode runs at **41 %** speed on the Vita (drawn + undrawn step 71 ms, 33.3 allowed): the game thread must get ~2.1x
-  faster. **Next, the user's decision:** look at the game logic first (recommended) or go on to stage 6 (textures).
+  faster. The user chose the game logic before stage 6 (textures).
+- Game logic (**test switches, off by default**): first cut 20-24 % faster on the Vita (50 % speed, two runs each way), second cut 54 % (one
+  run); both identical to before on the PC route. Not usable by players yet: a wrongly listed memory access would crash. Open: runs
+  34-37 (second cut again, -O3, 333 MHz), then tell the user how far speed can go; the user then decides more logic or textures.
 
 ## Online play (not worked on 2026-11-07; after the release)
 

@@ -637,3 +637,13 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   Vita; `[perftest]` splits drawn and undrawn steps.
 - **Tested (hardware, one run):** five 1P race frames match the PC by eye; sending 6.9 / 5.3 ms, GPU 8.0 / 7.1 ms per frame (1P / 2P).
 - Unproven: split screen not compared; holes in the title screen's panels, cause unknown; no textures, light or effects yet.
+
+## 2026-12-27 (late evening): Vita: cheaper recompiled code
+
+- **Found with** exact block counts on the PC times the Vita machine code (tools/vita/codecost.py): 5.6 ARM instructions per PowerPC one,
+  much of it device tests, address masks and CR bytes that nobody needs.
+- **Implemented, off by default:** `RECOMP_GQRCONST`, `RECOMP_RAMSITES`, `RECOMP_CRPRIV`: 39 % fewer instructions in the hot files.
+- **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode: 40-42 % -> 48-52 % speed
+  with the first cut [confirmed, two runs each way], 54 % with the second [likely, one run].
+- Unproven: any route but the demo; a listed access that meets a device crashes. ScePerf counters crashed the app at start (removed).
+- The Vita's file server stopped answering before run 34; runs 34-37 are open.
