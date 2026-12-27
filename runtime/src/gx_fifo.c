@@ -20,6 +20,7 @@
 #include <string.h>
 #include <threads.h>
 
+#include "geostat.h"
 #include "gx.h"
 #include "gx_render.h"
 #include "runtime.h"
@@ -766,7 +767,8 @@ void gx_init(void) {
     gx_dff_init();
     g_gx.bp_mask = 0xFFFFFF;
     mtx_init(&g_pe_lock, mtx_plain);
-    if (getenv("SR_GX_SYNC")) {
+    geostat_init();
+    if (getenv("SR_GX_SYNC") || g_geostat) {
         g_gx_async = 0;
         rt_log("[gx] SR_GX_SYNC: the FIFO is parsed on the game thread");
         return;

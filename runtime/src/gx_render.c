@@ -6,6 +6,7 @@
 #include <string.h>
 #include <threads.h>
 
+#include "geostat.h"
 #include "gx.h"
 #include "ppc.h"
 #include "game_addrs.h"
@@ -575,6 +576,56 @@ static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uin
     return 1;
 }
 
+/* SR_GEOSTAT (geostat.c): the memory a decoded draw read, its key and its hashes */
+static uint64_t geo_hash(uint64_t h, const void* p, size_t n) {
+    const uint8_t* b = p;
+    for (; n >= 4; n -= 4, b += 4) { uint32_t w; memcpy(&w, b, 4); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    for (; n; n--, b++) { h = (h ^ *b) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    return h;
+}
+
+static void geo_attr(const uint8_t** pp, int array, const DAttr* d, int adv, uint32_t bytes) {
+    const uint8_t* q = fattr(pp, d->type, adv, d->base, d->stride);
+    if (d->type > 1) geostat_ref(array, q, bytes);
+}
+
+static void geo_draw(int prim, int vat, uint32_t count, const uint8_t* s, uint32_t bytes, const DecodePlan* pl,
+                     const FastPlan* fp, const GxVertex* v) {
+    int dl = s >= mem_phys(0) && s < mem_phys(0) + GUEST_RAM_SIZE;  /* read in place: a display list in guest memory */
+    geostat_begin();
+    if (dl) geostat_ref(0, s, bytes);
+    const uint8_t* p = s;
+    for (uint32_t i = 0; i < count; i++) {
+        p += fp->pnmtx_direct;
+        for (int k = 0; k < 8; k++) p += fp->tmtx_direct[k];
+        if (pl->pos.type) geo_attr(&p, 1, &pl->pos, fp->pos.adv, (uint32_t)(pl->pos.n * k_csize[pl->pos.fmt]));
+        if (pl->nrm.type) { geo_attr(&p, 2, &pl->nrm, fp->nrm.adv, (uint32_t)(3 * k_csize[pl->nrm.fmt])); p += fp->nrm_skip; }
+        for (int c = 0; c < 2; c++)
+            if (pl->col[c].type) geo_attr(&p, 3 + c, &pl->col[c], fp->col_adv[c], (uint32_t)k_colsize[pl->col[c].fmt]);
+        for (int k = 0; k < 8; k++)
+            if (pl->tex[k].type) geo_attr(&p, 5 + k, &pl->tex[k], fp->tex[k].adv, (uint32_t)(pl->tex[k].n * k_csize[pl->tex[k].fmt]));
+    }
+    if (p != s + bytes) rt_fatal("SR_GEOSTAT: the vertex walk is off by %d bytes", (int)(p - s - bytes));
+    uint32_t k[] = {(uint32_t)prim, count, g_gx.cp[0x50], g_gx.cp[0x60], g_gx.cp[0x70 + vat], g_gx.cp[0x80 + vat],
+                    g_gx.cp[0x90 + vat], g_gx.cp[0x30], g_gx.cp[0x40]};
+    uint64_t key = geo_hash(0x1234567, k, sizeof k), h[GEO_PARTS] = {1, 2, 3, 4};
+    uint32_t arr[24], na = 0;  /* the arrays it indexes; unused ones keep changing and do not matter */
+    const DAttr* at[11] = {&pl->pos, &pl->nrm, &pl->col[0], &pl->col[1], &pl->tex[0], &pl->tex[1], &pl->tex[2], &pl->tex[3],
+                           &pl->tex[4], &pl->tex[5], &pl->tex[6]};
+    for (int i = 0; i < 11; i++) if (at[i]->type > 1) { arr[na++] = at[i]->base; arr[na++] = at[i]->stride; }
+    if (pl->tex[7].type > 1) { arr[na++] = pl->tex[7].base; arr[na++] = pl->tex[7].stride; }
+    key = geo_hash(key, arr, na * 4);
+    uint32_t where = (uint32_t)(s - mem_phys(0));
+    key = dl ? geo_hash(key, &where, 4) : geo_hash(~key, s, bytes);
+    for (uint32_t i = 0; i < count; i++) {
+        h[GEO_POS] = geo_hash(h[GEO_POS], v[i].pos, sizeof v[i].pos);
+        h[GEO_NRM] = geo_hash(h[GEO_NRM], v[i].nrm, sizeof v[i].nrm);
+        h[GEO_COL] = geo_hash(h[GEO_COL], v[i].col, sizeof v[i].col);
+        h[GEO_TEX] = geo_hash(geo_hash(h[GEO_TEX], v[i].tex, sizeof v[i].tex), v[i].tmtx, sizeof v[i].tmtx);
+    }
+    geostat_end(key, dl, count, h);
+}
+
 /* the texture bound to `map` for this draw (timed for [perf] and [hitch]) */
 static void lookup_map(GxCmd* c, int map) {
     uint64_t t = gx_ticks();
@@ -775,6 +826,7 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
         if ((checked & ~0xFFFFFull) != ((checked - count) & ~0xFFFFFull))
             rt_log("[decodecheck] %llu vertices compared, %llu mismatches", checked, bad);
     }
+    if (g_geostat) geo_draw(prim, vat, count, vertices, count * vertex_size, &plan, &fplan, &f->verts[f->nverts]);  /* no helper then: the FIFO is synchronous */
     if (anchor) wide_anchor(f, f->nverts, count);
     g_decode_ticks += gx_ticks() - td;
     f->idx = grow(f->idx, &f->cap_idx, f->nidx + out_n, sizeof(uint32_t));

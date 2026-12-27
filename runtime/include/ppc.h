@@ -363,6 +363,11 @@ static inline void ppc_stwcx(Cpu* c, uint32_t ea, uint32_t v) {
     c->cr[0] = 0; c->cr[1] = 0; c->cr[2] = (uint8_t)ok; c->cr[3] = c->xer_so;
 }
 
+/* a data cache flush or invalidate (RECOMP_DCNOTE=1 builds only, for SR_GEOSTAT; otherwise a no-op) */
+extern int g_geostat;
+void geostat_note(uint32_t ea, uint32_t n);
+static inline void ppc_dcnote(uint32_t ea) { if (__builtin_expect(g_geostat, 0)) geostat_note(ea & ~31u, 32); }
+
 static inline void ppc_dcbz(uint32_t ea) { memset(ppc_ptr(ea & ~31u), 0, 32); }
 
 /* ---- floating point ---- */

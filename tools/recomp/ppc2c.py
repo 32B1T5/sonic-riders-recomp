@@ -73,6 +73,7 @@ def rc(w, dst_expr):
 # which skip the MMIO test. r2 is left out: the exception vectors use it as a scratch register.
 # RECOMP_STACKRAM=0 turns this off.
 STACKRAM = os.environ.get("RECOMP_STACKRAM", "1") != "0"
+DCNOTE = os.environ.get("RECOMP_DCNOTE", "0") == "1"  # measuring builds only: SR_GEOSTAT (runtime/src/geostat.c)
 
 
 def ram_suffix(a):
@@ -435,6 +436,8 @@ def translate31(addr, w, ctx, d, a, b):
         return "ppc_dcbz(%s);" % ea
     if xo in (598, 854):  # sync (incl. lwsync), eieio
         return "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
+    if xo in (86, 54, 470) and DCNOTE:  # dcbf dcbst dcbi: the game says this memory changed (SR_GEOSTAT)
+        return "ppc_dcnote(%s);" % ea
     if xo in (86, 54, 278, 246, 470, 982):  # dcbf dcbst dcbt dcbtst dcbi icbi
         return ";"
 

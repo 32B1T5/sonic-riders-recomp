@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "geostat.h"
 #include "overlay.h"
 #include "runtime.h"
 #include "settings.h"
@@ -82,6 +83,7 @@ static int cmp_float(const void* a, const void* b) {
 
 static void finish(void) {
     g_finished = 1;
+    geostat_step(-1);
     const char* path = getenv("SR_PERFTEST_OUT") ? getenv("SR_PERFTEST_OUT") : OUT_DEFAULT;
     FILE* f = fopen(path, "w");
     if (f) {
@@ -138,10 +140,12 @@ void perftest_frame_begin(void) {
     g_prev_key = key;
     int idx = g_long_scenes - 1;  /* long scene 2 (index 0 after the boot scene) = demo 1, then title, demo 2 */
     idx = idx == 0 ? 0 : idx == 2 ? 1 : -1;
+    int win = -1;
     if (idx >= 0 && !g_sc[idx].done) {
         Scene* s = &g_sc[idx];
         if (!s->t0 && key >= WIN_FROM && key < WIN_FROM + 60) { s->t0 = now; s->f0 = gx_frames_presented(); s->k0 = key; }
         else if (s->t0 && key > s->k0) {
+            win = idx;
             if (s->n < 4096) s->work[s->n++] = g_end_ns ? (float)((double)(now - g_end_ns) / 1e6) : 0;
             if (key >= s->k0 + WIN_LEN) {
                 s->k1 = key;
@@ -149,10 +153,11 @@ void perftest_frame_begin(void) {
                 s->f1 = gx_frames_presented();
                 s->done = 1;
                 rt_log("[perftest] %s measured", k_names[idx]);
-                if (idx == NSCENES - 1) finish();
+                if (idx == NSCENES - 1) { finish(); return; }
             }
         }
     }
+    geostat_step(win);
 }
 
 /* hle_frame_end, on return: the game's work for the next step starts */
