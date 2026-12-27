@@ -93,8 +93,9 @@ PS4/PS5 on hold; iOS paused by the user.
 
 - Stage 1, how much geometry repeats: **done on PC 2026-12-27** (notes/vita-research.md, `SR_GEOSTAT=1`). ~90 % of the
   vertices could come from a cache; dcbf/dcbst/dcbi + DMA announced every change in the two demo races.
-- Stage 2, repeat the author's no-picture speed test on the fork owner's Vita (PCH-1101, 3.65): **next**. Needs VitaSDK +
-  the kubridge package, then three `SR_PERFTEST=1` runs at CPU 500 / GPU 222 and the RAM hash against the PC.
+- Stage 2, repeat the author's no-picture speed test on the fork owner's Vita (PCH-1101, 3.65): **in progress**. First
+  run at CPU 444: 39.1 ms (1P) / 37.4 ms (2P) game time per step, both races finish. Left: three runs at CPU 500 /
+  GPU 222 and the RAM hash against the PC.
 - Stage 3, vertex cache + compact vertices, checked on PC: not started. Renderer only after it is measured on a Vita.
 
 ## Online play (not worked on 2026-11-07; after the release)

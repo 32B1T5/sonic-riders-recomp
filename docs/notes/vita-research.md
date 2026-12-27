@@ -383,6 +383,22 @@ steps each), a game recompiled with `RECOMP_DCNOTE=1`. Counts only: no speed was
 - Not covered: other tracks, menus, story mode, 3-4 players, a whole race (30 s windows). In normal play the FIFO is
   parsed on another thread, so a cache must keep flushes and draws in order (here the FIFO was parsed on the game thread).
 
+## Second Vita: first run (2026-12-27, PCH-1101, firmware 3.65) [confirmed, one run]
+
+Same probe (branch `vita`, no renderer), VitaSDK snapshot 2026-12-26 (GCC 15.2.0), granted clocks **CPU 444 / bus 222 /
+GPU 222 / xbar 166**, no overclock. The game loads from the user's ISO and both demo races finish.
+
+| | Game ms per step, mean / median / p95 | Steps/s | GP thread per drawn frame (busy race windows) |
+| --- | --- | --- | --- |
+| 1P | 39.1 / 34.9 / 74.5 | 22.7 | 52 ms (41-66), 37,112 vertices |
+| 2P | 37.4 / 29.2 / 78.5 | 24.8 | 40 ms (26-69), 32,730 vertices |
+
+- Near the first Vita's numbers at 500 MHz (35-39 ms and 32-38 ms mean, GP 51-65 ms). Not a like-for-like comparison:
+  other clock, other compiler snapshot, one run against a +-10 % noise.
+- GP windows: the `[perf]` lines of the race with over 20,000 vertices per frame (6 in 1P, 7 in 2P).
+- Still to do for stage 2: three runs at CPU 500, and the RAM hash of the det route against the PC (11,306 steps
+  recorded on PC).
+
 ## Sources (read 2026-11-03)
 
 - vita.hacks.guide, updating firmware 3.74 / HENlo: <https://vita.hacks.guide/updating-firmware-(3.74)>

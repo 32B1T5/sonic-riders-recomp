@@ -589,3 +589,9 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   hooks reported every change as unannounced [confirmed for these scenes].
 - Unproven: any speed gain (nothing ran on a Vita), other tracks and modes, the order of flushes and draws with the
   GP thread on. Numbers and limits: docs/notes/vita-research.md.
+
+## 2026-12-27 (afternoon): Vita stage 2: the probe runs on a second Vita (PCH-1101)
+
+- The `vita` branch no longer linked (main.c called the desktop-only platform_bug_report): fixed.
+- **Tested (hardware, CPU 444 / GPU 222, one run):** boots, loads the ISO, finishes both demo races: 39.1 / 37.4 ms game
+  time per step. Table: docs/notes/vita-research.md. Not done: 500 MHz runs, RAM hash against the PC.
