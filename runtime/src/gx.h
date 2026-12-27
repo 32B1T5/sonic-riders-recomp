@@ -29,6 +29,12 @@ typedef struct GxState {
 
 extern GxState g_gx;
 
+/* What the GP thread is doing, for a sampling profiler on another core (Vita: SR_GPPROF=1). Only stores:
+ * clocks around such short work would cost more than the work. */
+enum { GPP_PARSE, GPP_FEED, GPP_CP, GPP_XF, GPP_BP, GPP_STATE, GPP_FORMAT, GPP_KEPT, GPP_CONVERT, GPP_DRAW, GPP_TEX, GPP_TEXPAL,
+       GPP_TEXHASH, GPP_TEXNEW, GPP_PUSH, GPP_COPY, GPP_N };
+extern volatile uint8_t g_gp_part;
+
 void gx_init(void);
 int gx_async(void);
 void gx_pipe_idle(void);  /* flush the write-gather buffer: the game thread goes idle */  /* the FIFO is parsed on the GP thread (gx_fifo.c) */

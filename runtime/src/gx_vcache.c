@@ -71,6 +71,15 @@ void mem_note_page(uint32_t ea) {
     g_noted[g_nnoted++] = pa >> 12;
 }
 
+int mem_unchanged(uint32_t pa, uint32_t n, uint32_t* seq) {
+    uint32_t was = *seq, now = atomic_load_explicit(&g_seq, memory_order_acquire);
+    *seq = now;
+    if (was == now) return 1;
+    for (uint32_t i = pa >> 12; i <= (pa + n - 1) >> 12; i++)
+        if (atomic_load_explicit(&g_page[i], memory_order_relaxed) > was) return 0;
+    return 1;
+}
+
 /* ---- the compact format ---- */
 static inline uint32_t be16(const uint8_t* p) { return (uint32_t)p[0] << 8 | p[1]; }
 static inline uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
@@ -128,6 +137,7 @@ static Format* format_for(int vat) {
     Format* fm = &g_fmt[vat];
     if (fm->gen == g_gx.cp_gen + 1) return fm;
     fm->gen = g_gx.cp_gen + 1;
+    g_gp_part = GPP_FORMAT;
     DecodePlan dp;
     gx_plan_init(&dp, vat);
     CPlan* pl = &fm->plan;
@@ -320,6 +330,7 @@ int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const ui
     if (!g_arena) arena_init();
     const Format* fm = format_for(vat);
     if (fm->layout < 0) return 0;
+    g_gp_part = GPP_KEPT;
     uint32_t size = count * fm->plan.stride;
     int ent = -1, where = GXV_KEPT;
     uint8_t* out;
@@ -371,6 +382,7 @@ int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const ui
         out = f->cverts + f->ncverts;
         f->ncverts += size;
     }
+    g_gp_part = GPP_CONVERT;
     if (now || !gx_vc_queue(&fm->plan, ent, out, count, src, bytes)) gx_vc_run(&fm->plan, ent, src, count, out);
 done:
     c->copy[GXV_WHERE] = (uint32_t)where;

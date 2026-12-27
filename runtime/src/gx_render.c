@@ -25,9 +25,11 @@ void gx_texture_new_frame(void);
 
 static GxFrame* g_frame;
 static int g_state_dirty = 1;
+static int g_tex_dirty = 1;  /* a BP write or a new frame since the last draw's texture lookups */
+int gx_texture_keep(void);
 static unsigned long long g_frames;
 
-void gx_state_dirty(void) { g_state_dirty = 1; }
+void gx_state_dirty(void) { g_state_dirty = g_tex_dirty = 1; }
 
 /* fixed (not heap) vertex arrays a platform gave the frames (Vita: uncached memory, null_vita.c): never
  * passed to realloc; a frame that outgrows its array moves to the heap for good */
@@ -108,7 +110,7 @@ static GxFrame* frame(void) {
         memcpy(&g_gx.xf_reg[GX_XR_FOV], &fov, 4);
         g_gx.regs_dirty = 1;
         g_gx.xfm_dirty = ~0u;  /* every chunk is copied into this frame's pool once */
-        g_state_dirty = 1;
+        g_state_dirty = g_tex_dirty = 1;
         gx_texture_new_frame();
         g_nanch = 0;
     }
@@ -849,11 +851,13 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     if (!count) return;
     if (g_state_dirty) {
         uint64_t ts = gx_ticks();
+        g_gp_part = GPP_STATE;
         push_state();
         g_state_ticks += gx_ticks() - ts;
         g_state_pushes++;
     }
     GxFrame* f = frame();
+    g_gp_part = GPP_DRAW;
     /* decode each vertex once into the frame; quads, strips and fans become index lists */
     uint32_t out_n, kind;
     switch (prim) {
@@ -914,6 +918,7 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     k = push_indices(f, prim, count, out_n);
     f->nverts += count;
 textures:
+    g_gp_part = GPP_TEX;
     /* unimplemented features in use, for the [perf] line: indirect stages (genmode bits 16-18),
      * fog (BP 0xF1 bits 21-23, the fog type), Z textures (BP 0xF4 bits 2-3) */
     if ((g_gx.bp[0x00] >> 16) & 7) g_feat_ind++;
@@ -921,6 +926,12 @@ textures:
     if ((g_gx.bp[0xF4] >> 2) & 3) g_feat_ztex++;
     /* textures used by the enabled TEV stages, looked up first: a lookup may queue a texture blit,
      * which must come before the draw */
+    static int last_tex[8];
+    int keep = !g_tex_dirty && gx_texture_keep();  /* 9 of 10 draws: strips of one object */
+    if (keep && !check) {
+        memcpy(tc.tex, last_tex, sizeof tc.tex);
+        goto push;
+    }
     for (int i = 0; i < 8; i++) tc.tex[i] = -1;
     int stages = (int)((g_gx.bp[0x00] >> 10) & 15) + 1;
     for (int s = 0; s < stages; s++) {
@@ -933,6 +944,13 @@ textures:
         int map = (int)((g_gx.bp[0x27] >> (6 * n)) & 7);
         if (tc.tex[map] < 0) lookup_map(&tc, map);
     }
+    if (check && keep) {
+        static unsigned long long checked, bad;
+        if (memcmp(last_tex, tc.tex, sizeof last_tex) && bad++ < 10) rt_log("[texcheck] a draw's textures changed without a BP write");
+        if (++checked % 1000000 == 0) rt_log("[texcheck] %llu draws with the last draw's textures, %llu mismatches", checked, bad);
+    }
+    memcpy(last_tex, tc.tex, sizeof last_tex);
+    g_tex_dirty = 0;
     {
         int bs, bd;
         uint32_t bw, bh;
@@ -942,6 +960,8 @@ textures:
             b->copy[0] = (uint32_t)bs; b->copy[1] = (uint32_t)bd; b->copy[2] = bw; b->copy[3] = bh;
         }
     }
+push:
+    g_gp_part = GPP_PUSH;
     GxCmd* c = push_cmd(GXC_DRAW);
     c->prim = (uint8_t)kind;
     c->a = first;
@@ -960,6 +980,7 @@ void gx_draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_
 }
 
 static void efb_copy(uint32_t v) {
+    g_gp_part = GPP_COPY;
     uint32_t tl = g_gx.bp[0x49], wh = g_gx.bp[0x4A];
     uint32_t x = tl & 0x3FF, y = (tl >> 10) & 0x3FF, w = (wh & 0x3FF) + 1, h = ((wh >> 10) & 0x3FF) + 1;
     uint32_t dest = ((g_gx.bp[0x4B] & 0xFFFFFF) << 5) & GX_PHYS_MASK;
@@ -1166,7 +1187,7 @@ static void efb_copy(uint32_t v) {
 }
 
 void gx_bp_written(uint32_t reg, uint32_t value) {
-    g_state_dirty = 1;
+    g_state_dirty = g_tex_dirty = 1;
     if (reg == 0x52) efb_copy(value);
     else if (reg == 0x65) gx_texture_load_tlut();
 }

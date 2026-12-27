@@ -9,6 +9,8 @@
 
 #include "gx.h"
 #include "gx_render.h"
+#include "gx_vcache.h"
+#include "memnote.h"
 #include "runtime.h"
 
 static uint8_t g_tmem[0x100000];  /* 1 MiB: TLUTs are loaded into the upper half */
@@ -24,7 +26,7 @@ static mtx_t g_ids_lock;
 static once_flag g_ids_once = ONCE_FLAG_INIT;
 static void ids_init(void) { mtx_init(&g_ids_lock, mtx_plain); }
 
-typedef struct Entry { uint64_t key, hash, full; int id, valid, pal; uint32_t frame; } Entry;  /* pal: palette format (keyed by its palette) */
+typedef struct Entry { uint64_t key, hash, full; int id, valid, pal; uint32_t frame, seq; } Entry;  /* pal: palette format (keyed by its palette) */
 #define CACHE_SIZE 8192
 static Entry g_cache[CACHE_SIZE];
 
@@ -309,6 +311,13 @@ void gx_texture_new_frame(void) {
     }
 }
 
+/* SR_TEXKEEP=0: look every draw's textures up again and check their bytes every frame, as before (to compare) */
+int gx_texture_keep(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SR_TEXKEEP"); on = !e || atoi(e) != 0; }
+    return on;
+}
+
 /* the texture bound to texmap `map` by the current BP state; -1 if none */
 int gx_texture_lookup(int map) {
     int hi = map >= 4, i = map & 3;
@@ -359,7 +368,9 @@ int gx_texture_lookup(int map) {
     /* the palette is part of the identity: the game draws one texture with several palettes in a
      * frame (UI pieces recoloured); keyed without it, the second draw got the first one's colours
      * (the "already checked this frame" shortcut skipped the palette) */
+    g_gp_part = GPP_TEXPAL;
     uint64_t th = tlut ? hash_bytes(tlut, tlut_bytes) * 31 : 0;
+    g_gp_part = GPP_TEX;
     {   /* SR_TEXWATCH=<hex address>: log the palette used each time that texture is looked up (debugging) */
         static int on = -1;
         static uint32_t wa;
@@ -387,8 +398,24 @@ int gx_texture_lookup(int map) {
     if (e->valid && e->key == key && e->frame == g_frame) return e->id;  /* already checked this frame */
     /* changed? a sampled hash every frame, the full hash every 16th frame (staggered): textures the
      * game rewrites in part are noticed within 16 frames */
-    uint64_t hsh = hash_sampled(src, size) ^ th;
-    if (e->valid && e->key == key && e->hash == hsh) {
+    g_gp_part = GPP_TEXHASH;
+    /* with change notices (gx_vcache.c) the sampled hash is needed only after one; the full hash every
+     * 16th frame stays, so a write nobody reported is still found */
+    int known = e->valid && e->key == key;
+    uint32_t seq = known ? e->seq : 0;
+    int same = mem_unchanged(addr, size, &seq) && known && gx_vc_on() && gx_texture_keep();
+    uint64_t hsh = same ? e->hash : hash_sampled(src, size) ^ th;
+    if (known) e->seq = seq;
+    static int check = -1;
+    if (check < 0) check = getenv("SR_DECODECHECK") != NULL;
+    if (check && same) {
+        static unsigned long long checked, bad;
+        uint64_t real = hash_sampled(src, size) ^ th;
+        if (real != hsh && bad++ < 10) rt_log("[texcheck] %08X (%ux%u fmt %u) changed without a notice", addr, w, h, fmt);
+        if (++checked % 20000 == 0) rt_log("[texcheck] %llu textures not hashed again, %llu had changed", checked, bad);
+        hsh = real;
+    }
+    if (known && e->hash == hsh) {
         if (((g_frame + (uint32_t)(key >> 5)) & 15) || (hash_bytes(src, size) ^ th) == e->full) {
             e->frame = g_frame;
             return e->id;
@@ -396,6 +423,7 @@ int gx_texture_lookup(int map) {
     }
     /* contents changed: a new texture (the render thread may still be uploading the old one from the
      * frame in flight); the old one is retired with this frame and freed by the backend after it */
+    g_gp_part = GPP_TEXNEW;
     if (e->valid) gx_frame_retire(e->id);  /* changed, or another texture in this slot */
     GxTexture* t = new_texture(w, h, 0);
     g_decoded++;
@@ -409,6 +437,7 @@ int gx_texture_lookup(int map) {
     e->id = t->id;
     e->valid = 1;
     e->pal = tlut != NULL;
+    e->seq = seq;
     e->frame = g_frame;
     return t->id;
 }

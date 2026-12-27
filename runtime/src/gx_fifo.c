@@ -33,6 +33,7 @@
 GxState g_gx;
 /* what the GP thread is doing, for stall dumps (gx_gp_dump below) */
 volatile int g_gp_phase;
+volatile uint8_t g_gp_part;
 
 /* ---- PI FIFO ---- */
 static uint32_t g_pi_base, g_pi_end, g_pi_wptr;  /* physical; wptr bit 26 = wrapped */
@@ -337,12 +338,14 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
     size_t mark = 0;  /* SR_DFF: each whole command of the immediate stream is recorded after it ran */
     while (i < len) {
         if (g_dff_active && depth == 0 && i > mark) gx_dff_cmd(p + mark, i - mark);
+        g_gp_part = GPP_PARSE;
         mark = i;
         uint8_t cmd = p[i];
         size_t left = len - i;
         if (cmd == 0x00) { i++; continue; }                             /* NOP */
         if (cmd == 0x08) {                                              /* LOAD_CP_REG */
             if (left < 6) break;
+            g_gp_part = GPP_CP;
             uint32_t reg = p[i + 1], v = rd32(p + i + 2);
             if (g_gx.cp[reg] != v) {
                 g_gx.cp[reg] = v;
@@ -358,12 +361,14 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
                 if (depth == 0) g_parse_need = 5 + 4 * n;
                 break;
             }
+            g_gp_part = GPP_XF;
             load_xf(h & 0xFFFF, p + i + 5, n);
             i += 5 + 4 * n;
             continue;
         }
         if (cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38) { /* LOAD_INDX_A..D */
             if (left < 5) break;
+            g_gp_part = GPP_XF;
             load_indexed((cmd >> 3) & 3, rd32(p + i + 1));
             i += 5;
             continue;
@@ -377,6 +382,7 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
         if (cmd == 0x44 || cmd == 0x48) { i++; continue; }              /* vertex cache invalidate */
         if (cmd == 0x61) {                                              /* LOAD_BP_REG */
             if (left < 5) break;
+            g_gp_part = GPP_BP;
             load_bp(rd32(p + i + 1));
             i += 5;
             continue;
@@ -408,9 +414,11 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
 unsigned long long g_pipe_stores, g_pipe_bytes;  /* for the [perf] line */
 
 static void gp_feed(const uint8_t* p, size_t n) {
+    g_gp_part = GPP_FEED;
     pend_push(p, n);
     if (g_pend_len < g_need) return;  /* the command being written is not complete yet */
     size_t used = parse(g_pend, g_pend_len, 0);
+    g_gp_part = GPP_FEED;
     if (used) {
         memmove(g_pend, g_pend + used, g_pend_len - used);
         g_pend_len -= used;

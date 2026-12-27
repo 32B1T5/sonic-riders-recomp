@@ -35,6 +35,7 @@
 #include <psp2/rtc.h>
 #include <kubridge.h>
 
+#include "gx.h"
 #include "runtime.h"
 
 #define BASE_DIR "ux0:data/sonicriders"
@@ -480,8 +481,38 @@ static int prof_thread(void* arg) {
     return 0;
 }
 
+/* SR_GPPROF=1: every millisecond, what the GP thread is doing (gx.h GPP_*); % of its busy samples, every 5 s */
+static int gpprof_thread(void* arg) {
+    (void)arg;
+    static const char* const part[GPP_N] = {"parse", "feed", "CP regs", "XF regs", "BP regs", "state", "vertex format", "kept lookup",
+                                            "convert", "draw", "textures", "palette hash", "texture hash", "new texture", "push", "EFB copy"};
+    extern volatile int g_gp_phase;
+    rt_thread_pin(1);
+    rt_thread_raise_priority();
+    rt_thread_raise_priority();
+    unsigned n[GPP_N] = {0}, wait = 0, other = 0, all = 0;
+    for (;;) {
+        sceKernelDelayThread(1000);
+        int ph = g_gp_phase, p = g_gp_part;
+        if (ph == 0) wait++;
+        else if (ph == 1) n[p < GPP_N ? p : 0]++;
+        else other++;
+        if (++all < 5000) continue;
+        char line[512];
+        int len = 0;
+        unsigned busy = all - wait - other;
+        for (int i = 0; i < GPP_N; i++)
+            len += snprintf(line + len, sizeof line - len, " %s %.1f", part[i], busy ? 100.0 * n[i] / busy : 0.0);
+        rt_log("[gpprof] busy %u, waiting for bytes %u, for others %u of %u samples; %% of busy:%s", busy, wait, other, all, line);
+        memset(n, 0, sizeof n);
+        wait = other = all = 0;
+    }
+    return 0;
+}
+
 void profile_start(void) {
     rt_thread_start(stall_thread, NULL);
+    if (getenv("SR_GPPROF")) rt_thread_start(gpprof_thread, NULL);
     if (!getenv("SR_PROFILE")) return;
     rt_log("[profile] sampling the game thread every 1 ms (SR_PROFILE)");
     rt_thread_start(prof_thread, NULL);
