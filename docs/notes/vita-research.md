@@ -425,7 +425,8 @@ Same build, runs alternated `SR_VCACHE=1` / `0`, `SR_PERFTEST=1`, CPU 500 / bus 
 - What is left goes with the number of draws, not vertices: ~7.6 us per draw (10.6 before), ~4,460 draws per 1P frame.
   Not split further yet: candidates are texture lookups, state snapshots and FIFO parsing (`SR_GX_TIMERS=1` separates them).
 - Listing the ~27,000 cache flushes per step costs the game thread nothing measurable.
-- The FPU fix did not slow anything measurable either: "as before" is within the spread of the runs without it (46.1 / 35.1).
+- "As before" is slower than the stage 2 runs (GP 46.1 / 35.1 ms, no overlap between the two sets): +4 % in 1P, +8 % in 2P. Between
+  them came the FPU fix (denormals are kept) and the stage 3 code; which one costs it is not measured [uncertain].
 
 ## Second Vita: first run (2026-12-27, PCH-1101, firmware 3.65) [confirmed, one run]
 
