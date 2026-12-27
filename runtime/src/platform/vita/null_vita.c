@@ -1,4 +1,5 @@
-/* PS Vita probe V1a: no picture, sound or controller. Frames are taken over and recycled at once, as the
+/* PS Vita: the frame queue in front of the renderer (gxm_vita.c); no sound or controller yet. Without the
+ * renderer (SR_VITA_NULL=1, or it could not start) frames are taken over and recycled at once, as the
  * PC's SR_HEADLESS mode does (render_gl.c), so the game thread's own work can be measured (SR_PERFTEST);
  * the controller is port 0 with nothing pressed, plus SR_INPUT scripts (input_script.c). */
 #include <stdatomic.h>
@@ -19,18 +20,28 @@ static GxFrame g_frames[2];
 static GxFrame* g_free[2];
 static int g_nfree;
 static GxFrame* g_pending;
-static volatile int g_rphase;  /* stall dumps: 0 waiting for a frame, 1 freeing its textures, 2 handing it back */
+static volatile int g_rphase;  /* stall dumps: 0 waiting for a frame, 1 freeing its textures, 2 handing it back, 3 drawing */
 
 void vita_screen(unsigned abgr);  /* platform_vita.c */
+int gxm_start(void);              /* gxm_vita.c: 0 = no picture */
+void gxm_frame(const GxFrame* f);
+int gxm_map(void* mem, uint32_t size);
+static int g_picture = -1;        /* -1: the renderer is starting */
 
 static int render_thread(void* arg) {
     (void)arg;
     rt_thread_pin(1);
+    int on = gxm_start();
+    mtx_lock(&g_lock);
+    g_picture = on;
+    cnd_broadcast(&g_cv);
+    mtx_unlock(&g_lock);
     for (;;) {
         mtx_lock(&g_lock);
         while (!g_pending) cnd_wait(&g_cv, &g_lock);
         GxFrame* f = g_pending;
         mtx_unlock(&g_lock);
+        if (on) { g_rphase = 3; gxm_frame(f); }
         g_rphase = 1;
         for (uint32_t i = 0; i < f->nretired; i++) gx_texture_free(f->retired[i]);
         g_rphase = 2;
@@ -40,7 +51,7 @@ static int render_thread(void* arg) {
         cnd_broadcast(&g_cv);
         mtx_unlock(&g_lock);
         g_rphase = 0;
-        vita_screen(0xFF400000);  /* dark blue: running */
+        if (!on) vita_screen(0xFF400000);  /* dark blue: running */
         if (overlay_take_quit_request()) {  /* the performance test is over: back to LiveArea, log complete */
             fflush(stderr);
             sceKernelExitProcess(0);
@@ -80,15 +91,21 @@ void render_start(void) {
     g_free[0] = &g_frames[0];
     g_free[1] = &g_frames[1];
     g_nfree = 2;
-    rt_log("[vita] no renderer in this probe: frames are recycled at once");
     rt_thread_start(render_thread, NULL);
+    mtx_lock(&g_lock);  /* vertex memory is mapped for the GPU from here on */
+    while (g_picture < 0) cnd_wait(&g_cv, &g_lock);
+    mtx_unlock(&g_lock);
+    if (!g_picture) rt_log("[vita] no picture: frames are recycled at once");
 }
 
-/* gx_vcache.c: the kept vertices, uncached as GPU vertex memory would be */
+/* gx_vcache.c: compact vertices, uncached and mapped for the GPU */
 void* vita_vertex_memory(uint32_t size) {
     SceUID uid = sceKernelAllocMemBlock("kept", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, NULL);
     void* base = NULL;
-    if (uid < 0 || sceKernelGetMemBlockBase(uid, &base) < 0) {
+    int rc = uid < 0 ? uid : sceKernelGetMemBlockBase(uid, &base);
+    if (rc >= 0) rc = gxm_map(base, size);
+    if (rc < 0) {
+        if (g_picture > 0) rt_fatal("vertex memory for the GPU: %u KB failed (0x%X)", size >> 10, rc);
         rt_log("[vita] uncached memory for kept vertices: allocation failed (0x%X), heap instead", uid);
         return malloc(size);
     }

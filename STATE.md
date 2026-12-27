@@ -102,7 +102,11 @@ PS4/PS5 on hold; iOS paused by the user.
   37.8 -> 27.3 ms per drawn frame; game step unchanged (~34 / 31 ms). Extra round on texture lookups,
   same day: 1P **22.8 ms**, 2P **19.0 ms** (gate of 33 ms met). The race is not faster: the game thread (~33 ms per step, 16.7 needed)
   is the limit.
-- Stage 5 (first picture, GXM renderer), **next**: not started, waits for the user's decision.
+- Stage 5, first picture (gxm_vita.c, plain colours, no textures): **tested on the Vita 2026-12-27**, one run: the 1P race matches the
+  PC in five frames; sending 6.9 ms (1P) / 5.3 ms (2P), GPU 8.0 / 7.1 ms per frame (gate of 15 ms met). Open: split screen not
+  compared, holes in the title screen's panels (frames 8100, 8700).
+- The game's 30 fps mode runs at **41 %** speed on the Vita (drawn + undrawn step 71 ms, 33.3 allowed): the game thread must get ~2.1x
+  faster. **Next, the user's decision:** look at the game logic first (recommended) or go on to stage 6 (textures).
 
 ## Online play (not worked on 2026-11-07; after the release)
 

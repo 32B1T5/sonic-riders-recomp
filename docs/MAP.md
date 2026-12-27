@@ -34,6 +34,7 @@ functions or macros (line numbers drift). Sizes are approximate line counts.
 | Topic | File | Look for |
 |---|---|---|
 | PC + Android input (SDL pads, keyboard, triggers) | host/input_sdl.c (260) | `stick8`, `trigger`, `read_gamepad`, `input_pump` |
+| Vita renderer (GXM), frame queue | vita/gxm_vita.c, vita/null_vita.c | `gxm_frame`, `draw_uniforms`, `apply_state`, `present` |
 | PC renderer (GL) | host/render_gl.c (930) | |
 | PC/Android platform glue | host/platform_host.c | |
 | Android renderer (Vulkan) | android/render_vk.c (1720) | `vk_setup`, `execute`, `spec_bits` (specialized shaders), `pipe_get`, `pcache_save`, `draw_overlay_and_touch`, `picture_rect`, `shot_request`, `pump`, `render_thread` |

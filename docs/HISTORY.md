@@ -628,3 +628,12 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Tested (hardware, CPU 500 / GPU 222, three runs each way):** GP thread 1P 32.6 -> 22.8 ms, 2P 27.7 -> 19.0 ms per drawn frame
   [confirmed]; game step and fps unchanged. PC: 0 mismatches, 124 captures identical.
 - Unproven: videos, story mode, 3-4 players; anything with a picture on the Vita.
+
+## 2026-12-27 (evening): Vita stage 5: first picture, and the 30 fps mode measured
+
+- **Wrong until now:** the notes gave the 30 fps mode 33 ms per step. It runs 60 logic steps a second and skips every second
+  drawing, so a drawn and an undrawn step share 33.3 ms. Measured (three runs, CPU 500 / GPU 222): 71 ms, 41 % speed [confirmed].
+- **Implemented:** gxm_vita.c, the race in plain colours with the game's camera, depth, blending and culling; `SR_SCREENSHOT` on the
+  Vita; `[perftest]` splits drawn and undrawn steps.
+- **Tested (hardware, one run):** five 1P race frames match the PC by eye; sending 6.9 / 5.3 ms, GPU 8.0 / 7.1 ms per frame (1P / 2P).
+- Unproven: split screen not compared; holes in the title screen's panels, cause unknown; no textures, light or effects yet.

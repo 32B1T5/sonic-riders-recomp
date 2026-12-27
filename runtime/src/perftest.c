@@ -24,6 +24,7 @@
 #include "settings.h"
 
 #define SCENE_KEY 0x8021BB64u  /* frames since the current scene started (the game's own counter) */
+#define FRAME_SKIP 0x8021BB80u  /* non-zero: this step does not draw */
 #define WIN_FROM 240u
 #define WIN_LEN 1800u
 #define NSCENES 2
@@ -49,6 +50,8 @@ typedef struct {
     uint32_t k0, k1;          /* scene frames at the window's ends */
     float work[4096];
     unsigned n;
+    double kind_ms[2];        /* steps that drew [0] and steps that skipped drawing [1] (frame_pacing.c) */
+    unsigned kind_n[2];
     int done;
 } Scene;
 
@@ -106,6 +109,8 @@ static void finish(void) {
         double p50 = s->n ? sorted[s->n / 2] : 0, p95 = s->n ? sorted[s->n * 95 / 100] : 0, mx = s->n ? sorted[s->n - 1] : 0;
         rt_log("[perftest] %s: speed %.2f, %.2f steps/s, %.2f fps; game ms per step: mean %.2f, median %.2f, p95 %.2f, max %.2f; "
                "%u of %u steps over 16.7 ms", k_names[i], speed, steps_s, fps, mean, p50, p95, mx, slow, s->n);
+        rt_log("[perftest] %s: %u steps drew, %.2f ms each; %u did not, %.2f ms each", k_names[i], s->kind_n[0],
+               s->kind_n[0] ? s->kind_ms[0] / s->kind_n[0] : 0.0, s->kind_n[1], s->kind_n[1] ? s->kind_ms[1] / s->kind_n[1] : 0.0);
         if (f)
             fprintf(f, "    \"%s\": {\"speed\": %.3f, \"steps_per_s\": %.3f, \"fps\": %.3f, \"game_ms_mean\": %.3f, \"game_ms_p50\": %.3f, "
                        "\"game_ms_p95\": %.3f, \"game_ms_max\": %.3f, \"steps_over_16ms\": %u, \"steps\": %u}%s\n",
@@ -146,7 +151,11 @@ void perftest_frame_begin(void) {
         if (!s->t0 && key >= WIN_FROM && key < WIN_FROM + 60) { s->t0 = now; s->f0 = gx_frames_presented(); s->k0 = key; }
         else if (s->t0 && key > s->k0) {
             win = idx;
-            if (s->n < 4096) s->work[s->n++] = g_end_ns ? (float)((double)(now - g_end_ns) / 1e6) : 0;
+            double ms = g_end_ns ? (double)(now - g_end_ns) / 1e6 : 0;
+            int skip = ld32(FRAME_SKIP) != 0;
+            if (s->n < 4096) s->work[s->n++] = (float)ms;
+            s->kind_ms[skip] += ms;
+            s->kind_n[skip]++;
             if (key >= s->k0 + WIN_LEN) {
                 s->k1 = key;
                 s->t1 = now;

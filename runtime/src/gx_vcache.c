@@ -374,7 +374,15 @@ int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const ui
             gx_decode_sync();  /* queued conversions write into it */
             uint32_t cap = f->cap_cverts ? f->cap_cverts : 1u << 18;
             while (cap < f->ncverts + size) cap *= 2;
+#if defined(__vita__)
+            /* the GPU reads it: a new block; the old ones, together smaller than it, stay allocated */
+            void* vita_vertex_memory(uint32_t size);
+            uint8_t* grown = vita_vertex_memory(cap);
+            if (grown && f->ncverts) memcpy(grown, f->cverts, f->ncverts);
+            f->cverts = grown;
+#else
             f->cverts = realloc(f->cverts, cap);
+#endif
             if (!f->cverts) rt_fatal("out of memory (frame)");
             f->cap_cverts = cap;
         }

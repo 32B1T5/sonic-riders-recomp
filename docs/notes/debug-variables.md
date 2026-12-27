@@ -13,7 +13,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 - `SR_MINIMIZED=1` (PC): window stays in the background. Use for every test run (the user may be using the PC).
 - `SR_HEADLESS=1` (PC): no window. `SR_NOVSYNC=1` (PC): present without vsync.
 - `SR_NOAUDIO=1`: silent host output. `SR_AUDIO=0`: mixer off. `SR_WAVOUT=<file>`: record the mixed output.
-- `SR_SCREENSHOT=<frame>[,...]` / `list` (PC): `build/shot_<frame>.png`, up to 512 frames. `SR_SHOTSTEP`: capture by frame end (from 1).
+- `SR_SCREENSHOT=<frame>[,...]` / `list` (PC): `build/shot_<frame>.png`, up to 512 frames. Vita: `ux0:data/sonicriders/shot_<frame>.bmp`, 64 frames. `SR_SHOTSTEP`: capture by frame end (from 1).
 - `SR_SCREEN=0..3` (4:3, 16:9, 2 = 16:9 (old stretched mode, removed), fit window); `SR_ANCHORLOG=<frame>`: that frame's 2D draws and their wide-screen anchors (notes/ultrawide-fov.md), `SR_FOV=80..130`, `SR_HUDSTRETCH=0/1`: screen settings for one run, not saved (notes/ultrawide-fov.md). `SR_WINDOW=WxH` (PC): the window's first size (wide captures, e.g. 3440x1440).
 - `SR_SHOTS=1` or `SR_SHOTS=a,b,c` (Switch): `shot_<frame>.bmp` at 300 … 7200, or those frames. Off by default.
 - Android only: `SR_TOUCH=0` hides the touch controls (picture compares); `SR_VK_TINYSCISSOR=1` (1-pixel scissor: GPU cost without pixels) and `SR_VK_FULLAREA=1` (whole-EFB render area) are GPU cost tests; `SR_VK_NOPUSH=1` no push descriptors. Device-lost tools (2026-11-06): `SR_VK_FAKELOST=<frame>[,...]` acts as if the device were lost after those frames (tests the rebuild); `SR_VK_DRAWS=lo-hi` sends only those draws of each frame; `SR_VK_ONEPIPE=1` keeps each pass's first pipeline; `SR_VK_FORCE=cull,depth,dtest,dwrite,dalways,blend` fixes those pipeline fields (wrong picture); `SR_VK_SWAPIMAGES=<n>` swapchain length; `SR_VK_PRETRANSFORM=1` renders pre-rotated to the panel (swapchain transform = current).
@@ -21,7 +21,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 - `SR_BUGREPORT=1` (PC/Linux): write the menu's bug-report zip at start-up (test).
 - `SR_PADS=N`: connect ports 1..N without gamepads (PC). `SR_CARD=<path>`: memory card image (both targets).
 - `SR_TEST_MENU=1` / `<tab>` / `mods`: start with the settings menu open on that tab.
-- `SR_FRAMERATE=0/1/2`: 60 fps / 30 fps / Auto for tests. `SR_TEST_GAME_LOAD_MS=DRAW[:LOGIC]`: busy-wait on the game thread to imitate a slow console.
+- `SR_FRAMERATE=0/1/2`: 60 fps / Auto / 30 fps for tests. `SR_TEST_GAME_LOAD_MS=DRAW[:LOGIC]`: busy-wait on the game thread to imitate a slow console.
 - `SR_HANDHELD_GPU=0` (Switch): don't apply the 384 MHz handheld GPU profile.
 
 **Hangs, crashes, timing**
@@ -37,7 +37,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 
 **Profiling and performance**
 - `SR_PROFILE=1`: PC sampling profiler (`tools/profile_report.py`); Switch `[profile]` lines every 10 s ("last function entered": a caller's work after a call is charged to the callee). `SR_PROFILE_WINDOW=FROM,TO`, `SR_PROFILE_OUT=<path>` (PC).
-- Vita (env.txt): `SR_PROFILE=1` as on the Switch (core 1, 40 entries + PROF tag shares; `SR_PROFILE_SECS=N` report period); `SR_GX_TIMERS=1` turns on the per-draw `[perf]` timers (off there: a clock read costs ~0.7 us); `SR_VITA_UNCACHED=0` (frame vertex arrays on the heap, not uncached memory), `SR_VITA_CPU`, `SR_VITA_STALLCORE` (docs/notes/vita-research.md).
+- Vita (env.txt): `SR_VITA_NULL=1` runs without a picture (gxm_vita.c not started); `SR_PROFILE=1` as on the Switch (core 1, 40 entries + PROF tag shares; `SR_PROFILE_SECS=N` report period); `SR_GX_TIMERS=1` turns on the per-draw `[perf]` timers (off there: a clock read costs ~0.7 us); `SR_VITA_UNCACHED=0` (frame vertex arrays on the heap, not uncached memory), `SR_VITA_CPU`, `SR_VITA_STALLCORE` (docs/notes/vita-research.md).
 - `SR_PERFTEST=1` (+ `SR_PERFTEST_OUT=<path>`): the standard performance test, see docs/PERF.md.
 - Vita test queue (no PC needed): `env.1.txt` .. `env.9.txt` in `ux0:data/sonicriders/`; each start runs the first one without a `sonicriders.<n>.log` (then `env.txt`). Blue screen = running, red = waits for the CPU clock it asked for (set it in PSVshell); the app closes by itself when `SR_PERFTEST` ends.
 - `SR_GEOSTAT=1` (with `SR_PERFTEST=1`): `[geostat]` counts of decoded vertices that repeat between steps (runtime/src/geostat.c); parses the FIFO on the game thread.

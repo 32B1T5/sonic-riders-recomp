@@ -89,8 +89,8 @@ own game files, as we do.
 - A Cortex-A57 does roughly 1.6-1.9x the work of an A9 per clock (DMIPS/MHz and SPEC-like figures). From the stock
   Switch numbers: 15-21 ms × (1020/444) × ~1.7 ≈ **60-82 ms at 444 MHz**, ~**52-73 ms at 500 MHz**. Memory latency
   on the Vita likely makes it worse.
-- **30 fps** with the game's own 30 fps mode (`8021BB7C`, one step covers two frames) needs <= 33 ms per step:
-  1.6-2.5x less work. 60 fps is out of reach. Sources of savings to check: move GX FIFO decode/draw building off the
+- **30 fps** with the game's own 30 fps mode (`8021BB7C`): the logic still runs 60 steps a second and every second step skips drawing, so
+  one drawn and one undrawn step **together** have 33.3 ms (corrected 2026-12-27; measured below). 60 fps is out of reach. Sources of savings to check: move GX FIFO decode/draw building off the
   game thread to cores 1-2 (Celosia and repentogxm both split threads this way), the recompiler's ARMv7 code quality
   (32-bit host: 64-bit helpers in `ppc.h` cost more), fewer particles/effects, 1P only.
 - 2-4 player local split screen: not realistic (4P already needs 17-19 ms on the overclocked Switch).
@@ -409,6 +409,43 @@ full `GxVertex`, so there the compact draws are expanded again at the end of the
   next FIFO bytes are handed to the GP thread. Its cost on the Vita's game thread is not measured.
 - Left for the Vita: compact draws carry no indices (the primitive type and count say them); the renderer (stage 5) needs
   one shared index table per primitive type. Not covered: other tracks, story mode, 3-4 players, videos, `SR_REPLAY`.
+
+## The game's 30 fps mode on the Vita (2026-12-27, PCH-1101) [confirmed, three runs; Auto one run]
+
+No renderer, CPU 500 / bus 222 / GPU 222 / xbar 166, `SR_PERFTEST=1`. Game thread, ms per step (`[perftest] ... steps drew`):
+
+| | Drawn step | Undrawn step | Both together (33.3 allowed) | Speed |
+| --- | --- | --- | --- | --- |
+| 1P, 30 fps mode | 49.5 | 21.3 | 70.8 | 24.6 steps/s = 41 % |
+| 2P, 30 fps mode | 50.9 | 20.3 | 71.2 | 24.5 steps/s = 41 % |
+| 1P / 2P, Auto | 47.5 / 50.0 | 19.7 / 19.7 | | 31.8 / 30.9 steps/s = 53 / 51 % |
+
+- Full speed needs the game thread about 2.1x faster. An undrawn step alone is over the 16.7 ms of a step, so skipping
+  more pictures cannot reach it either. The recompiled game logic is the limit, not the GP thread or the renderer.
+- Partial decompilations, useful to name functions only: RidersBoulevard/sonicriderste (Tournament Edition, GPL-3.0, last
+  change 2025-12) and doldecomp/sonicriders (barely started, 2022).
+
+## First picture: GXM renderer in plain colours (stage 5, 2026-12-27, PCH-1101) [confirmed in one run, 1P race]
+
+`runtime/src/platform/vita/gxm_vita.c`, on the render thread (core 1). Vertex or material colour times the average colour of the
+draw's first texture; matrices, depth, blending and culling are the game's. The 640 x 528 picture is shown 4:3. Eleven shaders are
+compiled at start with `ur0:data/libshacccg.suprx` (1.1 s); without that file the app runs on without a picture.
+
+Demo route at 60 fps (`SR_DETCLOCK=1 SR_DETSTRICT=1 SR_FRAMERATE=0`), CPU 500 / GPU 222, means of the race windows:
+
+| | Draws per frame | Sending (CPU) | GPU, after sending |
+| --- | --- | --- | --- |
+| 1P | 3,999 (up to 5,712) | **6.9 ms** (max 16.6) | 8.0 ms (max 11.6) |
+| 2P | 3,109 (up to 5,518) | **5.3 ms** (max 10.9) | 7.1 ms (max 11.2) |
+
+- The plan's gate, sending <= 15 ms, is met on the mean; the one maximum above it is in the window where the race starts.
+  Only 130-380 uniform sets per frame: most draws share the state of the one before. Textures will add to both numbers.
+- Compared by eye with the PC at the same frame: 3600, 3900, 4500, 4950 and 6600 (1P race): track, riders and camera in the
+  same place. The split screen was drawn and timed but **not compared**: the capture list ended before it (it starts at 9013).
+- **Open:** title screen, frames 8100 and 8700: holes in the panels along a slanted edge, cut at 32-pixel tiles (thin traces
+  in 2100 too). Not seen in the compared race frames. Cause unknown [uncertain].
+- Missing on purpose: textures, lighting, TEV, fog, draws that use a copy of the picture (1-2 per frame), exact scissor
+  (whole tiles only), points.
 
 ## Extra round: texture lookups (2026-12-27, PCH-1101) [confirmed, three runs each]
 
