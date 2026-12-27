@@ -96,7 +96,10 @@ PS4/PS5 on hold; iOS paused by the user.
 - Stage 2, the author's no-picture speed test on the fork owner's Vita (PCH-1101, 3.65): **done 2026-12-27**. CPU 500 /
   GPU 222, mean of three runs: game 35.6 ms (1P) / 31.9 ms (2P) per step, GP thread 46 / 35 ms per drawn frame. RAM
   identical to the PC in every compared step of the det route (after the FPU fix; its speed effect is not measured).
-- Stage 3, vertex cache + compact vertices, checked on PC: **next** (waits for the user). Renderer only after it is measured on a Vita.
+- Stage 3, kept vertices + compact vertex (gx_vcache.c): **done on PC 2026-12-27**, ~89 % of the vertices reused, data, guest
+  RAM and pictures identical to before (notes/vita-research.md). Speed not measured.
+- Stage 4, **next** (needs the user's Vita): three runs at CPU 500 with `SR_VCACHE=1` against `SR_VCACHE=0`, same build. Go on to the
+  renderer when the GP thread takes up to ~33 ms per drawn frame (1P now 46 ms).
 
 ## Online play (not worked on 2026-11-07; after the release)
 

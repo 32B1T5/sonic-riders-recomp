@@ -11,6 +11,7 @@
 #include "ppc.h"
 #include "game_addrs.h"
 #include "gx_render.h"
+#include "gx_vcache.h"
 #include "settings.h"
 #include "overlay.h"
 #include "runtime.h"
@@ -80,7 +81,8 @@ static GxFrame* frame(void) {
         { extern volatile int g_gp_phase; int ph = g_gp_phase; g_gp_phase = 3; g_frame = render_take_free_frame(); g_gp_phase = ph; }
         { uint64_t d = rt_ticks() - t; g_wait_ticks += d; g_wait_total += d; }
         g_frame->ncmds = g_frame->nverts = g_frame->nunis = g_frame->nretired = g_frame->nxchunks = g_frame->nxtabs = 0;
-        g_frame->nidx = 0;
+        g_frame->nidx = g_frame->ncverts = 0;
+        gx_vc_new_frame();
         /* the wide screen modes (gx_render.h GX_XR_WIDE_K): one factor for the whole frame */
         float k = settings_wide_k();
         g_frame->wide_k = k;
@@ -222,21 +224,13 @@ static const int k_colsize[8] = {2, 3, 4, 2, 3, 4, 0, 0};
 /* Vertex decoding: everything derived from the CP registers (VCD, VAT, array bases, matrix indices)
  * is worked out once per draw, as it cannot change inside one; every output field is written
  * explicitly. Attribute data is direct (in the stream) or indexed into an array. */
-typedef struct DAttr { int type, fmt, n; float scale; uint32_t base, stride; } DAttr;
-typedef struct DecodePlan {
-    float pnmtx, tmtx[8];       /* defaults from MATINDEX A/B */
-    int pnmtx_direct, tmtx_direct[8];
-    DAttr pos, nrm, col[2], tex[8];
-    int nrm_direct_size, nrm_idx_extra;  /* NBT: the binormal/tangent bytes to skip */
-} DecodePlan;
-
 static void dattr(DAttr* d, int type, int arr) {
     d->type = type;
     d->base = g_gx.cp[0xA0 + arr] & 0x03FFFFFF;
     d->stride = g_gx.cp[0xB0 + arr] & 0xFF;
 }
 
-static void plan_init(DecodePlan* pl, int vat) {
+void gx_plan_init(DecodePlan* pl, int vat) {
     uint32_t lo = g_gx.cp[0x50], hi = g_gx.cp[0x60];
     uint32_t a = g_gx.cp[0x70 + vat], b = g_gx.cp[0x80 + vat], cc = g_gx.cp[0x90 + vat];
     uint32_t mia = g_gx.cp[0x30], mib = g_gx.cp[0x40];
@@ -463,7 +457,12 @@ static void decode_fast(const uint8_t** pp, const FastPlan* fp, GxVertex* v) {
  * (the GP thread takes the ones not started) before anything that lets the game reuse that memory or
  * hands the frame on: draw done and tokens (gx_fifo.c), the frame's submission, and growing the
  * vertex array. SR_DECODE_HELPER=0 decodes on the GP thread as before. */
-typedef struct DecJob { FastPlan fp; GxVertex* out; uint32_t count, src; } DecJob;
+typedef struct DecJob {
+    union { FastPlan fp; CPlan cp; };  /* cp: compact vertices (gx_vcache.c) for its entry `ent` */
+    void* out;
+    uint32_t count, src;
+    int compact, ent;
+} DecJob;
 #define DJ_MAX 4096
 #define DJ_BYTES (2u << 20)
 static DecJob* g_dj;
@@ -484,7 +483,8 @@ static int dj_run_one(int helper) {
     uint64_t t = helper ? gx_ticks() : 0;
     const DecJob* j = &g_dj[i];
     const uint8_t* p = g_dj_bytes + j->src;
-    for (uint32_t k = 0; k < j->count; k++) decode_fast(&p, &j->fp, j->out + k);
+    if (j->compact) gx_vc_run(&j->cp, j->ent, p, j->count, j->out);
+    else for (uint32_t k = 0; k < j->count; k++) decode_fast(&p, &j->fp, (GxVertex*)j->out + k);
     if (helper) atomic_fetch_add_explicit(&g_dj_helper_ticks, gx_ticks() - t, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_dj_done, 1, memory_order_release);
     return 1;
@@ -552,8 +552,8 @@ static int dj_enabled(void) {
     return g_dj_on;
 }
 
-/* queue a draw's decode; 0 when it must be decoded here (no room, or the helper is off) */
-static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uint8_t* vertices, uint32_t bytes) {
+/* queue a draw's decode (fp or cp); 0 when it must be decoded here (no room, or the helper is off) */
+static int dj_queue(const FastPlan* fp, const CPlan* cp, int ent, void* out, uint32_t count, const uint8_t* vertices, uint32_t bytes) {
     if (!dj_enabled() || bytes > DJ_BYTES / 4) return 0;
     uint32_t n = atomic_load_explicit(&g_dj_pub, memory_order_relaxed);
     if (n >= DJ_MAX || g_dj_used + bytes > DJ_BYTES) {
@@ -561,7 +561,10 @@ static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uin
         n = 0;
     }
     DecJob* j = &g_dj[n];
-    j->fp = *fp;
+    if (fp) j->fp = *fp;
+    else j->cp = *cp;
+    j->compact = !fp;
+    j->ent = ent;
     j->out = out;
     j->count = count;
     j->src = g_dj_used;
@@ -574,6 +577,10 @@ static int dj_queue(const FastPlan* fp, GxVertex* out, uint32_t count, const uin
         mtx_unlock(&g_dj_lock);
     }
     return 1;
+}
+
+int gx_vc_queue(const CPlan* pl, int ent, uint8_t* out, uint32_t count, const uint8_t* src, uint32_t bytes) {
+    return dj_queue(NULL, pl, ent, out, count, src, bytes);
 }
 
 /* SR_GEOSTAT (geostat.c): the memory a decoded draw read, its key and its hashes */
@@ -772,63 +779,8 @@ static void wide_anchor(GxFrame* f, uint32_t v0, uint32_t count) {
             }
 }
 
-static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
-    if (!count) return;
-    if (g_state_dirty) {
-        uint64_t ts = gx_ticks();
-        push_state();
-        g_state_ticks += gx_ticks() - ts;
-        g_state_pushes++;
-    }
-    GxFrame* f = frame();
-    /* decode each vertex once into the frame; quads, strips and fans become index lists */
-    uint32_t out_n, kind;
-    switch (prim) {
-    case 0: case 1: out_n = count / 4 * 6; kind = GXP_TRIANGLES; break;  /* quads */
-    case 2: out_n = count / 3 * 3; kind = GXP_TRIANGLES; break;
-    case 3: case 4: out_n = count >= 3 ? (count - 2) * 3 : 0; kind = GXP_TRIANGLES; break;
-    case 5: out_n = count / 2 * 2; kind = GXP_LINES; break;
-    case 6: out_n = count >= 2 ? (count - 1) * 2 : 0; kind = GXP_LINES; break;
-    default: out_n = count; kind = GXP_POINTS; break;
-    }
-    if (!out_n) return;
-    if (f->nverts + count > f->cap_verts) gx_decode_sync();  /* queued decodes write into the array */
-    f->verts = grow(f->verts, &f->cap_verts, f->nverts + count, sizeof(GxVertex));
-    const uint8_t* p = vertices;
-    DecodePlan plan;
-    plan_init(&plan, vat);
-    FastPlan fplan;
-    fast_plan_init(&fplan, &plan);
-    static int check = -1;
-    if (check < 0) check = getenv("SR_DECODECHECK") != NULL;
-    uint64_t td = gx_ticks();
-    /* 2D in a wide mode: decoded here, the anchor needs the positions (wide_anchor) */
-    int anchor = g_gx.xf_reg[0x26] != 0 && (g_gx.xf_reg[GX_XR_WIDE_FLAGS] & GX_WIDE_HUD_43) && f->wide_k > 1.0f;
-    if (!check) {
-        if (anchor || !dj_queue(&fplan, &f->verts[f->nverts], count, vertices, count * vertex_size))
-            for (uint32_t i = 0; i < count; i++) decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
-    } else {  /* SR_DECODECHECK: the reference decoder too, compared bit for bit */
-        static unsigned long long checked, bad;
-        const uint8_t* q = vertices;
-        for (uint32_t i = 0; i < count; i++) {
-            GxVertex ref;
-            decode_planned(&q, &plan, &ref);
-            decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
-            checked++;
-            if (memcmp(&ref, &f->verts[f->nverts + i], sizeof ref) || p != q) {
-                if (bad++ < 10)
-                    rt_log("[decodecheck] mismatch: vat %d vcd %08X %08X vat %08X %08X %08X, vertex %u (stream %+d)", vat,
-                           g_gx.cp[0x50], g_gx.cp[0x60], g_gx.cp[0x70 + vat], g_gx.cp[0x80 + vat], g_gx.cp[0x90 + vat], i,
-                           (int)(p - q));
-                p = q;
-            }
-        }
-        if ((checked & ~0xFFFFFull) != ((checked - count) & ~0xFFFFFull))
-            rt_log("[decodecheck] %llu vertices compared, %llu mismatches", checked, bad);
-    }
-    if (g_geostat) geo_draw(prim, vat, count, vertices, count * vertex_size, &plan, &fplan, &f->verts[f->nverts]);  /* no helper then: the FIFO is synchronous */
-    if (anchor) wide_anchor(f, f->nverts, count);
-    g_decode_ticks += gx_ticks() - td;
+/* a draw's triangle, line or point list over the `count` vertices about to be added at f->nverts */
+static uint32_t push_indices(GxFrame* f, int prim, uint32_t count, uint32_t out_n) {
     f->idx = grow(f->idx, &f->cap_idx, f->nidx + out_n, sizeof(uint32_t));
     uint32_t* o = f->idx + f->nidx;
     const uint32_t v0 = f->nverts;
@@ -856,6 +808,112 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
         for (uint32_t i = 0; i < out_n; i++) o[k++] = v0 + i;
         break;
     }
+    f->nidx += k;
+    return k;
+}
+
+/* SR_DECODECHECK with compact vertices: every draw, kept or new, against a fresh reference conversion */
+static void check_compact(const GxFrame* f, const GxCmd* c, int vat, uint32_t count, const uint8_t* vertices) {
+    static unsigned long long checked, bad;
+    DecodePlan plan;
+    gx_plan_init(&plan, vat);
+    for (uint32_t i = 0; i < count; i++) {
+        GxVertex ref, v;
+        decode_planned(&vertices, &plan, &ref);
+        gx_vc_expand(f, c, i, &v);
+        if (memcmp(&ref, &v, sizeof ref) && bad++ < 10)
+            rt_log("[decodecheck] compact mismatch: frame %llu, vat %d vcd %08X %08X, vertex %u of %u, %s", g_frames, vat,
+                   g_gx.cp[0x50], g_gx.cp[0x60], i, count, c->copy[GXV_WHERE] == GXV_KEPT ? "display list" : "this frame's");
+    }
+    checked += count;
+    if (checked >> 20 != (checked - count) >> 20) rt_log("[decodecheck] %llu compact vertices compared, %llu mismatches", checked, bad);
+}
+
+#if !defined(__vita__)
+/* the renderers other than the Vita's read full vertices and indices */
+static void expand_compact(GxFrame* f) {
+    for (uint32_t i = 0; i < f->ncmds; i++) {
+        GxCmd* c = &f->cmds[i];
+        if (c->type != GXC_DRAW || !c->copy[GXV_WHERE]) continue;
+        uint32_t n = c->copy[GXV_COUNT];
+        f->verts = grow(f->verts, &f->cap_verts, f->nverts + n, sizeof(GxVertex));
+        for (uint32_t k = 0; k < n; k++) gx_vc_expand(f, c, k, &f->verts[f->nverts + k]);
+        c->a = f->nidx;
+        push_indices(f, (int)c->copy[GXV_PRIM], n, c->b);
+        f->nverts += n;
+    }
+}
+#endif
+
+static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
+    if (!count) return;
+    if (g_state_dirty) {
+        uint64_t ts = gx_ticks();
+        push_state();
+        g_state_ticks += gx_ticks() - ts;
+        g_state_pushes++;
+    }
+    GxFrame* f = frame();
+    /* decode each vertex once into the frame; quads, strips and fans become index lists */
+    uint32_t out_n, kind;
+    switch (prim) {
+    case 0: case 1: out_n = count / 4 * 6; kind = GXP_TRIANGLES; break;  /* quads */
+    case 2: out_n = count / 3 * 3; kind = GXP_TRIANGLES; break;
+    case 3: case 4: out_n = count >= 3 ? (count - 2) * 3 : 0; kind = GXP_TRIANGLES; break;
+    case 5: out_n = count / 2 * 2; kind = GXP_LINES; break;
+    case 6: out_n = count >= 2 ? (count - 1) * 2 : 0; kind = GXP_LINES; break;
+    default: out_n = count; kind = GXP_POINTS; break;
+    }
+    if (!out_n) return;
+    static int check = -1;
+    if (check < 0) check = getenv("SR_DECODECHECK") != NULL;
+    uint64_t td = gx_ticks();
+    /* 2D in a wide mode: decoded here, the anchor needs the positions (wide_anchor) */
+    int anchor = g_gx.xf_reg[0x26] != 0 && (g_gx.xf_reg[GX_XR_WIDE_FLAGS] & GX_WIDE_HUD_43) && f->wide_k > 1.0f;
+    GxCmd tc;
+    memset(&tc, 0, sizeof tc);
+    uint32_t k = out_n, first = 0;
+    if (!anchor && gx_vc_on() && gx_vc_draw(f, &tc, prim, vat, count, vertices, count * vertex_size, check)) {
+        if (check) check_compact(f, &tc, vat, count, vertices);
+        g_decode_ticks += gx_ticks() - td;
+        goto textures;
+    }
+    first = f->nidx;
+    if (f->nverts + count > f->cap_verts) gx_decode_sync();  /* queued decodes write into the array */
+    f->verts = grow(f->verts, &f->cap_verts, f->nverts + count, sizeof(GxVertex));
+    const uint8_t* p = vertices;
+    DecodePlan plan;
+    gx_plan_init(&plan, vat);
+    FastPlan fplan;
+    fast_plan_init(&fplan, &plan);
+    if (!check) {
+        if (anchor || !dj_queue(&fplan, NULL, -1, &f->verts[f->nverts], count, vertices, count * vertex_size))
+            for (uint32_t i = 0; i < count; i++) decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
+    } else {  /* SR_DECODECHECK: the reference decoder too, compared bit for bit */
+        static unsigned long long checked, bad;
+        const uint8_t* q = vertices;
+        for (uint32_t i = 0; i < count; i++) {
+            GxVertex ref;
+            decode_planned(&q, &plan, &ref);
+            decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
+            checked++;
+            if (memcmp(&ref, &f->verts[f->nverts + i], sizeof ref) || p != q) {
+                if (bad++ < 10)
+                    rt_log("[decodecheck] mismatch: vat %d vcd %08X %08X vat %08X %08X %08X, vertex %u (stream %+d)", vat,
+                           g_gx.cp[0x50], g_gx.cp[0x60], g_gx.cp[0x70 + vat], g_gx.cp[0x80 + vat], g_gx.cp[0x90 + vat], i,
+                           (int)(p - q));
+                p = q;
+            }
+        }
+        if ((checked & ~0xFFFFFull) != ((checked - count) & ~0xFFFFFull))
+            rt_log("[decodecheck] %llu vertices compared, %llu mismatches", checked, bad);
+    }
+    if (g_geostat) geo_draw(prim, vat, count, vertices, count * vertex_size, &plan, &fplan, &f->verts[f->nverts]);  /* no helper then: the FIFO is synchronous */
+    if (anchor) wide_anchor(f, f->nverts, count);
+    g_decode_ticks += gx_ticks() - td;
+    k = push_indices(f, prim, count, out_n);
+    f->nverts += count;
+textures:
     /* unimplemented features in use, for the [perf] line: indirect stages (genmode bits 16-18),
      * fog (BP 0xF1 bits 21-23, the fog type), Z textures (BP 0xF4 bits 2-3) */
     if ((g_gx.bp[0x00] >> 16) & 7) g_feat_ind++;
@@ -863,7 +921,6 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     if ((g_gx.bp[0xF4] >> 2) & 3) g_feat_ztex++;
     /* textures used by the enabled TEV stages, looked up first: a lookup may queue a texture blit,
      * which must come before the draw */
-    GxCmd tc;
     for (int i = 0; i < 8; i++) tc.tex[i] = -1;
     int stages = (int)((g_gx.bp[0x00] >> 10) & 15) + 1;
     for (int s = 0; s < stages; s++) {
@@ -887,11 +944,10 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     }
     GxCmd* c = push_cmd(GXC_DRAW);
     c->prim = (uint8_t)kind;
-    c->a = f->nidx;
+    c->a = first;
     c->b = k;
     memcpy(c->tex, tc.tex, sizeof c->tex);
-    f->nverts += count;
-    f->nidx += k;
+    memcpy(c->copy, tc.copy, sizeof c->copy);
     g_verts_total += count;
 }
 
@@ -943,6 +999,9 @@ static void efb_copy(uint32_t v) {
         game_mods_frame();
         push_cmd(GXC_PRESENT);
         gx_decode_sync();
+#if !defined(__vita__)
+        expand_compact(g_frame);
+#endif
         uint32_t ndraws = 0;
         for (uint32_t i = 0; i < g_frame->ncmds; i++) ndraws += g_frame->cmds[i].type == GXC_DRAW;
         uint64_t ts = rt_ticks();
@@ -1031,6 +1090,7 @@ static void efb_copy(uint32_t v) {
                        g_decode_ticks * 1000.0 / 40500000.0 / 120,
                        atomic_exchange(&g_dj_helper_ticks, 0) * 1000.0 / 40500000.0 / 120, g_state_ticks * 1000.0 / 40500000.0 / 120, g_state_pushes / 120);
                 g_decode_ticks = g_state_ticks = 0;
+                gx_vc_perf(120);
                 g_state_pushes = 0;
                 rt_log("[perf]   EFB copies to textures/frame %.1f, from depth %.1f, target format codes seen %04X",
                        g_feat_copies / 120.0, g_feat_copy_z / 120.0, g_feat_copy_fmts);

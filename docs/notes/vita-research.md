@@ -354,7 +354,7 @@ PCH-2000 at CPU 500 / bus 222 / GPU 222 / xbar 166, `SR_PERFTEST=1`, probe witho
 
 Question: would keeping decoded vertices save most of the GP thread's decode time, and do the game's cache flushes
 say when a kept copy is stale? Measured on PC with `SR_GEOSTAT=1` in the two `SR_PERFTEST` attract races (1,800
-steps each), a game recompiled with `RECOMP_DCNOTE=1`. Counts only: no speed was measured, nothing ran on a Vita.
+steps each), a game recompiled with `RECOMP_DCNOTE=1` (since stage 3 the notices are always there on Windows and Vita: `GX_DCNOTE`). Counts only: no speed was measured, nothing ran on a Vita.
 
 | Per game step | 1P (Metal City) | 2P split |
 | --- | --- | --- |
@@ -382,6 +382,33 @@ steps each), a game recompiled with `RECOMP_DCNOTE=1`. Counts only: no speed was
   at 32 bytes [likely: derived from the new/different counts]. The cache needs the compact vertex.
 - Not covered: other tracks, menus, story mode, 3-4 players, a whole race (30 s windows). In normal play the FIFO is
   parsed on another thread, so a cache must keep flushes and draws in order (here the FIFO was parsed on the game thread).
+
+## Kept vertices and the compact vertex (stage 3, 2026-12-27, PC) [implemented; exactness confirmed on PC; speed not measured]
+
+`runtime/src/gx_vcache.c` (how it works: its head comment). Display lists are converted once to a compact vertex (12-24
+bytes, 12 formats seen) and reused until a page they were read from is flushed by the game or written by a device.
+On by default for the Vita (`SR_VCACHE=0` = the old way), off elsewhere: the GL, Vulkan and deko3d renderers read the
+full `GxVertex`, so there the compact draws are expanded again at the end of the frame, for comparisons only.
+
+| Per presented frame, race windows | 1P | 2P |
+| --- | --- | --- |
+| Vertices reused | 31,189 (88.7 %) | 27,692 (89.2 %) |
+| Converted because they changed | 3,033 | 1,657 |
+| Converted, new or pushed out | ~200 | ~100 |
+| Immediate draws (converted, kept for the frame only) | 722 | 1,574 |
+| Copies held | up to 2.6 MB of 16 | up to 2.4 MB |
+
+- **Decoded data:** `SR_DECODECHECK=1` compares every draw, kept ones included, with a fresh reference conversion: 0
+  mismatches in ~190 M vertices with the FIFO on the game thread, ~185 M on the GP thread, ~188 M with 1 MB of memory
+  (`SR_VCACHE_MB=1`) and ~252 M over title, menus, character select and a Normal Race.
+- **Control:** a build that dropped the flush notices gave 13.1 M mismatches in the same route: the check sees stale copies.
+- **Guest RAM:** identical to the old reference in all 11,306 steps of the det route.
+- **Pictures, old build against new, byte for byte:** 74 frames of the demo races (cache on), 74 (cache off), 74 in 16:9
+  (cache on), 46 of the menus and the Normal Race. Two runs only compare when they start with the same memory card file.
+- The game makes ~27,000 cache flushes per step, so `ppc_dcnote` only lists the page; the list is stamped once before the
+  next FIFO bytes are handed to the GP thread. Its cost on the Vita's game thread is not measured.
+- Left for the Vita: compact draws carry no indices (the primitive type and count say them); the renderer (stage 5) needs
+  one shared index table per primitive type. Not covered: other tracks, story mode, 3-4 players, videos, `SR_REPLAY`.
 
 ## Second Vita: first run (2026-12-27, PCH-1101, firmware 3.65) [confirmed, one run]
 

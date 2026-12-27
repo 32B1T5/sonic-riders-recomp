@@ -23,6 +23,8 @@
 #include "geostat.h"
 #include "gx.h"
 #include "gx_render.h"
+#include "memnote.h"
+#include "ppc.h"
 #include "runtime.h"
 
 #define OS_INTERRUPT_PI_PE_TOKEN  18
@@ -341,7 +343,11 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
         if (cmd == 0x00) { i++; continue; }                             /* NOP */
         if (cmd == 0x08) {                                              /* LOAD_CP_REG */
             if (left < 6) break;
-            g_gx.cp[p[i + 1]] = rd32(p + i + 2);
+            uint32_t reg = p[i + 1], v = rd32(p + i + 2);
+            if (g_gx.cp[reg] != v) {
+                g_gx.cp[reg] = v;
+                if (reg >= 0x50 && (reg & 0xF) < (reg < 0xA0 ? 16 : 12)) g_gx.cp_gen++;  /* not the matrix arrays */
+            }
             i += 6;
             continue;
         }
@@ -679,8 +685,11 @@ static void burst_out(const uint8_t* b, int size) {
         }
     }
     if ((CP_CR & 0x11) == 0x11) {  /* GP read enable + linked: immediate mode */
+        mem_notes_publish();
         if (g_gx_async) ring_push(b, (size_t)size);
         else gp_feed(b, (size_t)size);
+    } else {
+        ppc_dcnote(w | 0x80000000u);  /* a display list being recorded */
     }
 }
 

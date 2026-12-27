@@ -66,8 +66,23 @@ typedef struct GxCmd {
     uint16_t pad;
     uint32_t a, b;            /* DRAW: first index, index count. STATE: uniforms index, chunk table index */
     int32_t tex[8];           /* DRAW: texture ids per texmap (-1: none) */
-    uint32_t copy[12];        /* COPY: see gx_render.c efb_copy */
+    uint32_t copy[12];        /* COPY: see gx_render.c efb_copy. DRAW with kept vertices: GXV_* */
 } GxCmd;
+
+/* A draw's vertices in the compact format (gx_vcache.c): only the attributes it has, `count` vertices of
+ * g_gx_layouts[layout].stride bytes at gx_vertex_data(). GXC_DRAW fields in GxCmd.copy; GXV_WHERE 0 = none: the
+ * draw uses GxFrame.verts and idx. Compact draws have no indices (b = how many the GX primitive makes). Only
+ * the Vita's renderer gets them as they are; for the others gx_render.c expands them before the frame is handed on. */
+enum { GXV_WHERE, GXV_OFF, GXV_COUNT, GXV_LAYOUT, GXV_PRIM /* GX primitive 0-7 */, GXV_MTXA, GXV_MTXB /* MATINDEX A/B */ };
+enum { GXV_FULL, GXV_KEPT, GXV_FRAME };
+typedef struct GxAttr { uint8_t n, fmt, off; float scale; } GxAttr;  /* n 0: absent; fmt u8 s8 u16 s16 float, times scale */
+typedef struct GxLayout {
+    GxAttr pos, nrm, tex[8];
+    uint8_t col[2];           /* RGBA8: 1 + offset, 0: absent (white) */
+    uint8_t mtx[9];           /* position, texture 0-7 matrix index: 1 + offset of its byte, 0: from MATINDEX */
+    uint8_t stride;
+} GxLayout;
+extern GxLayout g_gx_layouts[];
 
 /* a decoded texture, created on the guest side, uploaded by the backend */
 typedef struct GxTexture {
@@ -86,6 +101,7 @@ typedef struct GxFrame {
     uint32_t* xchunks; uint32_t nxchunks, cap_xchunks;  /* XF memory chunk copies (GX_XFM_CHUNK words) */
     GxXTab* xtabs; uint32_t nxtabs, cap_xtabs;
     int* retired; uint32_t nretired, cap_retired;  /* texture ids to free after this frame */
+    uint8_t* cverts; uint32_t ncverts, cap_cverts; /* bytes: compact vertices of this frame only (GXV_FRAME) */
     float wide_k;                                  /* EFB width factor of this frame (settings_wide_k) */
 } GxFrame;
 
@@ -96,6 +112,7 @@ void render_submit(GxFrame* f);               /* hands a finished frame over; bl
 GxFrame* render_take_free_frame(void);        /* an empty frame to fill */
 GxTexture* gx_texture_get(int id);            /* backend side lookup */
 void gx_texture_free(int id);                 /* backend: a retired texture is no longer in use */
+const uint8_t* gx_vertex_data(const GxFrame* f, const GxCmd* c);
 int render_poll_quit(void);
 
 #ifdef __cplusplus

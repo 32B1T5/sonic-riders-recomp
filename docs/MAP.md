@@ -15,6 +15,7 @@ functions or macros (line numbers drift). Sizes are approximate line counts.
 | Frame pacing, 30/60/Auto, RAM hash/dump tools | frame_pacing.c (490) | `ram_hash`, `set_steps`, `SR_RAMDUMPAT` |
 | Thread scheduler (guest threads) | sched.c (620) | |
 | GX FIFO parse, draw decode | gx_fifo.c (760), gx_render.c (870) | `decode_vertex`, `gx_draw` |
+| Kept vertices, changed-memory notices | gx_vcache.c, memnote.h, ppc.h | `gx_vc_draw`, `mem_notes_publish`, `ppc_dcnote` |
 | Textures | gx_texture.c (410) | `gx_texture_get` |
 | Shader keys | gx_shader_key.c | |
 | Audio (AX / DSP) | ax.c (470), dsp.c (440), audio_out.c | |

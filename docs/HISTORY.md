@@ -603,3 +603,11 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   in one or two words from step 3950. RAM dumps showed an integer turned into 0: the Vita's threads start with the FPU
   flushing denormals to zero. Fixed in platform_vita.c; 1,131 of 1,131 compared steps now match [confirmed].
 - New: test queue `env.<n>.txt`, `SR_RAMHASH_EVERY`. Unproven: speed after the FPU fix, anything outside the two demo races.
+
+## 2026-12-27 (night): Vita stage 3: display lists kept converted, compact vertex (PC)
+
+- **Implemented:** gx_vcache.c keeps converted display lists (12-24 bytes per vertex instead of 160) until the game flushes
+  or a device writes their memory; ~89 % of the race vertices are reused. On for the Vita, off elsewhere.
+- **Tested on PC:** 0 mismatches in ~815 M vertices compared, guest RAM identical in 11,306 steps, 268 captures identical to
+  the build before (demo races on / off / 16:9, menus and a Normal Race) [confirmed]. The control build without flush notices fails.
+- The Vita build links; nothing was sent to a console. Unproven: any speed gain, other tracks, story mode, 3-4 players.

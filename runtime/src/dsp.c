@@ -16,7 +16,7 @@
 #include <threads.h>
 #include <time.h>
 
-#include "geostat.h"
+#include "memnote.h"
 #include "runtime.h"
 
 #define OS_INTERRUPT_DSP_AI   5
@@ -283,7 +283,7 @@ static void aram_dma(void) {
         if (n > ARAM_SIZE - a) n = ARAM_SIZE - a;
         if (to_mm) {
             memcpy(mem_phys(mm + done), g_aram + a, n);
-            if (g_geostat) geostat_note(mm + done, n);
+            mem_note(mm + done, n);
         }
         else memcpy(g_aram + a, mem_phys(mm + done), n);
         done += n;

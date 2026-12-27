@@ -56,7 +56,10 @@ void render_start(void) {
      * of each cache line before it is written: ~4-12% more steps/s in the demos, 2026-11-04); 64K vertices per
      * frame (races peak near 46K). SR_VITA_UNCACHED=0: on the heap, as before */
     const char* unc = getenv("SR_VITA_UNCACHED");
-    if (!unc || atoi(unc) != 0) {
+    int gx_vc_on(void);
+    if (gx_vc_on()) {
+        /* draws are compact (gx_vcache.c): only 2D in a wide mode uses these arrays */
+    } else if (!unc || atoi(unc) != 0) {
         enum { CAP = 65536 };
         unsigned size = (unsigned)(2 * CAP * sizeof(GxVertex) + 0xFFFFF) & ~0xFFFFFu;
         SceUID uid = sceKernelAllocMemBlock("verts", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, NULL);
@@ -79,6 +82,17 @@ void render_start(void) {
     g_nfree = 2;
     rt_log("[vita] no renderer in this probe: frames are recycled at once");
     rt_thread_start(render_thread, NULL);
+}
+
+/* gx_vcache.c: the kept vertices, uncached as GPU vertex memory would be */
+void* vita_vertex_memory(uint32_t size) {
+    SceUID uid = sceKernelAllocMemBlock("kept", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, NULL);
+    void* base = NULL;
+    if (uid < 0 || sceKernelGetMemBlockBase(uid, &base) < 0) {
+        rt_log("[vita] uncached memory for kept vertices: allocation failed (0x%X), heap instead", uid);
+        return malloc(size);
+    }
+    return base;
 }
 
 GxFrame* render_take_free_frame(void) {

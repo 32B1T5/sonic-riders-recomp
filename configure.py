@@ -234,7 +234,7 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
             n.variable("cc", cmd_path(os.path.join(lm, "bin", "x86_64-w64-mingw32-clang.exe"), program=True))
             n.variable("cxx", cmd_path(os.path.join(lm, "bin", "x86_64-w64-mingw32-clang++.exe"), program=True))
             hostinc = "%s -Iruntime/include/compat -I%s/include/SDL2 -DSDL_MAIN_HANDLED -D_WIN32_WINNT=0x0A00" % (inc, sdl)
-            n.variable("cflags", "-std=gnu11 -g " + hostinc)
+            n.variable("cflags", "-std=gnu11 -g -DGX_DCNOTE " + hostinc)
             n.variable("cxxflags", "-std=c++20 -g " + hostinc)
             # a windowed program (no console window); the log goes to sonicriders.log then (platform_host.c)
             n.variable("ldflags", "-g -static-libstdc++ -static-libgcc -L%s/lib -lSDL2 -lopengl32 -lwinmm -lws2_32 -Wl,--subsystem,windows -Wl,-Map=%s/sonicriders.map" % (sdl, OUT))
@@ -276,7 +276,7 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
         n.variable("cc", vsdk + "/bin/arm-vita-eabi-gcc")
         n.variable("cxx", vsdk + "/bin/arm-vita-eabi-g++")
         vinc = "-Iruntime/include/compat_vita -I%s/arm-vita-eabi/include %s" % (vsdk, inc)
-        n.variable("cflags", "-std=gnu11 -g %s %s" % (arch, vinc))
+        n.variable("cflags", "-std=gnu11 -g -DGX_DCNOTE %s %s" % (arch, vinc))
         n.variable("cxxflags", "-std=gnu++20 -g %s %s -fno-rtti -fno-exceptions" % (arch, vinc))
         # -Wl,-q keeps the relocations vita-elf-create needs
         n.variable("ldflags", "-g %s -Wl,-q -Wl,--gc-sections -Wl,-Map,%s/sonicriders.map -lkubridge_stub -lScePower_stub -lSceDisplay_stub "

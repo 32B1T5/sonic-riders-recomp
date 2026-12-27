@@ -15,6 +15,7 @@ extern "C" {
 
 typedef struct GxState {
     uint32_t cp[256];         /* CP registers (VCD, VAT, array bases/strides, matrix indices) */
+    uint32_t cp_gen;          /* counts changes of the vertex format or arrays (cp 0x50-0xBB) */
     uint32_t bp[256];         /* BP registers (24-bit values) */
     uint32_t bp_mask;
     uint32_t konst[8];        /* TEV konstant colors: BP 0xE0-0xE7 written with bit 23 set */

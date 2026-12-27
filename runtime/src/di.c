@@ -12,7 +12,7 @@
 #include "game_addrs.h"
 #include <stdlib.h>
 
-#include "geostat.h"
+#include "memnote.h"
 #include "runtime.h"
 
 #define OS_INTERRUPT_PI_DI 21
@@ -58,7 +58,7 @@ static void dma_from_disc(uint64_t offset, uint32_t addr, uint32_t len) {
     size_t got = disc_read(offset, mem_phys(pa), len);
     g_read_ticks += rt_ticks() - t;
     if (got != len) memset(mem_phys(pa) + got, 0, len - got);
-    if (g_geostat) geostat_note(pa, len);
+    mem_note(pa, len);
     g_read_bytes += len;
 }
 
