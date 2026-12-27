@@ -245,6 +245,10 @@ static void ram_hash(void) {
             if (f) { fwrite(mem_phys(0), 1, GUEST_RAM_SIZE, f); fclose(f); }
         }
     }
+    /* SR_RAMHASH_EVERY=<n>: only every n-th step (a hash of all RAM takes the Vita longer than a step) */
+    static unsigned every;
+    if (!every) every = getenv("SR_RAMHASH_EVERY") && atoi(getenv("SR_RAMHASH_EVERY")) > 0 ? (unsigned)atoi(getenv("SR_RAMHASH_EVERY")) : 1;
+    if (step % every) { step++; return; }
     char line[64 + 28 * 9];
     /* SR_RAMHASH_KEY=<address>: also log that u32 (e.g. 8021BB64, frames since the race scene started),
      * to line up two runs whose loading took a different number of frames */
