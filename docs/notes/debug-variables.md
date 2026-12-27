@@ -39,6 +39,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 - `SR_PROFILE=1`: PC sampling profiler (`tools/profile_report.py`); Switch `[profile]` lines every 10 s ("last function entered": a caller's work after a call is charged to the callee). `SR_PROFILE_WINDOW=FROM,TO`, `SR_PROFILE_OUT=<path>` (PC).
 - Vita (env.txt): `SR_PROFILE=1` as on the Switch (core 1, 40 entries + PROF tag shares; `SR_PROFILE_SECS=N` report period); `SR_GX_TIMERS=1` turns on the per-draw `[perf]` timers (off there: a clock read costs ~0.7 us); `SR_VITA_UNCACHED=0` (frame vertex arrays on the heap, not uncached memory), `SR_VITA_CPU`, `SR_VITA_STALLCORE` (docs/notes/vita-research.md).
 - `SR_PERFTEST=1` (+ `SR_PERFTEST_OUT=<path>`): the standard performance test, see docs/PERF.md.
+- Vita test queue (no PC needed): `env.1.txt` .. `env.9.txt` in `ux0:data/sonicriders/`; each start runs the first one without a `sonicriders.<n>.log` (then `env.txt`). Blue screen = running, red = waits for the CPU clock it asked for (set it in PSVshell); the app closes by itself when `SR_PERFTEST` ends.
 - `SR_GEOSTAT=1` (with `SR_PERFTEST=1`): `[geostat]` counts of decoded vertices that repeat between steps (runtime/src/geostat.c); parses the FIFO on the game thread. Its "notice" lines need the game recompiled with `RECOMP_DCNOTE=1` in the environment of gcrecomp.py/ninja (dcbf/dcbst/dcbi call `ppc_dcnote`; off: output unchanged).
 - `SR_GPU_AB=1` (Switch): GPU timestamps and shader counters, alternating XF paths per frame.
 

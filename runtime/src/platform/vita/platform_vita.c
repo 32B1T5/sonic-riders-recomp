@@ -4,6 +4,8 @@
  * Files (ux0:data/sonicriders/):
  *   *.iso               the user's own disc image (GXEE8P, the first .iso/.gcm found)
  *   env.txt             KEY=VALUE lines (SR_PERFTEST=1, SR_VITA_CPU=444, ...), there being no environment
+ *   env.1.txt .. 9      a queue of test runs without a PC: each start takes the first one whose log
+ *                       (sonicriders.<n>.log) is not there yet, then env.txt once all are done
  *   saves/card_a.raw    memory card in slot A
  *   sonicriders.log     log of the last session (the previous one: sonicriders.prev.log)
  *
@@ -21,6 +23,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include <psp2/display.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/dmac.h>
 #include <psp2/kernel/processmgr.h>
@@ -41,6 +44,25 @@
 int _newlib_heap_size_user = 192 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 8 * 1024 * 1024;
 
+/* One plain colour, as there is no renderer: shows that a run is going (blue) or waits for the CPU clock
+ * (red), and gives PSVshell a frame buffer to draw its menu in. Called once per frame. */
+void vita_screen(unsigned abgr) {
+    enum { SIZE = 2 * 1024 * 1024 };  /* 960 x 544 x 4 rounded up to the CDRAM granularity */
+    static unsigned* px;
+    static unsigned shown;
+    if (!px) {
+        SceUID uid = sceKernelAllocMemBlock("screen", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, SIZE, NULL);
+        void* base = NULL;
+        if (uid < 0 || sceKernelGetMemBlockBase(uid, &base) < 0) return;
+        px = base;
+    }
+    if (shown != abgr) for (int i = 0; i < 960 * 544; i++) px[i] = abgr;
+    shown = abgr;
+    SceDisplayFrameBuf fb = {sizeof fb, px, 960, SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, 960, 544};
+    sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+}
+
 /* SR_VITA_CPU (MHz, default 444: the highest step Sony allowed; 500 needs an overclock plugin), GPU 222.
  * The clocks actually granted are logged: PSVshell or another plugin may override them. */
 static void set_clocks(void) {
@@ -51,6 +73,14 @@ static void set_clocks(void) {
     int r3 = scePowerSetGpuClockFrequency(222);
     int r4 = scePowerSetGpuXbarClockFrequency(166);
     rt_log("[vita] clocks asked: CPU %d, bus 222, GPU 222, xbar 166 (rc %X %X %X %X)", cpu, r1, r2, r3, r4);
+    if (cpu > 444 && scePowerGetArmClockFrequency() < cpu - 10) {
+        rt_log("[vita] CPU %d not granted (%d): waiting for an overclock plugin", cpu, scePowerGetArmClockFrequency());
+        fflush(stderr);
+        while (scePowerGetArmClockFrequency() < cpu - 10) {
+            vita_screen(0xFF000080);  /* dark red */
+            sceKernelDelayThread(16000);
+        }
+    }
     rt_log("[vita] clocks now: CPU %d, bus %d, GPU %d, xbar %d MHz", scePowerGetArmClockFrequency(),
            scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
 }
@@ -166,16 +196,30 @@ void platform_init(void) {
     vita_mark("platform_init");
     mkdir(BASE_DIR, 0777);
     mkdir(BASE_DIR "/saves", 0777);
-    remove(BASE_DIR "/sonicriders.prev.log");
-    rename(BASE_DIR "/sonicriders.log", BASE_DIR "/sonicriders.prev.log");
-    if (freopen(BASE_DIR "/sonicriders.log", "w", stderr)) {
+    char env[64] = BASE_DIR "/env.txt", log[64] = BASE_DIR "/sonicriders.log";
+    int run = 0;
+    for (int i = 1; i <= 9 && !run; i++) {
+        char e[64], l[64];
+        struct stat st;
+        snprintf(e, sizeof e, BASE_DIR "/env.%d.txt", i);
+        snprintf(l, sizeof l, BASE_DIR "/sonicriders.%d.log", i);
+        if (stat(e, &st) != 0 || stat(l, &st) == 0) continue;
+        run = i;
+        strcpy(env, e);
+        strcpy(log, l);
+    }
+    if (!run) {
+        remove(BASE_DIR "/sonicriders.prev.log");
+        rename(BASE_DIR "/sonicriders.log", BASE_DIR "/sonicriders.prev.log");
+    }
+    if (freopen(log, "w", stderr)) {
         /* a large buffer: rt_log flushes at most once a second (per-line writes cost milliseconds here);
          * SR_LOGSYNC=1 in env.txt flushes every line (log.c), boot.txt keeps the start-up steps */
         static char logbuf[64 * 1024];
         setvbuf(stderr, logbuf, _IOFBF, sizeof logbuf);
     }
     rt_log("[vita] Sonic Riders native port (probe); log started");
-    FILE* f = fopen(BASE_DIR "/env.txt", "r");
+    FILE* f = fopen(env, "r");
     if (f) {
         static char line[8192];
         while (fgets(line, sizeof line, f)) {

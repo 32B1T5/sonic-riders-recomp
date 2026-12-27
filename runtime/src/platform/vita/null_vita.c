@@ -2,12 +2,15 @@
  * PC's SR_HEADLESS mode does (render_gl.c), so the game thread's own work can be measured (SR_PERFTEST);
  * the controller is port 0 with nothing pressed, plus SR_INPUT scripts (input_script.c). */
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <threads.h>
 
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 
 #include "gx_render.h"
+#include "overlay.h"
 #include "runtime.h"
 
 static mtx_t g_lock;
@@ -17,6 +20,8 @@ static GxFrame* g_free[2];
 static int g_nfree;
 static GxFrame* g_pending;
 static volatile int g_rphase;  /* stall dumps: 0 waiting for a frame, 1 freeing its textures, 2 handing it back */
+
+void vita_screen(unsigned abgr);  /* platform_vita.c */
 
 static int render_thread(void* arg) {
     (void)arg;
@@ -35,6 +40,11 @@ static int render_thread(void* arg) {
         cnd_broadcast(&g_cv);
         mtx_unlock(&g_lock);
         g_rphase = 0;
+        vita_screen(0xFF400000);  /* dark blue: running */
+        if (overlay_take_quit_request()) {  /* the performance test is over: back to LiveArea, log complete */
+            fflush(stderr);
+            sceKernelExitProcess(0);
+        }
     }
     return 0;
 }
