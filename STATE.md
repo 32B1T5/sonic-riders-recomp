@@ -1,4 +1,4 @@
-# State (2026-11-07)
+# State (2026-12-27 for Vita; the rest 2026-11-07)
 
 Read this at the start of every session. Rewrite it in place at the end of each session (never append). Stories
 behind each line: `grep` the date, issue number or topic in [docs/HISTORY.md](docs/HISTORY.md). Durable facts
@@ -87,7 +87,15 @@ Last hardware test: 2026-10-30 (overclocked, switch-remote), see Online; `perf/r
 ## Wish list / paused
 
 Picture enhancements (resolution scale, bloom, HD textures); edge-anchored HUD for ultrawide; boost effect (top).
-PS4/PS5 on hold; Vita (branch `vita`, notes/vita-research.md) and iOS paused by the user.
+PS4/PS5 on hold; iOS paused by the user.
+
+## PS Vita (branch `vita` only; staged, can be paused after any stage)
+
+- Stage 1, how much geometry repeats: **done on PC 2026-12-27** (notes/vita-research.md, `SR_GEOSTAT=1`). ~90 % of the
+  vertices could come from a cache; dcbf/dcbst/dcbi + DMA announced every change in the two demo races.
+- Stage 2, repeat the author's no-picture speed test on the fork owner's Vita (PCH-1101, 3.65): **next**. Needs VitaSDK +
+  the kubridge package, then three `SR_PERFTEST=1` runs at CPU 500 / GPU 222 and the RAM hash against the PC.
+- Stage 3, vertex cache + compact vertices, checked on PC: not started. Renderer only after it is measured on a Vita.
 
 ## Online play (not worked on 2026-11-07; after the release)
 

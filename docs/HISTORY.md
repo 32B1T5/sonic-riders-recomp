@@ -578,3 +578,14 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   report" zip (PC/Linux): tested on Windows with SR_BUGREPORT=1 (zip valid, 5 files) [Linux not compiled].
 - Research: no public look-back camera code found; plans in docs/notes/plans-2026-11.md (look-back, boost
   toggle, launcher, building on Linux/Android, icons per device). Online play: not worked on this session.
+
+## 2026-12-27: Vita stage 1: how much decoded geometry repeats (PC measurement, fork)
+
+- Question: is a cache of decoded vertices worth building for the Vita, and can the game's cache flushes keep it right?
+- **Implemented:** `SR_GEOSTAT=1` (runtime/src/geostat.c, hooks in gx_render.c, di.c, dsp.c, perftest.c) and the
+  `RECOMP_DCNOTE=1` recompile switch; default recompiler output compared with the old one: identical, 38 files.
+- **Tested (PC, two demo races, 1,800 steps each):** same list and content as the last step 76.5 % of vertices in 1P,
+  64.1 % in 2P; ~90 % in both with repeats inside a step; changes no flush announced: 0. Control run without the flush
+  hooks reported every change as unannounced [confirmed for these scenes].
+- Unproven: any speed gain (nothing ran on a Vita), other tracks and modes, the order of flushes and draws with the
+  GP thread on. Numbers and limits: docs/notes/vita-research.md.

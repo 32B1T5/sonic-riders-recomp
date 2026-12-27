@@ -350,6 +350,39 @@ PCH-2000 at CPU 500 / bus 222 / GPU 222 / xbar 166, `SR_PERFTEST=1`, probe witho
   GP thread (51-65 ms per drawn race frame) is the bigger gap, and the renderer design decides it. Paused by the
   user the same day before any code.
 
+## How much geometry repeats (2026-12-27, PC) [confirmed for the two demo races]
+
+Question: would keeping decoded vertices save most of the GP thread's decode time, and do the game's cache flushes
+say when a kept copy is stale? Measured on PC with `SR_GEOSTAT=1` in the two `SR_PERFTEST` attract races (1,800
+steps each), a game recompiled with `RECOMP_DCNOTE=1`. Counts only: no speed was measured, nothing ran on a Vita.
+
+| Per game step | 1P (Metal City) | 2P split |
+| --- | --- | --- |
+| Vertices decoded | 34,630 | 32,472 |
+| Display list, same as in the last step | 76.5 % | 64.1 % |
+| Display list, same, drawn again in this step | 13.8 % | 25.4 % |
+| Display list, changed (positions/normals: animated models) | 6.8 % | 3.9 % |
+| Display list, new or same but older | 0.8 % | 0.8 % |
+| Immediate draws (HUD, effects) | 2.2 % | 5.7 % |
+| Changed with **no** dcbf/dcbst/dcbi or DMA notice | **0** | **0** |
+| Same but with a notice (decoded again for nothing) | 1.4 % | 2.1 % |
+
+"Same" = same list address, vertex format, arrays and decoded content.
+
+- About 90 % of the vertices could come from a cache in both races.
+- Flush notices found every change; tracking them per 4 KB page is as good as per 32-byte line (2.112 against
+  2.071 % wasted in 2P, equal in 1P).
+- Control run (normal game, no `RECOMP_DCNOTE`): 0 notices, and every change was counted as "changed, no notice"
+  (2,347 and 1,673 vertices per step), so the 0 above is a real 0 and not a blind detector [confirmed].
+- The two runs differ (the demos are not deterministic): "same as in the last step" was 76.5 / 77.9 % in 1P and
+  64.1 / 71.6 % in 2P.
+- Left to decode with a cache (changed, new, immediate, wasted): ~3,800-4,000 vertices per step, so ~9-10 ms of CPU
+  at 2.4 us per vertex against ~78-83 ms [uncertain: arithmetic, without the cost of looking up ~4,000 draws].
+- Room for every list of a race: roughly 340,000-390,000 vertices, ~55-60 MB as today's 160-byte `GxVertex`, ~12 MB
+  at 32 bytes [likely: derived from the new/different counts]. The cache needs the compact vertex.
+- Not covered: other tracks, menus, story mode, 3-4 players, a whole race (30 s windows). In normal play the FIFO is
+  parsed on another thread, so a cache must keep flushes and draws in order (here the FIFO was parsed on the game thread).
+
 ## Sources (read 2026-11-03)
 
 - vita.hacks.guide, updating firmware 3.74 / HENlo: <https://vita.hacks.guide/updating-firmware-(3.74)>
