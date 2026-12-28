@@ -495,7 +495,11 @@ of the ~54,000 calls per drawn + undrawn step), `-DPPC_NO_ENTER` (no trace / pro
 - **Pitfall:** the other passes know only the plain `switch (c->ctr)`. Writing the dense switch first silently cost 133 functions their local
   registers; it showed as one dead stack word (8022BEAC) in 4 of 11,306 steps. `private_ctr` must run last.
 - A drawn + undrawn step is 41.5 ms of work (1P) but takes 46.4 ms: the game core has no ready thread for the rest, mostly while the GP
-  thread still has work queued (draw done arrives ~5 ms after the game asks) [likely]. Next target.
+  thread still has work queued (draw done arrives ~5 ms after the game asks) [likely].
+- **That wait cannot simply be dropped** [confirmed on PC, `-DGX_DDCHECK` (ddcheck.h), 30 fps mode, both demo races]: in 667 of ~3,800
+  steps after a picture the game changed memory that picture was drawn from: up to 765 vertex lines and 190 display-list lines (32 bytes
+  each) in the races; the intro video changes its textures. A GP thread still reading them would draw, or parse, half-new data.
+  The safe way is a faster GP thread (~24 ms per drawn frame for ~4,700 small draws), which the renderer needs anyway.
 
 ## First picture: GXM renderer in plain colours (stage 5, 2026-12-27, PCH-1101) [confirmed in one run, 1P race]
 

@@ -11,6 +11,7 @@
 #include "ppc.h"
 #include "game_addrs.h"
 #include "gx_render.h"
+#include "ddcheck.h"
 #include "gx_vcache.h"
 #include "settings.h"
 #include "overlay.h"
@@ -273,6 +274,7 @@ static inline const uint8_t* pattr(const uint8_t** pp, const DAttr* d) {
     if (d->type == 1) return *pp;
     uint32_t idx = d->type == 2 ? (*pp)[0] : rd16(*pp);
     *pp += d->type == 2 ? 1 : 2;
+    DDC_MARK(d->base + idx * d->stride, d->stride, 1);
     return mem_phys(d->base + idx * d->stride);
 }
 
@@ -420,6 +422,7 @@ static inline const uint8_t* fattr(const uint8_t** pp, int type, int adv, uint32
     *pp = p + adv;
     if (type == 1) return p;
     uint32_t idx = type == 2 ? p[0] : rd16(p);
+    DDC_MARK(base + idx * stride, stride, 1);
     return mem_phys(base + idx * stride);
 }
 

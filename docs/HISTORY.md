@@ -659,4 +659,6 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Found on the way:** the new jump tables cost 133 functions their local registers; seen through one dead stack word that differed from the PC reference.
 - **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode, no renderer: 55 % -> 67 / 71 %
   -> 72 / 72 % speed (1P / 2P) [likely: one run each].
+- **Not done, on purpose:** dropping the game's wait for the draw done (~5 ms per pair of steps). A PC check showed the game changes vertices and
+  display lists of the last picture right after it. Next: a faster GP thread.
 - Unproven: any route but the demo; speed with a picture; the handler on a real access of the game. 1.4x to go.

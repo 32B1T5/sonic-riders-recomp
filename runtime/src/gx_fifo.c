@@ -16,10 +16,12 @@
  *
  * Command formats follow YAGCD / Dolphin's OpcodeDecoding and VertexLoader (vertex sizes). */
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
 
+#include "ddcheck.h"
 #include "geostat.h"
 #include "gx.h"
 #include "gx_render.h"
@@ -159,8 +161,46 @@ void gx_drawdone_stats(uint64_t* total, uint64_t* max, uint64_t* n) {
 void gx_decode_sync(void);  /* gx_render.c: queued vertex decodes finished */
 static _Atomic int g_pe_det_pending;  /* SR_DETCLOCK: PE updates waiting (gx_det_deliver) */
 static struct { int finish, token, tok_irq; uint16_t tok; } g_pe_det;  /* under g_pe_lock */
+#ifdef GX_DDCHECK
+uint8_t g_ddc_line[GUEST_RAM_SIZE >> 5];
+static uint8_t g_ddc_snap[GUEST_RAM_SIZE >> 5], *g_ddc_copy;
+static atomic_int g_ddc_have;
+static void ddc_snapshot(void) {  /* GP thread, the game still waits */
+    if (!g_ddc_copy) g_ddc_copy = malloc(GUEST_RAM_SIZE);
+    memcpy(g_ddc_snap, g_ddc_line, sizeof g_ddc_snap);
+    memset(g_ddc_line, 0, sizeof g_ddc_line);
+    for (uint32_t l = 0; l < sizeof g_ddc_snap; l++)
+        if (g_ddc_snap[l]) memcpy(g_ddc_copy + l * 32, mem_phys(l * 32), 32);
+    atomic_store(&g_ddc_have, 1);
+}
+/* game thread, end of an undrawn step */
+void gx_ddc_compare(void) {
+    static unsigned steps, bad;
+    if (!atomic_exchange(&g_ddc_have, 0)) return;
+    uint32_t n[32] = {0}, lines = 0, first = 0, last = 0, runs = 0, prev = ~0u;
+    char where[400]; int len = 0; where[0] = 0;
+    for (uint32_t l = 0; l < sizeof g_ddc_snap; l++) {
+        if (!g_ddc_snap[l]) continue;
+        lines++;
+        if (!memcmp(g_ddc_copy + l * 32, mem_phys(l * 32), 32)) continue;
+        for (int k = 0; k < 5; k++) n[1 << k] += g_ddc_snap[l] >> k & 1;
+        if (l != prev + 1 && ++runs <= 12) len += snprintf(where + len, sizeof where - len, " %08X/%X", 0x80000000u + l * 32, g_ddc_snap[l]);
+        if (!first) first = l;
+        last = prev = l;
+    }
+    steps++;
+    if (first) bad++;
+    if (first || steps % 300 == 0)
+        rt_log("[ddc] step %u (%u changed something): of %u KB read, changed lines: vertices %u, lists %u, textures %u, matrices %u, palettes %u;%s",
+               steps, bad, lines / 32, n[1], n[2], n[4], n[8], n[16], where);
+    (void)last;
+}
+#endif
 static void pe_finish(void) {
     gx_decode_sync();  /* the game may reuse vertex arrays once it sees draw done */
+#ifdef GX_DDCHECK
+    ddc_snapshot();
+#endif
     {
         uint64_t t0 = atomic_exchange(&g_dd_issued, 0);
         if (t0) {
@@ -305,6 +345,7 @@ static void load_indexed(int array, uint32_t v) {
     uint32_t base = g_gx.cp[0xA0 + 12 + array] & 0x3FFFFFFF, stride = g_gx.cp[0xB0 + 12 + array] & 0xFF;
     uint32_t src = 0x80000000u | (base + index * stride);
     if (g_dff_active) gx_dff_memory(src, n * 4);
+    DDC_MARK(src, n * 4, 8);
     for (uint32_t i = 0; i < n && addr + i < 0x1000; i++) {
         uint32_t w = ld32(src + 4 * i);
         if (g_gx.xf_mem[addr + i] == w) continue;
@@ -319,6 +360,7 @@ static size_t parse(const uint8_t* p, size_t len, int depth);
 static void call_display_list(uint32_t addr, uint32_t size, int depth) {
     if (depth > 4 || size > 0x4000000) return;
     if (g_dff_active) gx_dff_memory(addr, size);
+    DDC_MARK(addr, size, 2);
     const uint8_t* p = mem_phys(addr & 0x03FFFFFF);
     parse(p, size, depth + 1);
 }

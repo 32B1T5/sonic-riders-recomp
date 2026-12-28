@@ -34,6 +34,7 @@
 
 #include "runtime.h"
 #include "game_addrs.h"
+#include "ddcheck.h"
 #include "settings.h"
 
 #define GAME_FRAME_MODE   0x8021BB7Cu  /* u32: the game's 30 fps mode (0 off) */
@@ -384,6 +385,9 @@ static void frame_end_body(Cpu* c) {
     }
     int mode = g_settings.framerate;
     int skipped = ld32(GAME_FRAME_SKIP) != 0;  /* this iteration's draws were left out */
+#ifdef GX_DDCHECK
+    if (skipped) gx_ddc_compare();
+#endif
     test_load(!skipped);
     /* the game thread's work in this iteration: since the previous frame end returned (its wait for the
      * retrace is not work) */

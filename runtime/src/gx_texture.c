@@ -12,6 +12,7 @@
 #include "gx_vcache.h"
 #include "memnote.h"
 #include "runtime.h"
+#include "ddcheck.h"
 
 static uint8_t g_tmem[0x100000];  /* 1 MiB: TLUTs are loaded into the upper half */
 const uint8_t* gx_tmem(void) { return g_tmem; }  /* gx_dff.c */
@@ -265,6 +266,7 @@ void gx_texture_load_tlut(void) {
     int gx_tlut_snapshot_copy(uint32_t v64, uint32_t v65, uint8_t* dst, uint32_t len);
     if (gx_tlut_snapshot_copy(g_gx.bp[0x64], g_gx.bp[0x65], g_tmem + tmem, count)) return;
     { extern int g_dff_active; void gx_dff_memory(uint32_t, uint32_t); if (g_dff_active) gx_dff_memory(src, count); }
+    DDC_MARK(src, count, 16);
     if (src + count <= GUEST_RAM_SIZE) memcpy(g_tmem + tmem, mem_phys(src), count);
 }
 
@@ -354,6 +356,7 @@ int gx_texture_lookup(int map) {
         if (logged++ < 20) rt_log("[tex] map %d: no texture (fmt %u %ux%u at %08X)", map, fmt, w, h, addr);
         return -1;
     }
+    DDC_MARK(addr, size, 4);
     const uint8_t* src = mem_phys(addr);
     const uint8_t* tlut = NULL;
     int tfmt = 0;
