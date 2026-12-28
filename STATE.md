@@ -1,4 +1,4 @@
-# State (2026-12-27 for Vita; the rest 2026-11-07)
+# State (2026-12-28 for Vita; the rest 2026-11-07)
 
 Read this at the start of every session. Rewrite it in place at the end of each session (never append). Stories
 behind each line: `grep` the date, issue number or topic in [docs/HISTORY.md](docs/HISTORY.md). Durable facts
@@ -108,8 +108,11 @@ PS4/PS5 on hold; iOS paused by the user.
 - Game logic (the user's choice before stage 6), 30 fps mode, no renderer: **41 % -> 76 % speed** on the Vita, 1P and 2P (two runs, 73-79 %).
   Test switches, off by default; PC route identical. A fault handler makes the unchecked memory code safe (tested with provoked faults).
   ~1.25x to go. The GP thread draws a whole display list at once (`gx_vc_list`): 19 -> 7 ms per drawn frame (1P), so the game hardly waits for it
-  now (the wait itself must stay, checked on PC); its picture on the Vita is **not drawn yet**. **Next:** textures (stage 6) or hand-written versions of the heaviest drawing functions; then the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
+  now (the wait itself must stay, checked on PC); its picture on the Vita is **not drawn yet**. Later: hand-written versions of the heaviest drawing functions; the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
   notes/vita-research.md, "Third cut".
+- Stage 6, textures and materials (gx_material.c, gxm_vita.c): **implemented 2026-12-28**; the materials are **tested on the PC** (`SR_GENSHADER=1`, both
+  demo races, 74 captures within 0.22 % of the normal picture). The Vita build links, **never run on a Vita**. **Next (ask the user first):** one Vita
+  round, picture against the PC, then speed with the picture; materials.bin recorded on the PC goes to the Vita's data folder.
 
 ## Online play (not worked on 2026-11-07; after the release)
 

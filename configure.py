@@ -90,7 +90,7 @@ for plat in plats:
     rt_c += sorted(os.path.relpath(p, ROOT).replace("\\", "/") for p in glob.glob(os.path.join(ROOT, plat, "*.c")))
     rt_cpp += sorted(os.path.relpath(p, ROOT).replace("\\", "/") for p in glob.glob(os.path.join(ROOT, plat, "*.cpp")))
 if args.target == "android":
-    rt_c = [p for p in rt_c if not p.endswith("/render_gl.c")]
+    rt_c = [p for p in rt_c if not p.endswith(("/render_gl.c", "/render_gen.c"))]
 
 def build_version():
     """the VERSION file that tools/make_release.py puts in the release zip, else the git commit"""

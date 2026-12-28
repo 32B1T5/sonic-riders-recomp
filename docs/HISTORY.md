@@ -666,3 +666,12 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   Vita, two runs each, alternated, CPU 500 / GPU 222: GP thread 18.9 -> 6.9 ms (1P), 15.9 -> 7.3 ms (2P) [confirmed]; speed 70 -> 76 % (1P),
   74 -> 76 % (2P) [likely: runs differ by as much]. The Vita's picture with it was not drawn yet.
 - Unproven: any route but the demo; speed with a picture; the handler on a real access of the game. ~1.25x to go.
+
+## 2026-12-28: Vita stage 6, textures and materials (implemented; PC tested; not run on the Vita)
+
+- One small shader pair per material (`gx_material.c`), tested on the PC against the shared shader (`SR_GENSHADER=1`): 74 captures within 0.22 % [confirmed].
+  First version: the board trail was wrong (1.6 %); cause: the constant stored alpha was dropped, and the game reads it back.
+- CMPR textures handed over as BC1; `gxm_vita.c` draws with textures, lighting, TEV, fog and blending, keeps compiled shaders and the list of
+  materials on the card. Links; **unproven on hardware**: the surface read in the shaders, the texture order, speed, video memory.
+- Normal PC build unchanged: 11,306 RAM hashes and 74 captures identical [confirmed].
+- The disc's archive format is known now, and it holds PS2 and Xbox button icons (notes/vita-research.md).

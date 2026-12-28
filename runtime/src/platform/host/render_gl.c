@@ -200,6 +200,9 @@ static void gl_setup(void) {
 }
 
 /* ---- textures ---- */
+int gen_on(void);  /* render_gen.c */
+int gen_draw(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const GxCmd* c, unsigned frame);
+void gen_bc1(const GxTexture* t);
 static GLuint gl_texture(int id) {
     GxTexture* t = gx_texture_get(id);
     if (!t) return 0;
@@ -222,7 +225,8 @@ static GLuint gl_texture(int id) {
     }
     if (!t->is_copy && g_gltex_gen[id] != t->gen) {
         glBindTexture(GL_TEXTURE_2D, g_gltex[id]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width, (GLsizei)t->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, t->rgba);
+        if (t->bc1) gen_bc1(t);
+        else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width, (GLsizei)t->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, t->rgba);
         g_gltex_gen[id] = t->gen;
     }
     return g_gltex[id];
@@ -706,6 +710,12 @@ static void execute(GxFrame* f) {
                 }
             }
             bind_textures(c, cur);
+            if (gen_on() && gen_draw(f, cur, curx, c, g_presented + 1)) {  /* SR_GENSHADER (render_gen.c) */
+                p_glUseProgram(g_prog);
+                p_glBindVertexArray(g_vao);
+                p_glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+                break;
+            }
             glDrawElements(c->prim == GXP_TRIANGLES ? GL_TRIANGLES : c->prim == GXP_LINES ? GL_LINES : GL_POINTS,
                            (GLsizei)c->b, GL_UNSIGNED_INT, (const void*)((uintptr_t)c->a * 4));
             break;
@@ -898,6 +908,7 @@ static int render_thread(void* arg) {
 }
 
 void render_start(void) {
+    g_gx_tex_bc1 = gen_on();
     mtx_init(&g_lock, mtx_plain);
     cnd_init(&g_cv);
     g_free[0] = &g_frames[0];

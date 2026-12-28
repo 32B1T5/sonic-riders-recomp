@@ -547,6 +547,29 @@ Demo route at 60 fps (`SR_DETCLOCK=1 SR_DETSTRICT=1 SR_FRAMERATE=0`), CPU 500 / 
 - Missing on purpose: textures, lighting, TEV, fog, draws that use a copy of the picture (1-2 per frame), exact scissor
   (whole tiles only), points.
 
+## Textures and materials (stage 6, 2026-12-28) [materials confirmed on PC; the Vita side implemented, never run there]
+
+**Materials** (`gx_material.c`, shared code): a draw's state becomes two keys (fragment, vertex), shader text (Cg for the Vita, GLSL for the
+PC check) and uniforms. The demo route needs 19 fragment keys, 34 pairs with the menus. Checked with `SR_GENSHADER=1`: 74 captures of both
+races, at most 0.22 % of the values differ by more than 4 from the shared shader's picture (frame 4650), 0.022 % by more than 16; most
+captures far less. The Cg texts pass Windows' HLSL compiler; that is a syntax check, not the Vita's compiler.
+
+- **Constant stored alpha matters:** ~60 % of the race draws blend with the source alpha and store a constant one (BP 0x42 bit 8), and the game
+  reads it back (the board's trail). GXM has one alpha output, so on the Vita these shaders blend themselves, reading the surface
+  (`: FRAGCOLOR`, no blend info). No public source found for that semantic [uncertain]; if the compiler refuses it, the renderer goes on
+  without the constant and logs it.
+- **Textures:** CMPR with power-of-two sides is handed over as BC1 (`g_gx_tex_bc1`; same captures on the PC), the rest as RGBA8. All textures of the route
+  together: 37 MB as RGBA8; at most ~170 alive. Power-of-two ones are stored in Morton order with y in bit 0: vitaGL's
+  DXT code and Vita3K's texture hash both read that way [likely]. 48 MB pool in video memory; its peak is logged.
+- **Compiled shaders** are kept in `ux0:data/sonicriders/shaders/`, the materials met in `materials.bin`; listed ones are made ready at start.
+  The log says "material N was not ready" for any other: the stage's gate is none during the two demo races.
+- Not drawn: copies of the picture, indirect textures, points, exact scissor (stage 7).
+
+**Disc archives and button icons:** most files start with 0x80000001, the unpacked size (big-endian) and 24 zero bytes; then a bit stream: 0 + 8-bit
+literal, or 1 + 8-bit distance + 8-bit length. Every file unpacks exactly [confirmed]. The USA disc still holds the other consoles' button
+icons: the character-select sheet (`TSGME`) has PS2 cross, triangle, circle and Xbox A, Y beside the GameCube ones; the race HUD sheet
+(`GTSE`) has a PS2 circle and an Xbox B. No square found; not every picture was inspected.
+
 ## Extra round: texture lookups (2026-12-27, PCH-1101) [confirmed, three runs each]
 
 `SR_GPPROF=1` samples what the GP thread is doing every 1 ms (parts: gx.h `GPP_*`). 1P race, % of its busy time: finding the kept

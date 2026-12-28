@@ -84,7 +84,7 @@ void gx_texture_decode_stats(unsigned long long* count, unsigned long long* byte
     *bytes = g_decoded_bytes;
 }
 
-static GxTexture* new_texture(uint32_t w, uint32_t h, int is_copy) {
+static GxTexture* new_texture(uint32_t w, uint32_t h, int is_copy, int bc1) {
     call_once(&g_ids_once, ids_init);
     mtx_lock(&g_ids_lock);
     int id = g_nfree_ids ? g_free_ids[--g_nfree_ids] : -1;
@@ -98,7 +98,8 @@ static GxTexture* new_texture(uint32_t w, uint32_t h, int is_copy) {
     t->width = w;
     t->height = h;
     t->is_copy = is_copy;
-    if (!is_copy) t->rgba = malloc((size_t)w * h * 4);
+    t->bc1 = bc1;
+    if (!is_copy) t->rgba = malloc(bc1 ? (size_t)w * h / 2 : (size_t)w * h * 4);
     g_tex[id] = t;
     return t;
 }
@@ -255,6 +256,19 @@ static void decode(uint8_t* out, const uint8_t* src, int fmt, uint32_t w, uint32
         }
 }
 
+/* CMPR (8 x 8 tiles of four big-endian DXT1 blocks) to BC1 blocks row by row; w, h: powers of two >= 8 */
+int g_gx_tex_bc1;
+static void decode_bc1(uint8_t* out, const uint8_t* s, uint32_t w, uint32_t h) {
+    uint32_t bw = w / 4;
+    for (uint32_t ty = 0; ty < h / 4; ty += 2)
+        for (uint32_t tx = 0; tx < bw; tx += 2)
+            for (uint32_t b = 0; b < 4; b++, s += 8) {
+                uint8_t* o = out + ((ty + (b >> 1)) * bw + tx + (b & 1)) * 8;
+                o[0] = s[1]; o[1] = s[0]; o[2] = s[3]; o[3] = s[2];
+                for (int k = 4; k < 8; k++) o[k] = (uint8_t)(s[k] >> 6 | (s[k] >> 2 & 0x0C) | (s[k] << 2 & 0x30) | s[k] << 6);
+            }
+}
+
 static uint32_t g_last_tlut_src[0x400];  /* per TMEM TLUT slot: the RAM address last loaded there */
 /* BP 0x64/0x65: copy a TLUT from RAM into TMEM */
 void gx_texture_load_tlut(void) {
@@ -290,7 +304,7 @@ int gx_texture_copy_target(uint32_t addr, uint32_t w, uint32_t h) {
             g_copies[i].seq++;  /* new contents */
             return g_copies[i].id;
         }
-    GxTexture* t = new_texture(w, h, 1);
+    GxTexture* t = new_texture(w, h, 1, 0);
     gx_texture_set_copy(addr, w, h, t->id);
     return t->id;
 }
@@ -336,7 +350,7 @@ int gx_texture_lookup(int map) {
         while (p < g_npadded && !(g_padded[p].addr == addr && g_padded[p].w == w && g_padded[p].h == h)) p++;
         if (p == g_npadded) {
             if (g_npadded == MAX_PADDED) break;
-            GxTexture* t = new_texture(w, h, 1);
+            GxTexture* t = new_texture(w, h, 1, 0);
             g_padded[p].addr = addr; g_padded[p].w = w; g_padded[p].h = h; g_padded[p].id = t->id;
             g_padded[p].src = -1;
             g_npadded++;
@@ -428,12 +442,14 @@ int gx_texture_lookup(int map) {
      * frame in flight); the old one is retired with this frame and freed by the backend after it */
     g_gp_part = GPP_TEXNEW;
     if (e->valid) gx_frame_retire(e->id);  /* changed, or another texture in this slot */
-    GxTexture* t = new_texture(w, h, 0);
+    int bc1 = g_gx_tex_bc1 && fmt == 14 && w >= 8 && h >= 8 && !(w & (w - 1)) && !(h & (h - 1));
+    GxTexture* t = new_texture(w, h, 0, bc1);
     g_decoded++;
     g_decoded_bytes += (unsigned long long)w * h * 4;
-    decode(t->rgba, src, (int)fmt, w, h, tlut, tfmt);
+    if (bc1) decode_bc1(t->rgba, src, w, h);
+    else decode(t->rgba, src, (int)fmt, w, h, tlut, tfmt);
     t->gen++;
-    dump_texture(t, (int)fmt, tfmt, addr);
+    if (!bc1) dump_texture(t, (int)fmt, tfmt, addr);
     e->key = key;
     e->hash = hsh;
     e->full = hash_bytes(src, size) ^ th;

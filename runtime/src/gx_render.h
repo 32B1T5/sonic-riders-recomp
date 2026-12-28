@@ -90,6 +90,7 @@ typedef struct GxTexture {
     int id;
     uint32_t width, height;
     uint8_t* rgba;            /* width*height*4, owned by the cache; NULL for EFB-copy targets */
+    int bc1;                  /* rgba holds BC1 (DXT1) blocks instead, row by row (g_gx_tex_bc1) */
     int is_copy;              /* render target filled by an EFB copy */
     uint32_t gen;             /* bumped when the pixels change (backend re-uploads) */
 } GxTexture;
@@ -111,6 +112,8 @@ void render_start(void);                      /* creates the window and the rend
 void render_submit(GxFrame* f);               /* hands a finished frame over; blocks while the
                                                  previous one is still being drawn */
 GxFrame* render_take_free_frame(void);        /* an empty frame to fill */
+extern int g_gx_tex_bc1;                      /* a backend that reads BC1 sets it before the first frame: CMPR textures
+                                                 with sizes that are powers of two are handed over as BC1 */
 GxTexture* gx_texture_get(int id);            /* backend side lookup */
 void gx_texture_free(int id);                 /* backend: a retired texture is no longer in use */
 const uint8_t* gx_vertex_data(const GxFrame* f, const GxCmd* c);

@@ -36,7 +36,8 @@ functions or macros (line numbers drift). Sizes are approximate line counts.
 | PC + Android input (SDL pads, keyboard, triggers) | host/input_sdl.c (260) | `stick8`, `trigger`, `read_gamepad`, `input_pump` |
 | Vita: cost of the recompiled code, cheaper memory/CR code | tools/vita/codecost.py, recomp/leaflocal.py, gcrecomp.py, ppc.h | `report`, `private_cr`, `const_gqrs`, `ld32k` |
 | Vita: unchecked accesses that hit a device | vita/fault_vita.c, tools/vita/fault_test.py | `fault_handler`, `check_unmapped` |
-| Vita renderer (GXM), frame queue | vita/gxm_vita.c, vita/null_vita.c | `gxm_frame`, `draw_uniforms`, `apply_state`, `present` |
+| Vita renderer (GXM), frame queue | vita/gxm_vita.c, vita/null_vita.c | `gxm_frame`, `apply_material`, `texture`, `apply_state`, `present` |
+| One small shader per material (Vita; tested on the PC) | gx_material.c, host/render_gen.c | `gx_material`, `gx_material_vs`, `gx_material_fs`, `gen_draw` |
 | PC renderer (GL) | host/render_gl.c (930) | |
 | PC/Android platform glue | host/platform_host.c | |
 | Android renderer (Vulkan) | android/render_vk.c (1720) | `vk_setup`, `execute`, `spec_bits` (specialized shaders), `pipe_get`, `pcache_save`, `draw_overlay_and_touch`, `picture_rect`, `shot_request`, `pump`, `render_thread` |
