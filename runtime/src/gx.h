@@ -50,7 +50,7 @@ uint32_t gx_pi_read(uint32_t off, int size);
 void gx_pi_write(uint32_t off, uint32_t v, int size);
 
 /* renderer hooks (gx_render*.c) */
-void gx_draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size);
+uint32_t gx_draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size);
 void gx_bp_written(uint32_t reg, uint32_t value);  /* e.g. EFB copies (0x52), texture loads */
 
 #ifdef __cplusplus

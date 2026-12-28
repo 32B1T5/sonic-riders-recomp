@@ -466,7 +466,7 @@ typedef struct DecJob {
     union { FastPlan fp; CPlan cp; };  /* cp: compact vertices (gx_vcache.c) for its entry `ent` */
     void* out;
     uint32_t count, src;
-    int compact, ent;
+    int compact, ent, list;
 } DecJob;
 #define DJ_MAX 4096
 #define DJ_BYTES (2u << 20)
@@ -488,7 +488,7 @@ static int dj_run_one(int helper) {
     uint64_t t = helper ? gx_ticks() : 0;
     const DecJob* j = &g_dj[i];
     const uint8_t* p = g_dj_bytes + j->src;
-    if (j->compact) gx_vc_run(&j->cp, j->ent, p, j->count, j->out);
+    if (j->compact) gx_vc_run(&j->cp, j->ent, p, j->count, j->out, j->list);
     else for (uint32_t k = 0; k < j->count; k++) decode_fast(&p, &j->fp, (GxVertex*)j->out + k);
     if (helper) atomic_fetch_add_explicit(&g_dj_helper_ticks, gx_ticks() - t, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_dj_done, 1, memory_order_release);
@@ -558,7 +558,7 @@ static int dj_enabled(void) {
 }
 
 /* queue a draw's decode (fp or cp); 0 when it must be decoded here (no room, or the helper is off) */
-static int dj_queue(const FastPlan* fp, const CPlan* cp, int ent, void* out, uint32_t count, const uint8_t* vertices, uint32_t bytes) {
+static int dj_queue(const FastPlan* fp, const CPlan* cp, int ent, void* out, uint32_t count, const uint8_t* vertices, uint32_t bytes, int list) {
     if (!dj_enabled() || bytes > DJ_BYTES / 4) return 0;
     uint32_t n = atomic_load_explicit(&g_dj_pub, memory_order_relaxed);
     if (n >= DJ_MAX || g_dj_used + bytes > DJ_BYTES) {
@@ -570,6 +570,7 @@ static int dj_queue(const FastPlan* fp, const CPlan* cp, int ent, void* out, uin
     else j->cp = *cp;
     j->compact = !fp;
     j->ent = ent;
+    j->list = list;
     j->out = out;
     j->count = count;
     j->src = g_dj_used;
@@ -584,8 +585,8 @@ static int dj_queue(const FastPlan* fp, const CPlan* cp, int ent, void* out, uin
     return 1;
 }
 
-int gx_vc_queue(const CPlan* pl, int ent, uint8_t* out, uint32_t count, const uint8_t* src, uint32_t bytes) {
-    return dj_queue(NULL, pl, ent, out, count, src, bytes);
+int gx_vc_queue(const CPlan* pl, int ent, uint8_t* out, uint32_t count, const uint8_t* src, uint32_t bytes, int list) {
+    return dj_queue(NULL, pl, ent, out, count, src, bytes, list);
 }
 
 /* SR_GEOSTAT (geostat.c): the memory a decoded draw read, its key and its hashes */
@@ -647,16 +648,16 @@ static void lookup_map(GxCmd* c, int map) {
     g_tex_total += d;
 }
 
-static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size);
-static void draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
+static uint32_t draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size);
+static uint32_t draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
     if (gx_async()) {  /* on the GP thread: the profiler's variable is the game core's */
-        draw_impl(prim, vat, count, vertices, vertex_size);
-        return;
+        return draw_impl(prim, vat, count, vertices, vertex_size);
     }
     uint32_t prev = g_ppc_cur_fn;
     g_ppc_cur_fn = PROF_DRAW;
-    draw_impl(prim, vat, count, vertices, vertex_size);
+    uint32_t made = draw_impl(prim, vat, count, vertices, vertex_size);
     g_ppc_cur_fn = prev;
+    return made;
 }
 /* wide screen modes (gx_render.h GX_ANCHOR_*): where a 2D (orthographic) draw goes, decided once for
  * the whole draw from its extent in clip space (X -1..1 = the game's 640 columns), so the pieces of
@@ -844,14 +845,20 @@ static void expand_compact(GxFrame* f) {
         f->verts = grow(f->verts, &f->cap_verts, f->nverts + n, sizeof(GxVertex));
         for (uint32_t k = 0; k < n; k++) gx_vc_expand(f, c, k, &f->verts[f->nverts + k]);
         c->a = f->nidx;
-        push_indices(f, (int)c->copy[GXV_PRIM], n, c->b);
+        if (c->copy[GXV_PRIM] == GXV_PRIM_LIST) {
+            const uint16_t* ix = (const uint16_t*)(const void*)(gx_vertex_data(f, c) + n * g_gx_layouts[c->copy[GXV_LAYOUT]].stride);
+            f->idx = grow(f->idx, &f->cap_idx, f->nidx + c->b, sizeof(uint32_t));
+            for (uint32_t k = 0; k < c->b; k++) f->idx[f->nidx++] = f->nverts + ix[k];
+        } else push_indices(f, (int)c->copy[GXV_PRIM], n, c->b);
         f->nverts += n;
     }
 }
 #endif
 
-static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
-    if (!count) return;
+/* returns the draws made. prim GXV_PRIM_LIST: `vertices` is a display list from its first draw command on, `count` its
+ * bytes; 0 when it cannot be one draw */
+static uint32_t draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
+    if (!count) return 0;
     if (g_state_dirty) {
         uint64_t ts = gx_ticks();
         g_gp_part = GPP_STATE;
@@ -869,9 +876,10 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     case 3: case 4: out_n = count >= 3 ? (count - 2) * 3 : 0; kind = GXP_TRIANGLES; break;
     case 5: out_n = count / 2 * 2; kind = GXP_LINES; break;
     case 6: out_n = count >= 2 ? (count - 1) * 2 : 0; kind = GXP_LINES; break;
+    case GXV_PRIM_LIST: out_n = 1; kind = GXP_TRIANGLES; break;  /* counted below */
     default: out_n = count; kind = GXP_POINTS; break;
     }
-    if (!out_n) return;
+    if (!out_n) return 0;
     static int check = -1;
     if (check < 0) check = getenv("SR_DECODECHECK") != NULL;
     uint64_t td = gx_ticks();
@@ -879,7 +887,24 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     int anchor = g_gx.xf_reg[0x26] != 0 && (g_gx.xf_reg[GX_XR_WIDE_FLAGS] & GX_WIDE_HUD_43) && f->wide_k > 1.0f;
     GxCmd tc;
     memset(&tc, 0, sizeof tc);
-    uint32_t k = out_n, first = 0;
+    uint32_t k = out_n, first = 0, made = 1;
+    if (prim == GXV_PRIM_LIST) {
+        if (anchor || !gx_vc_on() || !(made = gx_vc_list(&tc, vat, vertices, count, vertex_size, check))) return 0;
+        if (check) {
+            GxCmd one = tc;
+            for (const uint8_t* p = vertices; p < vertices + count;) {
+                if (!*p) { p++; continue; }
+                uint32_t n = (uint32_t)p[1] << 8 | p[2];
+                check_compact(f, &one, vat, n, p + 3);
+                one.copy[GXV_OFF] += n * g_gx_layouts[tc.copy[GXV_LAYOUT]].stride;
+                p += 3 + n * vertex_size;
+            }
+        }
+        k = tc.b;
+        count = tc.copy[GXV_COUNT];
+        g_decode_ticks += gx_ticks() - td;
+        goto textures;
+    }
     if (!anchor && gx_vc_on() && gx_vc_draw(f, &tc, prim, vat, count, vertices, count * vertex_size, check)) {
         if (check) check_compact(f, &tc, vat, count, vertices);
         g_decode_ticks += gx_ticks() - td;
@@ -894,7 +919,7 @@ static void draw_impl(int prim, int vat, uint32_t count, const uint8_t* vertices
     FastPlan fplan;
     fast_plan_init(&fplan, &plan);
     if (!check) {
-        if (anchor || !dj_queue(&fplan, NULL, -1, &f->verts[f->nverts], count, vertices, count * vertex_size))
+        if (anchor || !dj_queue(&fplan, NULL, -1, &f->verts[f->nverts], count, vertices, count * vertex_size, 0))
             for (uint32_t i = 0; i < count; i++) decode_fast(&p, &fplan, &f->verts[f->nverts + i]);
     } else {  /* SR_DECODECHECK: the reference decoder too, compared bit for bit */
         static unsigned long long checked, bad;
@@ -972,14 +997,16 @@ push:
     memcpy(c->tex, tc.tex, sizeof c->tex);
     memcpy(c->copy, tc.copy, sizeof c->copy);
     g_verts_total += count;
+    return made;
 }
 
 /* BP 0x52: copy the EFB (or a part) to an XFB or a texture, optionally clearing it */
 /* draws: decoded on the thread writing the GX FIFO (the game's), timed for [hitch] and [perf] */
-void gx_draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
+uint32_t gx_draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size) {
     uint64_t t = gx_ticks();
-    draw(prim, vat, count, vertices, vertex_size);
+    uint32_t made = draw(prim, vat, count, vertices, vertex_size);
     g_draw_total += gx_ticks() - t;
+    return made;
 }
 
 static void efb_copy(uint32_t v) {

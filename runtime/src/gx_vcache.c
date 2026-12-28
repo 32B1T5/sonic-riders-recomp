@@ -11,6 +11,9 @@
  *  - Memory: one fixed block. A new copy goes to the next place, going round, whose copies were not drawn
  *    in the last frames (the renderer may still read those); with none, it lives in the frame only.
  *
+ *  - Lists: the game's display lists are ~16 short triangle strips in one format after the matrix setup. gx_vc_list keeps
+ *    all of them as one copy with its triangle indices, so they are found, checked and drawn once (SR_VCLIST=0: one by one).
+ *
  * SR_VCACHE=0/1 (default: on for the Vita, off elsewhere: the other backends need the full format, so there it
  * is only for comparisons), SR_VCACHE_MB=<n>, SR_DECODECHECK=1 compares every draw with a fresh conversion. */
 #include <stdatomic.h>
@@ -183,6 +186,7 @@ typedef struct Ent {
     uint64_t key;                 /* 0: not findable (free, or out of date) */
     uint32_t off, size;           /* its place; the blocks follow each other by address (next, circular) */
     uint32_t seq, last;           /* good for the memory as of seq; last frame that drew it */
+    uint32_t nv, ni, strips;      /* vertices; a list: its indices and strips */
     int32_t next, chain;
     _Atomic uint8_t ready;        /* pages below are filled in (the conversion may be on the helper) */
     uint8_t npages;
@@ -293,10 +297,15 @@ static void add_pages(Ent* e, uint32_t first, uint32_t last) {
     e->page[e->npages++][1] = (uint16_t)(last >> 12);
 }
 
-void gx_vc_run(const CPlan* pl, int ent, const uint8_t* p, uint32_t count, uint8_t* out) {
-    uint32_t lo[12], hi[12];
+void gx_vc_run(const CPlan* pl, int ent, const uint8_t* p, uint32_t count, uint8_t* out, int list) {
+    uint32_t lo[12], hi[12], left = list ? 0 : count;
     for (int k = 0; k < pl->nsteps; k++) { lo[k] = ~0u; hi[k] = 0; }
     for (uint32_t i = 0; i < count; i++, out += pl->stride) {
+        while (!left) {  /* the next strip's command, after any NOPs */
+            if (*p) { left = be16(p + 1); p += 3; }
+            else p++;
+        }
+        left--;
         if (pl->nmtx) {
             uint32_t m[3] = {0};
             memcpy(m, p, pl->nmtx);
@@ -326,49 +335,118 @@ void gx_vc_run(const CPlan* pl, int ent, const uint8_t* p, uint32_t count, uint8
 
 void gx_vc_new_frame(void) { if (g_arena) g_frame_no++; }
 
+/* the copy kept under this key, if its memory is unchanged; -1: none */
+static int find(uint64_t key, uint32_t seq) {
+    int i = g_bucket[key & 0xFFFF];
+    while (i >= 0 && g_ent[i].key != key) i = g_ent[i].chain;
+    if (i < 0) return -1;
+    Ent* e = &g_ent[i];
+    if (still_good(e, seq)) {
+        e->last = g_frame_no;
+        g_st.hit++; g_st.hit_v += e->nv;
+        return i;
+    }
+    g_st.stale++; g_st.stale_v += e->nv;
+    forget(i);  /* never written over: the renderer may be reading it */
+    return -1;
+}
+
+/* a place for a new copy of `bytes` of commands at pa; -1: no room */
+static int keep(uint64_t key, uint32_t seq, uint32_t size, uint32_t nv, uint32_t pa, uint32_t bytes) {
+    int i = place((size + 15) & ~15u);
+    if (i < 0) return -1;
+    Ent* e = &g_ent[i];
+    e->key = key;
+    e->chain = g_bucket[key & 0xFFFF];
+    g_bucket[key & 0xFFFF] = i;
+    e->seq = seq;  /* taken before the memory is read */
+    e->last = g_frame_no;
+    e->nv = nv;
+    e->npages = 0;
+    atomic_store_explicit(&e->ready, 0, memory_order_relaxed);
+    add_pages(e, pa, pa + bytes - 1);
+    g_st.miss++; g_st.miss_v += nv;
+    return i;
+}
+
+static void fill_cmd(GxCmd* c, int where, uint32_t off, uint32_t count, int layout, int prim) {
+    c->copy[GXV_WHERE] = (uint32_t)where;
+    c->copy[GXV_OFF] = off;
+    c->copy[GXV_COUNT] = count;
+    c->copy[GXV_LAYOUT] = (uint32_t)layout;
+    c->copy[GXV_PRIM] = (uint32_t)prim;
+    c->copy[GXV_MTXA] = g_gx.cp[0x30];
+    c->copy[GXV_MTXB] = g_gx.cp[0x40];
+}
+
+uint32_t gx_vc_list(GxCmd* c, int vat, const uint8_t* src, uint32_t len, uint32_t vsize, int now) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SR_VCLIST"); on = !(e && atoi(e) == 0); }
+    if (!on || (src[0] & 0xF8) != 0x98 || src < mem_phys(0) || src + len > mem_phys(0) + GUEST_RAM_SIZE) return 0;
+    if (!g_arena) arena_init();
+    const Format* fm = format_for(vat);
+    if (fm->layout < 0) return 0;
+    g_gp_part = GPP_KEPT;
+    uint32_t pa = (uint32_t)(src - mem_phys(0)), seq = atomic_load_explicit(&g_seq, memory_order_acquire);
+    uint64_t key = mix(mix(fm->hash, pa), (uint64_t)1 << 32 | len);
+    if (!key) key = 1;
+    int i = find(key, seq);
+    if (i < 0) {
+        uint32_t nv = 0, ni = 0, strips = 0;
+        for (uint32_t p = 0; p < len;) {
+            if (!src[p]) { p++; continue; }  /* NOP */
+            if (src[p] != src[0] || len - p < 3) return 0;
+            uint32_t n = be16(src + p + 1);
+            p += 3 + n * vsize;
+            if (p > len) return 0;
+            nv += n; strips++;
+            if (n > 2) ni += 3 * (n - 2);
+        }
+        if (!ni || nv > 65535) return 0;
+        i = keep(key, seq, nv * fm->plan.stride + ni * 2, nv, pa, len);
+        if (i < 0) return 0;
+        g_ent[i].ni = ni; g_ent[i].strips = strips;
+        g_gp_part = GPP_CONVERT;
+        uint8_t* out = g_arena + g_ent[i].off;
+        uint16_t* o = (uint16_t*)(void*)(out + nv * fm->plan.stride);
+        for (uint32_t p = 0, v = 0; v < nv;) {
+            if (!src[p]) { p++; continue; }
+            uint32_t n = be16(src + p + 1);
+            for (uint32_t k = 2; k < n; k++) {  /* as push_indices (gx_render.c) */
+                *o++ = (uint16_t)(v + k - 2 + (k & 1)); *o++ = (uint16_t)(v + k - 1 - (k & 1)); *o++ = (uint16_t)(v + k);
+            }
+            v += n; p += 3 + n * vsize;
+        }
+        if (now || !gx_vc_queue(&fm->plan, i, out, nv, src, len, 1)) gx_vc_run(&fm->plan, i, src, nv, out, 1);
+    }
+    fill_cmd(c, GXV_KEPT, g_ent[i].off, g_ent[i].nv, fm->layout, GXV_PRIM_LIST);
+    c->b = g_ent[i].ni;
+    return g_ent[i].strips;
+}
+
 int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const uint8_t* src, uint32_t bytes, int now) {
     if (!g_arena) arena_init();
     const Format* fm = format_for(vat);
     if (fm->layout < 0) return 0;
     g_gp_part = GPP_KEPT;
     uint32_t size = count * fm->plan.stride;
-    int ent = -1, where = GXV_KEPT;
+    int ent = -1;
     uint8_t* out;
     if (src >= mem_phys(0) && src < mem_phys(0) + GUEST_RAM_SIZE) {  /* a display list, read in place */
         uint32_t pa = (uint32_t)(src - mem_phys(0)), seq = atomic_load_explicit(&g_seq, memory_order_acquire);
         uint64_t key = mix(mix(fm->hash, pa), count);
         if (!key) key = 1;
-        int i = g_bucket[key & 0xFFFF];
-        while (i >= 0 && g_ent[i].key != key) i = g_ent[i].chain;
+        int i = find(key, seq);
         if (i >= 0) {
-            if (still_good(&g_ent[i], seq)) {
-                g_ent[i].last = g_frame_no;
-                g_st.hit++; g_st.hit_v += count;
-                c->copy[GXV_OFF] = g_ent[i].off;
-                goto done;
-            }
-            g_st.stale++; g_st.stale_v += count;
-            forget(i);  /* never written over: the renderer may be reading it */
+            fill_cmd(c, GXV_KEPT, g_ent[i].off, count, fm->layout, prim);
+            return 1;
         }
-        ent = place((size + 15) & ~15u);
-        if (ent >= 0) {
-            Ent* e = &g_ent[ent];
-            e->key = key;
-            e->chain = g_bucket[key & 0xFFFF];
-            g_bucket[key & 0xFFFF] = ent;
-            e->seq = seq;  /* taken before the memory is read */
-            e->last = g_frame_no;
-            e->npages = 0;
-            atomic_store_explicit(&e->ready, 0, memory_order_relaxed);
-            add_pages(e, pa, pa + bytes - 1);
-            c->copy[GXV_OFF] = e->off;
-            g_st.miss++; g_st.miss_v += count;
-        }
+        ent = keep(key, seq, size, count, pa, bytes);
     }
     if (ent >= 0) {
         out = g_arena + g_ent[ent].off;
+        fill_cmd(c, GXV_KEPT, g_ent[ent].off, count, fm->layout, prim);
     } else {
-        where = GXV_FRAME;
         g_st.direct++; g_st.direct_v += count;
         if (f->ncverts + size > f->cap_cverts) {
             gx_decode_sync();  /* queued conversions write into it */
@@ -386,19 +464,12 @@ int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const ui
             if (!f->cverts) rt_fatal("out of memory (frame)");
             f->cap_cverts = cap;
         }
-        c->copy[GXV_OFF] = f->ncverts;
+        fill_cmd(c, GXV_FRAME, f->ncverts, count, fm->layout, prim);
         out = f->cverts + f->ncverts;
         f->ncverts += size;
     }
     g_gp_part = GPP_CONVERT;
-    if (now || !gx_vc_queue(&fm->plan, ent, out, count, src, bytes)) gx_vc_run(&fm->plan, ent, src, count, out);
-done:
-    c->copy[GXV_WHERE] = (uint32_t)where;
-    c->copy[GXV_COUNT] = count;
-    c->copy[GXV_LAYOUT] = (uint32_t)fm->layout;
-    c->copy[GXV_PRIM] = (uint32_t)prim;
-    c->copy[GXV_MTXA] = g_gx.cp[0x30];
-    c->copy[GXV_MTXB] = g_gx.cp[0x40];
+    if (now || !gx_vc_queue(&fm->plan, ent, out, count, src, bytes, 0)) gx_vc_run(&fm->plan, ent, src, count, out, 0);
     return 1;
 }
 

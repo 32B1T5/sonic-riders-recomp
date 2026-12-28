@@ -628,6 +628,7 @@ void gxm_frame(const GxFrame* f) {
             case 4: pt = SCE_GXM_PRIMITIVE_TRIANGLE_FAN; cnt = n; break;
             case 5: pt = SCE_GXM_PRIMITIVE_LINES; cnt = n / 2 * 2; break;
             case 6: pt = SCE_GXM_PRIMITIVE_LINES; idx = g_idx_lstrip; cnt = (n - 1) * 2; break;
+            case GXV_PRIM_LIST: idx = (const uint16_t*)(const void*)(gx_vertex_data(f, c) + n * g_gx_layouts[li].stride); cnt = c->b; break;
             default: g_st.points++; continue;
             }
             if (!g_layout_vp[li].state) layout_program(li);
@@ -635,7 +636,7 @@ void gxm_frame(const GxFrame* f) {
             scene_begin();
             if (!applied) { visible = apply_state(u); applied = 1; }
             if (!visible) { g_st.culled++; continue; }
-            int line = prim >= 5;
+            int line = prim == 5 || prim == 6;
             if (line != poly) {
                 sceGxmSetFrontPolygonMode(g_ctx, line ? SCE_GXM_POLYGON_MODE_LINE : SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
                 poly = line;

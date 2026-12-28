@@ -23,8 +23,10 @@ typedef struct CPlan { uint8_t nmtx, nsteps; uint16_t stride; CStep step[12]; } 
 int gx_vc_on(void);
 void gx_vc_new_frame(void);
 /* Vertices of a draw: fills the command's compact fields (gx_render.h GXV_*). 0: this draw cannot be compact */
+/* a display list from its first draw command on, as one draw (GXV_PRIM_LIST); returns its strips, 0: draw them one by one */
+uint32_t gx_vc_list(GxCmd* c, int vat, const uint8_t* src, uint32_t len, uint32_t vsize, int now);
 int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const uint8_t* src, uint32_t bytes, int now);
-void gx_vc_run(const CPlan* pl, int ent, const uint8_t* src, uint32_t count, uint8_t* out);  /* a queued conversion */
-int gx_vc_queue(const CPlan* pl, int ent, uint8_t* out, uint32_t count, const uint8_t* src, uint32_t bytes);  /* gx_render.c */
+void gx_vc_run(const CPlan* pl, int ent, const uint8_t* src, uint32_t count, uint8_t* out, int list);  /* a queued conversion; list: src has draw commands */
+int gx_vc_queue(const CPlan* pl, int ent, uint8_t* out, uint32_t count, const uint8_t* src, uint32_t bytes, int list);  /* gx_render.c */
 void gx_vc_expand(const GxFrame* f, const GxCmd* c, uint32_t i, GxVertex* o);  /* vertex i as the full format */
 void gx_vc_perf(unsigned frames);

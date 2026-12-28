@@ -107,8 +107,8 @@ PS4/PS5 on hold; iOS paused by the user.
   compared, holes in the title screen's panels (frames 8100, 8700).
 - Game logic (the user's choice before stage 6), 30 fps mode, no renderer: **41 % -> 72 % speed** on the Vita, 1P and 2P (last step: one run).
   Test switches, off by default; PC route identical. A fault handler makes the unchecked memory code safe (tested with provoked faults).
-  1.4x to go. **Next:** the game core waits ~5 ms per drawn + undrawn step for the GP thread; the wait itself must stay (checked on PC), so make
-  the GP thread faster; then hand-written versions of the heaviest drawing functions; then the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
+  1.4x to go. **Next:** the game core waits ~5 ms per drawn + undrawn step for the GP thread; the wait itself must stay (checked on PC), so the
+  GP thread now draws a whole display list at once (`gx_vc_list`; identical on PC, **not run on the Vita**: compare SR_VCLIST=0/1); then hand-written versions of the heaviest drawing functions; then the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
   notes/vita-research.md, "Third cut".
 
 ## Online play (not worked on 2026-11-07; after the release)

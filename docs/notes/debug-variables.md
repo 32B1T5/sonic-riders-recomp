@@ -42,6 +42,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 - Vita test queue (no PC needed): `env.1.txt` .. `env.9.txt` in `ux0:data/sonicriders/`; each start runs the first one without a `sonicriders.<n>.log` (then `env.txt`). Blue screen = running, red = waits for the CPU clock it asked for (set it in PSVshell); the app closes by itself when `SR_PERFTEST` ends.
 - `SR_GEOSTAT=1` (with `SR_PERFTEST=1`): `[geostat]` counts of decoded vertices that repeat between steps (runtime/src/geostat.c); parses the FIFO on the game thread.
 - `SR_VCACHE=0/1`: converted display lists kept between frames in a compact format (gx_vcache.c; default on for the Vita, off elsewhere). `SR_VCACHE_MB=<n>` (16): their memory. `SR_DECODECHECK=1` checks every draw. `[perf] kept vertices` counts.
+- `SR_VCLIST=0`: with kept vertices, draw a display list strip by strip as before, instead of as one draw.
 - `SR_TEXKEEP=0`: look every draw's textures up again and hash them every frame, as before 2026-12-27 (`SR_DECODECHECK=1` checks the reuse, `[texcheck]`). `SR_GPPROF=1` (Vita): what the GP thread is doing, sampled every 1 ms, `[gpprof]` every 5 s.
 - `SR_GPU_AB=1` (Switch): GPU timestamps and shader counters, alternating XF paths per frame.
 

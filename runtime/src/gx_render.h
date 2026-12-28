@@ -73,8 +73,9 @@ typedef struct GxCmd {
  * g_gx_layouts[layout].stride bytes at gx_vertex_data(). GXC_DRAW fields in GxCmd.copy; GXV_WHERE 0 = none: the
  * draw uses GxFrame.verts and idx. Compact draws have no indices (b = how many the GX primitive makes). Only
  * the Vita's renderer gets them as they are; for the others gx_render.c expands them before the frame is handed on. */
-enum { GXV_WHERE, GXV_OFF, GXV_COUNT, GXV_LAYOUT, GXV_PRIM /* GX primitive 0-7 */, GXV_MTXA, GXV_MTXB /* MATINDEX A/B */ };
+enum { GXV_WHERE, GXV_OFF, GXV_COUNT, GXV_LAYOUT, GXV_PRIM /* GX primitive 0-7, GXV_PRIM_LIST */, GXV_MTXA, GXV_MTXB /* MATINDEX A/B */ };
 enum { GXV_FULL, GXV_KEPT, GXV_FRAME };
+#define GXV_PRIM_LIST 8  /* a whole display list: triangles, its b 16-bit indices follow the vertices */
 typedef struct GxAttr { uint8_t n, fmt, off; float scale; } GxAttr;  /* n 0: absent; fmt u8 s8 u16 s16 float, times scale */
 typedef struct GxLayout {
     GxAttr pos, nrm, tex[8];

@@ -501,6 +501,17 @@ of the ~54,000 calls per drawn + undrawn step), `-DPPC_NO_ENTER` (no trace / pro
   each) in the races; the intro video changes its textures. A GP thread still reading them would draw, or parse, half-new data.
   The safe way is a faster GP thread (~24 ms per drawn frame for ~4,700 small draws), which the renderer needs anyway.
 
+### Whole display lists as one draw (`gx_vc_list`, 2026-12-27) [output confirmed on PC; speed on the Vita not measured yet]
+
+- Where the GP thread's time goes, run 43 (`SR_GPPROF=1`, 30 fps mode, 1P / 2P, % of its busy time): finding kept vertices 25 / 22, parsing
+  20 / 18, push 10 / 11, state 8 / 7, converting 7 / 11, draw setup 7 / 7, XF registers 4 / 5, texture hash 4 / 5.
+- Counted on PC in the demo races: ~96 % of the draws are in display lists, ~16 triangle strips each, one vertex format, all state (2 CP + 1 XF
+  register) before the first strip. So a list is kept as one copy: vertices, then 16-bit triangle indices, one lookup, one draw command.
+- PC, per frame at the end of the 1P race: ~350 lookups instead of ~4,600 (the count of run 42), ~1,700 pages checked instead of ~19,000. Price: a
+  changed page converts the whole list again (~3,500 vertices per frame instead of ~1,900).
+- Checked on PC with `SR_VCACHE=1`: 11,306 RAM hashes and 74 captures identical; `SR_DECODECHECK=1`: 187 M vertices, 0 mismatches. The Vita
+  renderer's side (gxm_vita.c, indices from the kept block) compiles but **has not drawn yet**.
+
 ## First picture: GXM renderer in plain colours (stage 5, 2026-12-27, PCH-1101) [confirmed in one run, 1P race]
 
 `runtime/src/platform/vita/gxm_vita.c`, on the render thread (core 1). Vertex or material colour times the average colour of the

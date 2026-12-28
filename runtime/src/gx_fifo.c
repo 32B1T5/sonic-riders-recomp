@@ -376,6 +376,7 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
     int saved_depth = g_parse_depth;
     g_parse_depth = depth;
     void gx_dff_cmd(const uint8_t* p, size_t n);
+    int whole = depth > 0 && !g_dff_active;  /* a display list: from its first draw on as one draw, if it can be */
     size_t mark = 0;  /* SR_DFF: each whole command of the immediate stream is recorded after it ran */
     while (i < len) {
         if (g_dff_active && depth == 0 && i > mark) gx_dff_cmd(p + mark, i - mark);
@@ -433,6 +434,11 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
             int vat = cmd & 7, prim = (cmd >> 3) & 7;
             uint32_t count = rd16(p + i + 1);
             size_t vsize = (size_t)gx_vertex_size(vat), total = 3 + vsize * count;
+            if (whole) {
+                uint32_t made = gx_draw(GXV_PRIM_LIST, vat, (uint32_t)left, p + i, (uint32_t)vsize);
+                if (made) { g_gx.draws += made; i = len; continue; }
+                whole = 0;
+            }
             if (left < total) {
                 if (depth == 0) g_parse_need = total;
                 break;
