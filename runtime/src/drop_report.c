@@ -163,6 +163,9 @@ static void write_report(const char* why, int target) {
 
 void drop_report_frame(const DropFrame* f, int in_race, int paused) {
     diag_frame(f, in_race, paused);
+#ifdef __vita__
+    return;  /* always under full speed for now: every race would write reports, each with a 4 MB thread */
+#endif
     if (!g_settings.drop_reports) return;
     if (!in_race || paused || f->total > 2000.0f) {  /* menus, F1, a suspended app: start over */
         g_count = g_settled = 0;

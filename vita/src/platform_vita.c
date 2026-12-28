@@ -3,11 +3,15 @@
  *
  * Files (ux0:data/sonicriders/):
  *   *.iso               the user's own disc image (GXEE8P, the first .iso/.gcm found)
- *   env.txt             KEY=VALUE lines (SR_PERFTEST=1, SR_VITA_CPU=444, ...), there being no environment
- *   env.1.txt .. 99     a queue of test runs without a PC: each start takes the first one whose log
- *                       (sonicriders.<n>.log) is not there yet, then env.txt once all are done
  *   saves/card_a.raw    memory card in slot A
- *   sonicriders.log     log of the last session (the previous one: sonicriders.prev.log)
+ *   shaders/            compiled shaders and the list of materials met (made again when deleted)
+ *   env.txt             KEY=VALUE lines (SR_DEBUG=1, SR_VITA_CPU=444, ...), there being no environment
+ *   sonicriders.log     empty, or the error that closed the game
+ * Only with SR_DEBUG=1 in env.txt, all in debug/:
+ *   sonicriders.log     log of the last session (the previous one: sonicriders.prev.log); boot.txt: start-up steps
+ *   shot_<frame>.bmp    pictures asked for with SR_SCREENSHOT
+ *   env.1.txt .. 99     a queue of test runs without a PC: each start takes the first one whose log
+ *                       (sonicriders.<n>.log) is not there yet, in place of env.txt; env.txt once all are done
  *
  * Guest memory: as on the PC, a window of the whole physical range (ppc.h) is reserved and only MEM1 (+ the
  * REL area) and the locked cache are backed. The Vita's own API commits every block it maps, so the
@@ -39,6 +43,7 @@
 #include "runtime.h"
 
 #define BASE_DIR "ux0:data/sonicriders"
+#define DEBUG_DIR BASE_DIR "/debug"
 
 /* newlib heap for the game's host side (ARAM copy, textures, frame lists) and the main thread's stack
  * (guest code nests deeply) */
@@ -95,10 +100,26 @@ int timespec_get(struct timespec* ts, int base) {
 
 void platform_set_handheld_gpu(int on) { (void)on; }
 
+/* SR_DEBUG=1 in env.txt: logs, captures and the queue of test runs. Off, a player's card is not written to for them.
+ * Read on its own because the first steps are marked before the environment is set. */
+int vita_debug(void) {
+    static int on = -1;
+    if (on >= 0) return on;
+    char t[4096] = "\n";
+    SceUID fd = sceIoOpen(BASE_DIR "/env.txt", SCE_O_RDONLY, 0);
+    if (fd >= 0) {
+        int n = sceIoRead(fd, t + 1, sizeof t - 2);
+        t[n > 0 ? n + 1 : 1] = 0;
+        sceIoClose(fd);
+    }
+    return on = strstr(t, "\nSR_DEBUG=1") != NULL;
+}
+
 /* Start-up breadcrumbs: one line per step, written and closed at once (the log may never open), so
  * boot.txt shows over FTP how far a run got even without a picture. */
 void vita_mark(const char* what) {
-    SceUID fd = sceIoOpen(BASE_DIR "/boot.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+    if (!vita_debug()) return;
+    SceUID fd = sceIoOpen(DEBUG_DIR "/boot.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
     if (fd < 0) return;
     char line[160];
     int n = snprintf(line, sizeof line, "%llu us: %s\n", (unsigned long long)sceKernelGetProcessTimeWide(), what);
@@ -107,7 +128,8 @@ void vita_mark(const char* what) {
 }
 __attribute__((constructor)) static void vita_boot_mark(void) {
     sceIoMkdir(BASE_DIR, 0777);
-    sceIoRemove(BASE_DIR "/boot.txt");
+    if (vita_debug()) sceIoMkdir(DEBUG_DIR, 0777);
+    sceIoRemove(DEBUG_DIR "/boot.txt");
     vita_mark("process started (static constructors)");
 }
 
@@ -199,19 +221,20 @@ void platform_init(void) {
     mkdir(BASE_DIR "/saves", 0777);
     char env[64] = BASE_DIR "/env.txt", log[64] = BASE_DIR "/sonicriders.log";
     int run = 0;
-    for (int i = 1; i <= 99 && !run; i++) {
+    if (vita_debug()) strcpy(log, DEBUG_DIR "/sonicriders.log");
+    for (int i = 1; vita_debug() && i <= 99 && !run; i++) {
         char e[64], l[64];
         struct stat st;
-        snprintf(e, sizeof e, BASE_DIR "/env.%d.txt", i);
-        snprintf(l, sizeof l, BASE_DIR "/sonicriders.%d.log", i);
+        snprintf(e, sizeof e, DEBUG_DIR "/env.%d.txt", i);
+        snprintf(l, sizeof l, DEBUG_DIR "/sonicriders.%d.log", i);
         if (stat(e, &st) != 0 || stat(l, &st) == 0) continue;
         run = i;
         strcpy(env, e);
         strcpy(log, l);
     }
-    if (!run) {
-        remove(BASE_DIR "/sonicriders.prev.log");
-        rename(BASE_DIR "/sonicriders.log", BASE_DIR "/sonicriders.prev.log");
+    if (vita_debug() && !run) {
+        remove(DEBUG_DIR "/sonicriders.prev.log");
+        rename(DEBUG_DIR "/sonicriders.log", DEBUG_DIR "/sonicriders.prev.log");
     }
     if (freopen(log, "w", stderr)) {
         /* a large buffer: rt_log flushes at most once a second (per-line writes cost milliseconds here);
@@ -235,7 +258,7 @@ void platform_init(void) {
     }
     set_clocks();
     tls_check();
-    clock_bench();
+    if (vita_debug()) clock_bench();
     vita_mark("platform_init done (log open, clocks set)");
 }
 
@@ -311,8 +334,14 @@ void rt_thread_start(int (*fn)(void*), void* arg) {
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 4 << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);  /* nobody joins them: the stack goes back when one ends */
     pthread_t t;
-    if (pthread_create(&t, &a, trampoline, s)) rt_fatal("cannot create a thread");
+    int rc = pthread_create(&t, &a, trampoline, s);
+    if (rc) {
+        SceKernelFreeMemorySizeInfo m = {.size = sizeof m};
+        sceKernelGetFreeMemorySize(&m);
+        rt_fatal("cannot create a thread (%d; %d KB of memory free)", rc, m.size_user >> 10);
+    }
     pthread_attr_destroy(&a);
 }
 

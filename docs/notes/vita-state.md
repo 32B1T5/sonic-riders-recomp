@@ -25,14 +25,17 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
 - The fast recompiled code is the Vita build's default now (same files as the variant tested on the Vita). The site list is local.
 - Stages 1-5 (kept geometry, compact vertices, first picture): **done**.
 - Stage 6 (textures, materials): tested on the Vita. Constant alpha in two passes works; the gate (no shader compiled in a race) was missed by one
-  material at the end of the 2P race, now in the list. **Implemented, not run on the Vita**: the title menu's flicker (`flat_depth`) and the shaders
-  that were compiled again at every start (6.6 s).
-- App: name "Sonic Riders", icon and LiveArea from `setup/icon.png` (fan art by cedry2kio): **implemented, not installed yet**.
+  material at the end of the 2P race, now in the list. The title menu's flicker is gone (`flat_depth`; 24 captures in a row
+  without holes, run 52) [confirmed].
+- **Debug switch:** `SR_DEBUG=1` in env.txt; logs, captures and the queue of runs are in `debug/`. Off by default. **Implemented, not run on the Vita.**
+- **The app closed in the 1P race (run 52)**: the author's new slow-game reports each took a thread whose 4 MB stack was never given back. Threads
+  are detached now and the reports are off here. **Implemented, not run on the Vita.**
+- App: name "Sonic Riders", icon and LiveArea from `setup/icon.png` (fan art by cedry2kio): **implemented; the first install failed** (2026-12-28: an error, code not certain, then a power-off on the second try; the console starts normally). Cause open: the package and its pictures match the VitaSDK samples in every property compared. Read back from the console afterwards: the package is identical, no new crash report, the old app is still installed. It was on the charger, and the 500 MHz profile covers only the test app, so low battery is out and overclocking unlikely.
 
 ## Next
 
-1. A Vita run of `vita-main`: name, icon, LiveArea; speed against 75 / 73 %; menu frames 2100-2115 and 2400-2415 without holes; start-up time; no
-   "was not ready" line in the races (stage 6's gate).
+1. A whole Vita run of `vita-main` (the old app with the new `eboot.bin`): speed against 75 / 73 %, no "was not ready" line in the races (stage 6's
+   gate), files in `debug/`. Then the failed install: name, icon, LiveArea.
 2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, controls, saves.
 3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
 4. Later: PlayStation button icons (from the Xelu pack; layout: vita-research.md, "Controls"), full-screen 16:9 and native 960x544.

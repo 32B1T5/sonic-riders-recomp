@@ -89,6 +89,10 @@ void rt_log(const char* fmt, ...) {
         vsnprintf(g_recent[slot], sizeof g_recent[slot], fmt, ap2);
         va_end(ap2);
     }
+#ifdef __vita__
+    int vita_debug(void);
+    if (!vita_debug()) { va_end(ap); return; }  /* logs only with SR_DEBUG=1 in env.txt; rt_fatal below always writes */
+#endif
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);

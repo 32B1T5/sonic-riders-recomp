@@ -7,7 +7,7 @@
  *   materials.bin there, and made ready at the next start; one that is not ready is compiled when it is first drawn
  *   (~80 ms, logged). Without the compiler, or with SR_VITA_NULL=1, null_vita.c goes on without a picture.
  * - The game's EFB is an off-screen 640 x 528 surface; at a copy to the XFB it is shown 4:3 on the screen.
- * - SR_SCREENSHOT=<frame>[,...]: shot_<frame>.bmp in ux0:data/sonicriders/, the same frame numbers as on the PC.
+ * - SR_SCREENSHOT=<frame>[,...]: shot_<frame>.bmp in ux0:data/sonicriders/debug/ (needs SR_DEBUG=1), the same frame numbers as on the PC.
  * All calls are on the render thread (null_vita.c), except gxm_map. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +33,7 @@
 #define NBUF 2
 #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
 #define DIR "ux0:data/sonicriders/"
+int vita_debug(void);  /* platform_vita.c */
 
 static int g_on;
 static SceGxmContext* g_ctx;
@@ -522,11 +523,11 @@ int gxm_start(void) {
     mkdir(DIR "shaders", 0777);
     uint64_t t1 = platform_now_ns();
     if (!shaders()) return 0;
-    int listed = gx_material_read(DIR "materials.bin", material_ready);
+    int listed = gx_material_read(DIR "shaders/materials.bin", material_ready);
     rt_log("[gxm] ready in %u ms; %d materials listed, %u shaders compiled and %u loaded in %u ms (%s)",
            (unsigned)((platform_now_ns() - t0) / 1000000), listed, g_compiled, g_cached, (unsigned)((platform_now_ns() - t1) / 1000000),
            sceShaccCgGetVersionString());
-    for (const char* s = getenv("SR_SCREENSHOT"); s && *s && g_nshots < 64; s = strchr(s, ',') ? strchr(s, ',') + 1 : NULL)
+    for (const char* s = vita_debug() ? getenv("SR_SCREENSHOT") : NULL; s && *s && g_nshots < 64; s = strchr(s, ',') ? strchr(s, ',') + 1 : NULL)
         g_shots[g_nshots++] = atoi(s);
     g_on = 1;
     return 1;
@@ -634,7 +635,7 @@ static Mat* apply_material(const GxFrame* f, const GxUniforms* u, const GxXTab* 
         uint64_t t0 = platform_now_ns();
         t = material(&fk, &vk);
         if (g_nmat != known) {
-            gx_material_append(DIR "materials.bin", &fk, &vk);
+            gx_material_append(DIR "shaders/materials.bin", &fk, &vk);
             rt_log("[gxm] material %d was not ready: %u ms", known, (unsigned)((platform_now_ns() - t0) / 1000000));
             g_st.late++;
         }
@@ -660,7 +661,7 @@ static void save_bmp(unsigned frame, const GxCmd* c) {
     uint32_t w = c->copy[2], h = c->copy[3], row = (w * 3 + 3) & ~3u;
     if (c->copy[0] + w > EFB_W || c->copy[1] + h > EFB_H) return;
     char path[80];
-    snprintf(path, sizeof path, DIR "shot_%u.bmp", frame);
+    snprintf(path, sizeof path, DIR "debug/shot_%u.bmp", frame);
     FILE* o = fopen(path, "wb");
     uint8_t* line = malloc(row);
     if (o && line) {

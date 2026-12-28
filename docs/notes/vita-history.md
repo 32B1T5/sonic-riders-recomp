@@ -135,3 +135,18 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - Folders as the author does for the PS5: everything of the Vita's in `vita/` (`src`, `include`, `tools`, README; before: `runtime/src/vita`,
   `runtime/src/platform/vita`, `runtime/include/compat_vita`, `tools/vita`). `VITA_PORT` blocks stay in the shared runtime, as `SR_PS5` does.
 - The Vita's state and history moved out of STATE.md / HISTORY.md into `docs/notes/`, so the author's files merge cleanly.
+
+## 2026-12-28 (late night): first Vita run of the merge
+
+- The new `.vpk` did not install (VitaShell: an error, then a power-off on the second try) [cause unknown; the package matches the SDK's samples].
+  Tested instead with the new `eboot.bin` in the installed app.
+- **Run 52** (captures) closed in the 1P race: `cannot create a thread`. The author's new FPS drop reports (`drop_report.c`) start a thread per report
+  and the game is always slow here; our `rt_thread_start` never detached its threads, so each ended one kept its 4 MB stack [likely: out of memory;
+  the free memory was not logged, it is now]. Fix: detached threads, reports off on the Vita. The PC runs had left such reports, which was the hint missed.
+- Menu frames 2100-2115 and 2400-2407: no holes; 12 captures equal to run 50's [confirmed]. Speed up to the stop like run 50's.
+- **Opening movie:** the performance test itself skips it with START at step 1500. In the 30 fps mode it shows ~24.5 of 30 pictures/s; the game
+  thread has no idle time (disc 2-3 ms, sound 1.5 ms of ~41 ms per picture), so decoding it in the game's code is the limit [likely]. In capture runs
+  (`SR_DETSTRICT`) it falls to ~11 pictures/s.
+- **Start-up:** the renderer is ready in 0.3 s instead of 6.8 s, all 53 shaders come from the card [confirmed].
+- **`SR_DEBUG=1`** in env.txt switches logs, captures and the queue of runs on; all in `ux0:data/sonicriders/debug/`. Off: one `sonicriders.log`, empty
+  or with the error that closed the game. The list of materials moved into `shaders/`.
