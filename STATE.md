@@ -13,7 +13,7 @@ STATE.md, which is newer than anything that stood here.
   `vita` checked 2026-12-28 (8,388 file versions against every file of the disc): none.
 - GitHub's own check (`no game data`) is red on every push here, as on the original repository: its `--history` step meets the author's
   pictures (old versions, and `main`'s, which this branch's list does not know). This fork's own commits: 147 file versions, 0 refused.
-- Before any pull request to the author (none is planned; the port is for the owner's own use): merge the newer `main`, run
+- Before any pull request to the author: merge the newer `main`, run
   `tools/vita/check_separate.py` against it, build Switch and Android, build from a fresh clone, say that an agent wrote it.
 - The app (.vpk) holds game code and pictures: never published or shared.
 - The Vita is used only after the owner says yes, each round: test app files, open / close the app, fetch results. Captures stay local.
