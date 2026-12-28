@@ -11,6 +11,10 @@ STATE.md, which is newer than anything that stood here.
 
 - Before every commit and push: no game file in the change, and none in the repository (CLAUDE.md rules 1-2). Whole history of `main` and
   `vita` checked 2026-12-28 (8,388 file versions against every file of the disc): none.
+- GitHub's own check (`no game data`) is red on every push here, as on the original repository: its `--history` step meets the author's
+  pictures (old versions, and `main`'s, which this branch's list does not know). This fork's own commits: 147 file versions, 0 refused.
+- Before any pull request to the author: merge the newer `main`, build Switch and Android (shared files changed: `gx_*.c`, `ppc.h`, the
+  recompiler; neither was compiled since), build from a fresh clone, say that an agent wrote it.
 - The Vita is used only after the owner says yes, each round: test app files, open / close the app, fetch results. Captures stay local.
 - Vita code (graphics, controls, sound, saves, files) stays apart from game code, so that a decompilation could reuse it.
 
