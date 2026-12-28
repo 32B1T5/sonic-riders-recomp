@@ -29,11 +29,13 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
 - **Debug switch:** `SR_DEBUG=1` in env.txt; logs, captures and the queue of runs are in `debug/`. Off by default. On: tested on the Vita (run 54). Off: **implemented, not run**.
 - **The app closed in the 1P race (run 52)**: the author's new slow-game reports each took a thread whose 4 MB stack was never given back. Threads
   are detached now and the reports are off here: fixed [tested, runs 54 / 55].
-- App: name "Sonic Riders", icon and LiveArea from `setup/icon.png` (fan art by cedry2kio): **implemented; the first install failed** (2026-12-28: an error, code not certain, then a power-off on the second try; the console starts normally). Cause open: the package and its pictures match the VitaSDK samples in every property compared. Read back from the console afterwards: the package is identical, no new crash report, the old app is still installed. It was on the charger, and the 500 MHz profile covers only the test app, so low battery is out and overclocking unlikely.
+- App: name "Sonic Riders", icon and LiveArea from `setup/icon.png` (fan art by cedry2kio): **accepted** on the Vita (2026-12-28). Restart the console
+  before installing: the first try failed with an error and a power-off, the same pictures went in after a restart [cause likely the state of the console].
+  A LiveArea is not registered when it comes in an update of an app without one (`ur0:appmeta` got only the icon): delete the app, then install [confirmed].
 
 ## Next
 
-1. The failed install: a package without pictures first, then with them (name, icon, LiveArea). A start with the debug switch off.
+1. A start with the debug switch off. The old files in `ux0:data/sonicriders`.
 2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, controls, saves.
 3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
 4. Later: PlayStation button icons (from the Xelu pack; layout: vita-research.md, "Controls"), full-screen 16:9 and native 960x544.
