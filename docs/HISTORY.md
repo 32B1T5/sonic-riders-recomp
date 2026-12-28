@@ -681,3 +681,14 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - The opponents' places differed from the PC: `PPC_NO_ENTER` (reproduced with a PC build that has it) [confirmed].
 - Reported by the owner: flicker in the "Press Start" menu, stutter in the opening movie. Not explained yet.
 - STATE.md of this branch now covers the Vita only; the rest is in `main`'s.
+
+## 2026-12-28 (later): the Vita's code apart from the other versions, second textured run, icon
+
+- **Apart**: the owner asked that the Vita's changes touch nothing else. `gx_fifo.c`, `gx_render.c`, `gx_texture.c` are the author's again, ours are in
+  `runtime/src/vita/`; the rest under `VITA_PORT`; `gcrecomp.py --vita` for the generated code. Normal PC build and PC build with the Vita's code:
+  11,306 RAM hashes and 74 captures identical each [confirmed]. Switch and Android: same source text by `check_separate.py`, not built.
+- The Vita build did not have the fast recompiler switches (they had been set by hand): now the default, output identical to the tested variant.
+- **Second textured run** (the owner's OK, runs 50 / 51): 75 / 73 %. One of 12 title-menu captures shows the flicker: pieces of pictures missing along
+  tiles. Cause [likely]: 29 pictures at one depth, "less or equal", and the GPU's rounding. Fix `flat_depth`, checked on the PC for side effects only.
+- Compiled shaders were refused by our own size check and compiled again at each start: fixed [unproven on hardware].
+- App name, icon and LiveArea (`tools/vita/livearea.py`), from the disc image while building; previewed on the PC, not installed.

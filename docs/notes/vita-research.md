@@ -354,7 +354,7 @@ PCH-2000 at CPU 500 / bus 222 / GPU 222 / xbar 166, `SR_PERFTEST=1`, probe witho
 
 Question: would keeping decoded vertices save most of the GP thread's decode time, and do the game's cache flushes
 say when a kept copy is stale? Measured on PC with `SR_GEOSTAT=1` in the two `SR_PERFTEST` attract races (1,800
-steps each), a game recompiled with `RECOMP_DCNOTE=1` (since stage 3 the notices are always there on Windows and Vita: `GX_DCNOTE`). Counts only: no speed was measured, nothing ran on a Vita.
+steps each), a game recompiled with `RECOMP_DCNOTE=1` (now part of `gcrecomp.py --vita`). Counts only: no speed was measured, nothing ran on a Vita.
 
 | Per game step | 1P (Metal City) | 2P split |
 | --- | --- | --- |
@@ -577,6 +577,26 @@ captures far less. The Cg texts pass Windows' HLSL compiler; that is a syntax ch
   speed blur. PC pictures were halved from 1280 x 960, so edges always differ.
 - 81 shaders at the first start: 9.4 s; kept on the card afterwards. A single one in the race: 150-475 ms.
 - Textures in use: at most 5.8 MB.
+
+**Second Vita run** (same day, with the two-pass alpha): 75 % / 22.5 fps (1P), 73 % / 21.9 fps (2P), one run. All 23 listed materials were ready;
+one new one was met at the end of the 2P race (320 ms). Two causes found, **fixes not run on the Vita yet**:
+
+- **Flicker in "Press Start"**: one of 12 menu captures had pieces of the logo missing along 32-pixel tiles. All 29 pictures of that screen lie at
+  exactly the same depth (PC: 348 corners, one value) with "less or equal" and depth writes, so any rounding of the GPU's depth inside a turned
+  rectangle decides [likely]. `flat_depth`: each such draw lies 2^-19 nearer than the one before. The same step on the PC: at most 91 such draws
+  per frame, 63 of 74 captures identical, the others differ in a few pixels (at most 0.002 % of the bytes).
+- **43 of 51 shaders were compiled again at every start** (6.6 s): the compiler pads a program to 4 bytes, `sceGxmProgramGetSize` does not
+  count the padding, and the check for damaged files refused them [confirmed on the 41 files fetched].
+
+## Building it, and keeping it apart
+
+- `python configure.py --target vita ...` defines `VITA_PORT`: `runtime/src/vita/` takes the place of the shared files with the same name, small
+  additions elsewhere stand under `#ifdef VITA_PORT`, `ppc.h` includes `ppc_vita.h`, and `gcrecomp.py --vita` writes its code to `build/gen_vita`.
+- `--target host --vita-port`: the PC program with the same code (`build/host-mingw-vita`), without `PPC_NO_ENTER`, so RAM hashes can be compared.
+  For PC pictures with the Vita's opponents: `--gen-opt "2 -DPPC_NO_ENTER"`.
+- `python tools/vita/check_separate.py [<author's commit>]`: without the `VITA_PORT` blocks every shared runtime file must be the author's text.
+- Icon and LiveArea come from the title screen's file (`TSTS`) of the disc image in `baserom/`, made while building (`tools/vita/livearea.py`).
+  They, and any .vpk, are game data: never commit or share. The Vita accepts only 8-bit palette PNGs of the exact sizes.
 
 **Disc archives and button icons:** most files start with 0x80000001, the unpacked size (big-endian) and 24 zero bytes; then a bit stream: 0 + 8-bit
 literal, or 1 + 8-bit distance + 8-bit length. Every file unpacks exactly [confirmed]. The USA disc still holds the other consoles' button

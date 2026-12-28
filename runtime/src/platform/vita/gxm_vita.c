@@ -110,7 +110,7 @@ static SceGxmProgram* cache_load(const char* path) {
     rewind(f);
     SceGxmProgram* p = n > 0 ? malloc((size_t)n) : NULL;
     /* a file cut short (power lost while writing) must not reach the GPU: its size is checked first */
-    if (p && (fread(p, 1, (size_t)n, f) != (size_t)n || n < 16 || sceGxmProgramGetSize(p) != (SceSize)n || sceGxmProgramCheck(p) < 0)) { free(p); p = NULL; }
+    if (p && (fread(p, 1, (size_t)n, f) != (size_t)n || n < 16 || ALIGN(sceGxmProgramGetSize(p), 4) != (SceSize)n || sceGxmProgramCheck(p) < 0)) { free(p); p = NULL; }
     fclose(f);
     return p;
 }
@@ -581,10 +581,24 @@ static void clear(const GxCmd* c, const GxUniforms* u) {
     rect((float)c->copy[0], (float)c->copy[1], (float)c->copy[2], (float)c->copy[3], EFB_W, EFB_H, uv, col, (float)c->copy[7] / 16777215.0f);
 }
 
+static void viewport(const GxUniforms* u, float z) {
+    int sox = (int)(u->bp[0x59] & 0x3FF) * 2, soy = (int)(u->bp[0x59] >> 10 & 0x3FF) * 2;
+    sceGxmSetViewport(g_ctx, f32(u->xfr[0x1D]) - (float)sox, f32(u->xfr[0x1A]), f32(u->xfr[0x1E]) - (float)soy, f32(u->xfr[0x1B]), z, 0.5f);
+}
+/* Menus and the HUD draw all their pictures at one depth and count on "less or equal". The GPU's depth inside a turned
+ * rectangle is off by a rounding error that depends on the tile, so later pictures lost whole pieces. Each such draw
+ * (orthographic, less or equal) therefore lies a little nearer than the one before.
+ * shortcut: 500 draws come 0.1 % of the depth range nearer; a step per depth value if a 2D picture ever shows through another */
+static unsigned g_flat;  /* those draws since the last picture */
+static float g_flat_step = 1.0f / (1 << 19);
+static void flat_depth(const GxUniforms* u) {
+    if (u->xfr[0x26] == 1 && (u->bp[0x40] & 0xF) == 7) viewport(u, 0.5f - g_flat_step * (float)++g_flat);
+}
+
 /* viewport, scissor, depth and culling of a state (as render_gl.c apply_state); 0: nothing of it can be seen */
 static int apply_state(const GxUniforms* u) {
     int sox = (int)(u->bp[0x59] & 0x3FF) * 2, soy = (int)(u->bp[0x59] >> 10 & 0x3FF) * 2;
-    sceGxmSetViewport(g_ctx, f32(u->xfr[0x1D]) - (float)sox, f32(u->xfr[0x1A]), f32(u->xfr[0x1E]) - (float)soy, f32(u->xfr[0x1B]), 0.5f, 0.5f);
+    viewport(u, 0.5f);
     int x0 = (int)(u->bp[0x20] >> 12 & 0x7FF) - sox, y0 = (int)(u->bp[0x20] & 0x7FF) - soy;
     int x1 = (int)(u->bp[0x21] >> 12 & 0x7FF) - sox, y1 = (int)(u->bp[0x21] & 0x7FF) - soy;
     if (x0 < 0) x0 = 0;
@@ -681,6 +695,7 @@ static void present(const GxCmd* c, uint64_t t0) {
     if (send > g_st.send_max) g_st.send_max = send;
     if (gpu > g_st.gpu_max) g_st.gpu_max = gpu;
     g_presented++;
+    g_flat = 0;
     for (int i = 0; i < g_nshots; i++) if (g_presented == (unsigned)g_shots[i]) save_bmp(g_presented, c);
 
     int front = g_back;
@@ -745,6 +760,7 @@ void gxm_frame(const GxFrame* f) {
             scene_begin();
             if (!applied) { visible = apply_state(u); applied = 1; }
             if (!visible) { g_st.culled++; continue; }
+            flat_depth(u);
             int line = prim == 5 || prim == 6;
             if (line != poly) {
                 sceGxmSetFrontPolygonMode(g_ctx, line ? SCE_GXM_POLYGON_MODE_LINE : SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
