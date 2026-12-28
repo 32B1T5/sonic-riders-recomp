@@ -644,6 +644,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   much of it device tests, address masks and CR bytes that nobody needs.
 - **Implemented, off by default:** `RECOMP_GQRCONST`, `RECOMP_RAMSITES`, `RECOMP_CRPRIV`: 39 % fewer instructions in the hot files.
 - **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode: 40-42 % -> 48-52 % speed
-  with the first cut [confirmed, two runs each way], 54 % with the second [likely, one run].
+  with the first cut [confirmed, two runs each way], 54 % with the second [confirmed, three runs]; -O3 on top
+  gives nothing (two runs).
 - Unproven: any route but the demo; a listed access that meets a device crashes. ScePerf counters crashed the app at start (removed).
-- The Vita's file server stopped answering before run 34; runs 34-37 are open.
+- Still 1.56x to go. About 16-18 ms of a drawn step do not shrink with the instruction count [uncertain]; the 333 MHz run meant to test
+  that ran at 500. The Vita's file server stopped answering once, before run 34, and came back.

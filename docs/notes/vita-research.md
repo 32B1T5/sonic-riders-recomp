@@ -451,11 +451,18 @@ them paid for the device test and the address mask.
 | --- | --- | --- |
 | before (runs 30, 32) | 51.3 / 21.5, 49.6 / 21.2; 40, 41 % | 49.5 / 18.9, 50.0 / 19.2; 42, 42 % |
 | first cut (29, 31) [confirmed] | 38.6 / 15.7, 41.8 / 16.5; 52, 48 % | 40.6 / 14.9, 40.0 / 15.0; 50, 50 % |
-| second cut (33) [likely, one run] | 36.8 / 15.0; 54 % | 37.2 / 13.8; 54 % |
+| second cut (33, 35, 37) [confirmed] | 36.8 / 15.1; 54, 54, 53 % | 37.5 / 13.7; 54, 54, 54 % |
+| second cut, hot files at -O3 (34, 36): no gain | 37.3 / 15.5; 53, 53 % | 37.1 / 13.6; 54, 55 % |
 
-- 34 % fewer instructions gave about 20 % less time per drawn step. A straight line through those two points leaves ~19 ms of a drawn step
-  that does not shrink with the instruction count [uncertain: two points]. Likely cause: waiting for memory; a step runs through ~400 KB
+- 34 % fewer instructions gave about 20 % less time per drawn step. A straight line through the three versions leaves 16-18 ms of a drawn
+  step that does not shrink with the instruction count [uncertain: three points, one kind of change]. Likely cause: waiting for memory; a step runs through ~400 KB
   of different code with a 32 KB instruction cache.
+- **What is left:** a drawn + an undrawn step take 52 ms (1P) / 51 ms (2P), 33.3 allowed: 1.56x to go. With 16-18 ms fixed in the drawn step
+  alone, fewer instructions cannot get there by themselves; what more codegen work can give is a guess, 60-65 % speed [uncertain].
+  Drawing costs the game thread 22-24 ms per picture (drawn minus undrawn), the largest single target for hand-written code.
+  Drawing every third step would need 50 ms for 67 (1P) / 65 (2P): 75-77 % speed at most, calculated, not tried.
+- Memory-wait test at CPU 333: not done. Run 37 asked for 333 MHz and the console stayed at 500 (likely the overclock plugin's setting),
+  so it counts as a third run of the second cut.
 - **Not ready for players:** the list of sites comes from one demo route and is game-derived (local file, never commit). A listed site that
   meets a device or uncached address would crash. It needs a fault handler (kubridge has one to register) or a proof per site.
 - Tried without gain: `RECOMP_FLOATLOC=1` + `PPC_FLOAT_LOCALS` on top (8.80 M, more). ScePerf counters crashed the app at start; cause
