@@ -38,6 +38,7 @@
 #include "ddcheck.h"
 #endif
 #include "settings.h"
+#include "achievements.h"
 
 #define GAME_FRAME_MODE   0x8021BB7Cu  /* u32: the game's 30 fps mode (0 off) */
 #define GAME_FRAME_SKIP   0x8021BB80u  /* u32: this iteration does not draw */
@@ -68,6 +69,7 @@ static double g_gp_ms = -1.0;              /* GP thread work per drawn frame, sm
 static uint64_t g_gp_prev;
 /* 60 fps mode's steady-30 state */
 static int g_s30;
+int frame_pacing_at_30(void) { return g_s30; }  /* diag.c */
 static uint32_t g_s30_since, g_s30_hold = S30_HOLD_MIN, g_win_field;
 static int g_win_trouble, g_win_rebase;
 static unsigned g_n_s30_iter, g_n_s30_switch, g_n_s30_total;
@@ -80,6 +82,31 @@ static void set_steps(float n) {
     float scale = u32_as_f32(ld32(GAME_SPEED_SCALE));
     if (!(scale > 0.0f && scale < 8.0f)) scale = 1.0f;
     st32(GAME_FRAME_STEPS, f32_as_u32(n * scale));
+}
+
+/* Game time takes over the frame end in the middle of a run: an online room starting from the menus
+ * (native_lobby.inc live_poll, ppc_detclock_force; a game started with fixed timing never gets here). The pacing in
+ * this file stops there, so the game's 30 fps mode must not stay as the last paced iteration left it. A machine
+ * that was a retrace late just then (Auto and 60: the next iteration was to skip its drawing), or that draws at 30
+ * (the 30 fps setting, 60's busy sections), took that mode into the session: its frame end then waits for two
+ * retraces, an online session hands over one per frame end (vi.c det_raise, since 2026-12-17), and the game stood
+ * still for good in the session's second frame while the room waited for it (rooms of 3-4 players, 2026-12-22:
+ * "the game froze as the room started"). Every machine starts its session with the mode switched off. */
+static int g_paced;  /* this file has set the game's frame mode since game time last took over */
+static void pacing_hand_over(void) {
+    static int off = -1;  /* SR_TEST_NOPACEFIX=1 (comparison runs): the mode stays as it was left */
+    if (off < 0) off = getenv("SR_TEST_NOPACEFIX") != NULL;
+    uint32_t mode = ld32(GAME_FRAME_MODE), skip = ld32(GAME_FRAME_SKIP);
+    if (mode || skip)
+        rt_log("[pace] game time takes over with the game's 30 fps mode on (mode %u, skip %u, %d skipped in a row): %s",
+               mode, skip, g_skips_in_row, off ? "left on (SR_TEST_NOPACEFIX)" : "switched off");
+    if (off) return;
+    st32(GAME_FRAME_MODE, 0);
+    st32(GAME_FRAME_SKIP, 0);
+    float scale = u32_as_f32(ld32(GAME_SPEED_SCALE));
+    if (!(scale > 0.0f && scale < 8.0f)) scale = 1.0f;
+    st32(GAME_FRAME_STEPS, f32_as_u32(scale));  /* one iteration per drawn frame, as a paced iteration that keeps up leaves it */
+    g_skips_in_row = 0;
 }
 
 static uint32_t g_main_thread;  /* the guest thread that runs the frame end (SR_DETCLOCK) */
@@ -122,7 +149,7 @@ static void stats(int drawn, int late) {
 static void test_load(int drawn) {
     static int init;
     static double draw_ms, logic_ms;
-    static uint32_t until;
+    static uint32_t until, from;
     if (!init++) {
         const char* e = getenv("SR_TEST_GAME_LOAD_MS");
         if (e) {
@@ -130,11 +157,13 @@ static void test_load(int drawn) {
             const char* k = strchr(e, ':');
             if (k) logic_ms = atof(k + 1);
             if (k && (k = strchr(k + 1, ':'))) until = (uint32_t)atoi(k + 1);
+            if (k && (k = strchr(k + 1, ':'))) from = (uint32_t)atoi(k + 1);  /* <draw>:<logic>:<until, 0 none>:<from> */
             rt_log("[pace] test load: %.1f ms per drawn iteration, %.1f ms per iteration, until field %u", draw_ms,
                    logic_ms, until);
         }
     }
     if (until && vi_field_count() >= until) return;
+    if (from && vi_field_count() < from) return;
     double ms = logic_ms + (drawn ? draw_ms : 0.0);
     if (ms <= 0.0) return;
     uint64_t end = platform_now_ns() + (uint64_t)(ms * 1e6);
@@ -217,9 +246,71 @@ static void ram_hash_ref(unsigned step, const uint32_t* hv, uint32_t blk_mask) {
     prev_bad = bad;
 }
 
+/* Guest memory only the GPU reads and that holds local-only bytes (pictures made from a player's own files): the
+ * checksum counts it as zero, so a different file on another machine is not a desync. */
+static struct { uint32_t lo, hi; } g_hash_ignore[8];
+static int g_hash_ignores;
+void ram_hash_ignore(uint32_t lo, uint32_t hi) {
+    lo &= 0x01FFFFFFu; hi &= 0x01FFFFFFu;
+    if (g_hash_ignores < 8 && hi > lo) { g_hash_ignore[g_hash_ignores].lo = lo; g_hash_ignore[g_hash_ignores++].hi = hi; }
+}
+
+/* Game bytes that our drawing code overwrites only for the picture (the Player Entry preview's posed matrices, made
+ * from local animation files): online, the checksum sees what the game itself had there. ram_hash_keep saves the
+ * game's bytes just before such a write; the saved bytes count until the next checksum (ram_hash_keep_clear). */
+enum { KEEP_CAP = 64 * 1024, KEEP_SPANS = 256 };
+static uint8_t g_keep_bytes[KEEP_CAP];
+static struct { uint32_t lo, len, at; } g_keep[KEEP_SPANS];
+static uint32_t g_keeps, g_keep_used;
+void ram_hash_keep(uint32_t addr, uint32_t len) {
+    addr &= 0x01FFFFFFu;
+    for (uint32_t k = 0; k < g_keeps; k++)  /* already saved this frame: the first copy is the game's */
+        if (addr >= g_keep[k].lo && addr + len <= g_keep[k].lo + g_keep[k].len) return;
+    if (g_keeps >= KEEP_SPANS || g_keep_used + len > KEEP_CAP || addr + len > GUEST_RAM_SIZE) return;
+    memcpy(g_keep_bytes + g_keep_used, mem_phys(addr), len);
+    g_keep[g_keeps].lo = addr; g_keep[g_keeps].len = len; g_keep[g_keeps].at = g_keep_used;
+    g_keeps++; g_keep_used += len;
+}
+void ram_hash_keep_clear(void) { g_keeps = 0; g_keep_used = 0; }
+
+/* 1 MB block `blk` of guest RAM as the checksums see it */
+const uint8_t* ram_block_view(uint32_t blk) {
+    const uint8_t* p = mem_phys(0) + ((size_t)blk << 20);
+    const uint32_t b0 = blk << 20, b1 = b0 + (1u << 20);
+    {   /* the CPU-to-GPU command FIFO: draw commands only (posed matrices of a menu preview go through it), never
+         * read by game logic; registered once the game has set it up */
+        static uint32_t fifo_lo;
+        void gx_pi_fifo_range(uint32_t* base, uint32_t* end);
+        uint32_t lo, hi;
+        gx_pi_fifo_range(&lo, &hi);
+        if (lo && hi > lo && lo != fifo_lo && g_hash_ignores < 8) {
+            fifo_lo = lo;
+            ram_hash_ignore(lo, hi + 32u);
+            rt_log("[hash] GPU command FIFO %08X-%08X left out of the checksums", lo | 0x80000000u, hi | 0x80000000u);
+        }
+    }
+    int touched = 0;
+    for (int k = 0; k < g_hash_ignores && !touched; k++) touched = g_hash_ignore[k].hi > b0 && g_hash_ignore[k].lo < b1;
+    for (uint32_t k = 0; k < g_keeps && !touched; k++) touched = g_keep[k].lo + g_keep[k].len > b0 && g_keep[k].lo < b1;
+    if (!touched) return p;
+    static uint8_t copy[1u << 20];
+    memcpy(copy, p, sizeof copy);
+    for (uint32_t k = 0; k < g_keeps; k++)
+        for (uint32_t i = 0; i < g_keep[k].len; i++) {
+            uint32_t a = g_keep[k].lo + i;
+            if (a >= b0 && a < b1) copy[a - b0] = g_keep_bytes[g_keep[k].at + i];
+        }
+    for (int j = 0; j < g_hash_ignores; j++) {
+        uint32_t lo = g_hash_ignore[j].lo > b0 ? g_hash_ignore[j].lo : b0;
+        uint32_t hi = g_hash_ignore[j].hi < b1 ? g_hash_ignore[j].hi : b1;
+        if (hi > lo) memset(copy + (lo - b0), 0, hi - lo);
+    }
+    return copy;
+}
+
 /* the checksum of 1 MB block `blk` of guest RAM (SR_RAMHASH; netplay.c's per-frame state checksum) */
 uint32_t ram_block_hash(uint32_t blk) {
-    const uint64_t* p = (const uint64_t*)(mem_phys(0) + ((size_t)blk << 20));
+    const uint64_t* p = (const uint64_t*)ram_block_view(blk);
     uint64_t h0 = 0x9E3779B97F4A7C15ull, h1 = 0, h2 = 0, h3 = 0;  /* cheap: 4 lanes, add/xor/rotate */
     for (size_t i = 0; i < (1u << 20) / 8; i += 4) {
         h0 = ((h0 << 5) | (h0 >> 59)) ^ p[i];
@@ -254,6 +345,33 @@ static void ram_hash(void) {
     if (!every) every = getenv("SR_RAMHASH_EVERY") && atoi(getenv("SR_RAMHASH_EVERY")) > 0 ? (unsigned)atoi(getenv("SR_RAMHASH_EVERY")) : 1;
     if (step % every) { step++; return; }
 #endif
+    {   /* SR_RAMSAMPLE=<file>: hex addresses, one per line (up to 4096); logs "[ramsample] step N addr old new"
+         * whenever one of those u32s changes, to keep only the candidates of a RAM-dump diff that never flip */
+        static uint32_t* sa;
+        static uint32_t* sv;
+        static int sn = -1;
+        if (sn < 0) {
+            sn = 0;
+            FILE* f = getenv("SR_RAMSAMPLE") ? fopen(getenv("SR_RAMSAMPLE"), "r") : NULL;
+            if (f) {
+                sa = malloc(4096 * sizeof *sa);
+                sv = malloc(4096 * sizeof *sv);
+                unsigned a;
+                while (sa && sv && sn < 4096 && fscanf(f, "%x", &a) == 1) {
+                    sa[sn] = a & ~3u;
+                    sv[sn] = ld32(sa[sn]);
+                    sn++;
+                }
+                fclose(f);
+                rt_log("[ramsample] %d addresses", sn);
+            }
+        }
+        for (int i = 0; i < sn; i++) {
+            uint32_t v = ld32(sa[i]);
+            if (v != sv[i]) rt_log("[ramsample] step %u %08X %X %X", step, sa[i], sv[i], v);
+            sv[i] = v;
+        }
+    }
     char line[64 + 28 * 9];
     /* SR_RAMHASH_KEY=<address>: also log that u32 (e.g. 8021BB64, frames since the race scene started),
      * to line up two runs whose loading took a different number of frames */
@@ -334,6 +452,40 @@ static void shot_step(void) {
             overlay_request_screenshot();
             rt_log("[det] screenshot requested at game frame %u", step);
         }
+    /* SR_SCREENAT=<frame>:<screen mode>[,...] (testing): change the screen setting at that game frame, as the
+     * menu does (not saved) */
+    static const char* sw = (const char*)1;
+    if (sw == (const char*)1) sw = getenv("SR_SCREENAT");
+    for (const char* q = sw; q && *q; q = strchr(q, ',') ? strchr(q, ',') + 1 : NULL)
+        if ((unsigned)atoi(q) == step && strchr(q, ':')) {
+            void settings_test_screen(int mode);
+            settings_test_screen(atoi(strchr(q, ':') + 1));
+        }
+    /* Fixed-frame picture comparisons in isolated offline test runs. */
+    static const char* preset = (const char*)1;
+    if (preset == (const char*)1) preset = getenv("SR_PC_PRESET_AT");
+    for (const char* q = preset; q && *q; q = strchr(q, ',') ? strchr(q, ',') + 1 : NULL)
+        if ((unsigned)atoi(q) == step && strchr(q, ':'))
+            settings_pc_preset(atoi(strchr(q, ':') + 1));
+    static const char* rate = (const char*)1;
+    if (rate == (const char*)1) rate = getenv("SR_FPS_AT");
+    for (const char* q = rate; q && *q; q = strchr(q, ',') ? strchr(q, ',') + 1 : NULL)
+        if ((unsigned)atoi(q) == step && strchr(q, ':')) {
+            int fps = atoi(strchr(q, ':') + 1);
+            if (settings_pc_fps_valid(fps)) {
+                g_settings.pc_fps = fps;
+                rt_log("[limit] game step %u cap %d", step, fps);
+            }
+        }
+    /* SR_SCALEAT=<frame>:<scale>[,...] (testing, PC): change the internal resolution at that game frame, as the
+     * Picture page does (not saved) */
+    static const char* sc = (const char*)1;
+    if (sc == (const char*)1) sc = getenv("SR_SCALEAT");
+    for (const char* q = sc; q && *q; q = strchr(q, ',') ? strchr(q, ',') + 1 : NULL)
+        if ((unsigned)atoi(q) == step && strchr(q, ':')) {
+            void settings_test_scale(int scale);
+            settings_test_scale(atoi(strchr(q, ':') + 1));
+        }
 }
 
 /* SR_POKEAT=<frame>:<addr>:<hex bytes>[,...] (testing): write guest memory at the end of that game frame
@@ -357,16 +509,62 @@ static void poke_at(void) {
     }
 }
 
+/* the host pauses the game (iOS: Control Center, a call, the app leaving the screen): the game thread waits at
+ * its next frame end, so the race, music and timers stop together. Set from the render loop. */
+static volatile int g_host_pause;
+void rt_host_pause(int on) { g_host_pause = on; rt_clock_hold(on); }  /* timers stop too */
+
 static void frame_end_body(Cpu* c);
+/* game frames ended: the same count on every machine of an online race (unlike presented pictures) */
+unsigned long long g_game_frames_done;
 void hle_frame_end(Cpu* c) {
+    g_game_frames_done++;
+    { void rbtest_frame_entry(Cpu* c); rbtest_frame_entry(c); }  /* SR_RBTEST (rbtest.c): rollback research */
+    while (g_host_pause) platform_sleep_ns(10000000);
     void perftest_frame_begin(void); void perftest_frame_done(void);
     perftest_frame_begin();  /* SR_PERFTEST (perftest.c): the game's work per step */
+#ifdef __ANDROID__
+    static uint64_t step_start;
+    uint64_t now = platform_now_ns();
+    if (step_start) platform_game_step_work(now - step_start);  /* ADPF hint (platform_host.c) */
+#endif
+#ifdef _WIN32
+    static int trace = -1;
+    static uint64_t previous_end;
+    if (trace < 0) trace = getenv("SR_PACE_TRACE") != NULL;
+    uint64_t begin = trace ? platform_now_ns() : 0;
+#endif
     frame_end_body(c);
+#ifdef _WIN32
+    if (trace) {
+        uint64_t end = platform_now_ns();
+        if (previous_end && end - previous_end > 22000000ull)
+            rt_log("[step-time] step %llu field %u, work %llu us, frame end %llu us",
+                   g_game_frames_done, vi_field_count(), (unsigned long long)((begin - previous_end) / 1000),
+                   (unsigned long long)((end - begin) / 1000));
+        previous_end = end;
+    }
+#endif
     perftest_frame_done();
+    { void rbtest_frame_exit(void); rbtest_frame_exit(); }
+#ifdef __ANDROID__
+    step_start = platform_now_ns();
+#endif
 }
 
 static void frame_end_body(Cpu* c) {
+    { void lv_racers_frame(void); lv_racers_frame(); }
+    ach_frame();  /* achievements.c */
+    if (ach_toast_sound() && !netplay_in_session()) {  /* an unlock: the game's own ring sound (81889620, the ring pick-up) */
+        void f_80089120(Cpu*);
+        Cpu s = *c;
+        s.r[3] = 0xA9013800u;
+        f_80089120(&s);
+    }
+    { void time_trial_frame(void); time_trial_frame(); }  /* Time Attack leaderboard runs (time_trial.c) */
     poke_at();
+    { void pack_unpack_frame(Cpu* c); pack_unpack_frame(c); }  /* SR_UNPACK (developer tool, pack_unpack.c) */
+    { void char_slots_frame(void); char_slots_frame(); }  /* SR_CHARSLOT test switch (char_slots.c) */
     ram_hash();
     { void netplay_frame_start(void); netplay_frame_start(); }  /* the state checksum for record/replay/online */
     shot_step();
@@ -381,12 +579,51 @@ static void frame_end_body(Cpu* c) {
          * 30 fps mode while loading */
         int ppc_detclock(void); void vi_det_frame_end(uint32_t thread, int in);
         if (ppc_detclock()) {
+            if (g_paced) { g_paced = 0; pacing_hand_over(); }
+            /* SR_DET_SKIP=1 (testing, online "own frame rate" research): the game's own 30 fps mode on every
+             * frame, to compare a session's game state drawn at 60 and at 30 */
+            static int det_skip = -1;
+            if (det_skip < 0) det_skip = getenv("SR_DET_SKIP") ? atoi(getenv("SR_DET_SKIP")) : 0;
+            if (det_skip) st32(GAME_FRAME_MODE, 1);
+            { void vote_sounds(Cpu* c); vote_sounds(c); }  /* the online track vote's menu sounds (netplay.c) */
+            { void rbtest_frame_wait(void); rbtest_frame_wait(); }
+            /* A state-sync race (netplay statesync.inc "Pace"): every machine runs its own copy of the race and
+             * no checksums are compared, so the game's undrawn iteration is free to use, as Auto does offline. A
+             * machine that is behind runs the next iteration without drawing and without waiting for the retrace:
+             * the race keeps its 60 steps a second whatever the machine manages to draw. The mode is put back
+             * before the menus (lockstep, checksums) go on. */
+            int netplay_ss_skip(void);
+            static int ss_paced;
+            test_load(ld32(GAME_FRAME_SKIP) == 0);  /* SR_TEST_GAME_LOAD_MS: a machine that is slow at drawing */
+            int ss = netplay_ss_skip();
+            /* undrawn: the game's skip path. Only once this machine has left a picture out in this race: until
+             * then the game's own value stands, as without state sync. */
+            if (ss_paced) st32(GAME_FRAME_MODE, ld32(GAME_FRAME_SKIP) != 0 ? 1 : 0);
             vi_det_frame_end(g_main_thread, 1);
             f_8000610C_orig(c);
             vi_det_frame_end(g_main_thread, 0);
+            if (ss > 0) {
+                ss_paced = 1;
+                g_skips_in_row++;
+                st32(GAME_FRAME_MODE, 1);
+                st32(GAME_FRAME_SKIP, 1);
+                set_steps(2.0f);
+            } else if (ss_paced) {
+                st32(GAME_FRAME_MODE, 0);
+                st32(GAME_FRAME_SKIP, 0);
+                set_steps((float)(1 + g_skips_in_row));  /* the drawn frame covers the skipped steps too */
+                g_skips_in_row = 0;
+                if (ss < 0) {  /* the race is over: every machine goes on with the same values */
+                    float scale = u32_as_f32(ld32(GAME_SPEED_SCALE));
+                    if (!(scale > 0.0f && scale < 8.0f)) scale = 1.0f;
+                    st32(GAME_FRAME_STEPS, f32_as_u32(scale));
+                    ss_paced = 0;
+                }
+            }
             return;
         }
     }
+    g_paced = 1;
     int mode = g_settings.framerate;
     int skipped = ld32(GAME_FRAME_SKIP) != 0;  /* this iteration's draws were left out */
 #ifdef VITA_PORT
@@ -462,6 +699,8 @@ static void hle_frame_end_mode(Cpu* c, int mode, int skipped) {
         int fits = g_busy_ms >= 0 && g_busy_ms < S30_FIT_MS && g_gp_ms < S30_FIT_MS && gpu < S30_FIT_MS;
         /* back to 60 after an undrawn iteration (the next one draws, covering both steps) */
         if (skipped && f - g_s30_since >= g_s30_hold && fits) {
+            rt_log("[pace] back to 60 after %.1f s at 30: game %.1f ms, GP thread %.1f ms, GPU %.1f ms (limit %.1f)",
+                   (f - g_s30_since) / 60.0, g_busy_ms, g_gp_ms, gpu, S30_FIT_MS);
             g_s30 = 0;
             g_s30_since = g_win_field = f;
             g_win_trouble = g_win_rebase = 0;
@@ -502,6 +741,9 @@ static void hle_frame_end_mode(Cpu* c, int mode, int skipped) {
                 else if (f - g_s30_since >= 2 * S30_SHORT)
                     g_s30_hold = S30_HOLD_MIN;
                 g_s30 = 1;
+                rt_log("[pace] switch to 30: %d late frames in 60 retraces; game %.1f ms, GP thread %.1f ms, GPU %.1f ms; "
+                       "next try at 60 after %.0f s", g_win_trouble, g_busy_ms, g_gp_ms, platform_gpu_frame_ms(),
+                       g_s30_hold / 60.0);
                 g_s30_since = f;
                 g_n_s30_switch++;
                 g_n_s30_total++;

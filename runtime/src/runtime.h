@@ -19,6 +19,14 @@ double platform_gpu_frame_ms(void);  /* GPU time of recent frames (Switch: times
 void platform_local_time(int* year, int* month, int* day, int* hour, int* minute, int* second);  /* local wall clock */
 uint64_t platform_now_ns(void);  /* monotonic, cheap (called thousands of times a frame) */
 void platform_sleep_ns(uint64_t ns);  /* a precise sleep (sub-millisecond) */
+void rt_host_pause(int on);  /* frame_pacing.c: hold the game thread at its next frame end (iOS background) */
+void platform_audio_pause(int on);  /* audio_sdl.c: stop the output and drop what is queued */
+void platform_audio_shutdown(void);  /* SDL hosts: close once, prevent later producer calls into SDL */
+#ifdef __ANDROID__
+void platform_game_step_work(uint64_t work_ns);  /* the game thread's work for one step (ADPF hint) */
+#endif
+void tl_mark(uint32_t kind, uint32_t a, uint32_t b, uint32_t c);  /* timeline.c: crash-report ring */
+void tl_dump(const char* why);
 void rt_thread_start(int (*fn)(void*), void* arg);  /* a host thread with a large stack (guest code is deep) */
 void platform_sample_threads(void);  /* debugging: log where every other host thread is (desktop) */
 void rt_thread_pin(int core);  /* run the calling thread on CPU core `core` (Switch: 0 guest, 1 render, 2 timers) */
@@ -27,10 +35,20 @@ void rt_thread_raise_priority(void);  /* one step above the other threads: short
 void game_mods_linked(void);  /* game_mods.c: _Main.rel is linked; apply the gameplay options */
 void game_mods_apply(void);   /* after a settings change */
 void game_mods_frame(void);   /* once a presented frame (gx_render.c) */  /* below the device threads sharing its core (Switch); no-op elsewhere */
+int super_shadow_racer(uint32_t racer);
+int super_shadow_uses_default_model(void);
+int shadow_skates_ready(void);
+void shadow_skates_prepare(const Cpu* cpu);
+int shadow_on_skates(uint32_t racer);
+int racer_uses_super_tuning(uint32_t racer);
 
 /* log.c */
 void rt_log(const char* fmt, ...);
+void rt_log_recent(void (*line)(const char* text, void* user), void* user);  /* the last ~48 lines */
 _Noreturn void rt_fatal(const char* fmt, ...);
+/* Application-owned persistent-data handlers; Android runs these before process termination. */
+int rt_atexit(void (*handler)(void));
+_Noreturn void rt_exit(int status);
 
 /* memory.c: the guest physical window (see ppc.h) */
 #define MEM1_SIZE 0x01800000u        /* what the game sees */
@@ -58,6 +76,9 @@ void load_game(void);   /* DOL sections, boot info, FST, the REL module linked a
 /* cpu.c */
 void cpu_init(Cpu* c);
 uint64_t rt_ticks(void);  /* guest timebase ticks since boot (40.5 MHz) */
+void rt_clock_hold(int on);  /* cpu.c: stop/restart the time base (host pause) */
+void rt_clock_gap_arm(void);  /* cpu.c: start taking freezes (sleep) out of the game's time; the VI thread, once running */
+uint64_t rt_clock_take_skipped_ns(void);  /* cpu.c: time taken out of the time base after a freeze (sleep), since the last call */
 
 /* sched.c: guest threads and interrupts */
 #define RT_IRQ_DEC    1u   /* decrementer: OSAlarm */
@@ -81,6 +102,18 @@ uint32_t vi_read(uint32_t ea, int size);
 void vi_write(uint32_t ea, uint32_t v, int size);
 uint32_t vi_xfb_address(void);
 uint32_t vi_field_count(void);
+int netplay_in_session(void);
+int netplay_connection(int* rtt_ms, int* delay, int* level, int* bars); /* online race: 1 = show the indicator */
+int netplay_no_cpus(void);
+int netplay_online_cpus(void);
+int netplay_emerald_start_50(void);
+int netplay_solo_count(uint32_t n);
+void netplay_leave(void);
+int netplay_vote(int* seconds, int* cursor, int* mine, int* result, int* votes, int capacity, int* players, int* me);
+int netplay_vote_key(void);
+int online_racer_unfinished(uint32_t racer);
+int race_phase_finished(void);
+int online_own_still_racing(void);  /* netplay.c */
 
 /* di.c: DVD Interface (drive) model */
 uint32_t di_read(uint32_t ea, int size);
@@ -124,10 +157,26 @@ typedef struct GcPad {
     uint8_t trig_l, trig_r;
 } GcPad;
 void input_get_pad(int chan, GcPad* out);
+/* auto_spin.c: turns the stick of port `port` in a spin scene (frame >= 0: the game frame it is for) */
+int racer_on_auto_trail(uint32_t racer);
+void auto_spin_pad(int port, GcPad* p, int64_t frame);
 int input_connected(int chan);  /* GameCube port 0-3 has a controller (port 0 always does) */
+/* SDL builds: row i of the button map (GameCube input, key, controller button); 0 past the end */
+int input_map_row(int i, const char** gc, const char** key, const char** pad);
+/* PC (platform/host/input_sdl.c): each GameCube port's own map and device, for the F1 menu's Controls page.
+ * port 0-3; device 0 Automatic, 1 Keyboard, 2-5 Controller 1-4, 6 None. Changes are saved to saves/controls.ini. */
+int input_map_row_port(int port, int i, const char** gc, const char** key, const char** pad);
+int input_port_device(int port);
+void input_port_set_device(int port, int dev);
+int input_ports_automatic_only(void);          /* 1: choices are set but not used now (online play, recordings) */
+const char* input_controller_name(int slot);   /* controller 1-4 (slot 0-3) as connected now, or NULL */
+void input_controls_reset(int port);           /* this port's keys and buttons back to the defaults */
+void input_remap_begin(int port, int row, int pad);  /* the next key (pad 0) / controller button (pad 1) pressed */
+int input_remap_waiting(int* port, int* row, int* pad);
 void input_set_rumble(int chan, int motor);
 void input_script_init(void);                    /* SR_INPUT (input_script.c) */
 void input_script_apply(int chan, GcPad* out);
+unsigned input_script_menu(void);                 /* SR_INPUT "M." steps: settings-menu buttons held (OV_*) */
 
 /* exi.c: EXI bus: memory card (slot A), IPL SRAM/RTC */
 void exi_init(const char* card_path);
@@ -139,6 +188,8 @@ void ax_process_command_list(uint32_t addr, uint32_t size);
 void audio_submit(uint32_t addr, uint32_t bytes);
 void platform_audio_push(const int16_t* lr, unsigned frames);  /* 32 kHz stereo (left, right) to the host device */
 unsigned long long ax_list_count(void);
+void audio_volumes(float* effects_music_voices);  /* audio_out.c: the player's volumes x master, 0..1 each */
+void ax_voice_watch(int phase, int mute);  /* ax.c: find (and mute for the host) the voice of one sound request */
 void audio_frame(const int16_t* lr, unsigned frames);  /* a mixed AX frame (32 kHz, left/right) for the host */
 
 #ifdef __cplusplus

@@ -1,0 +1,157 @@
+# History of the PS Vita port
+
+Dated sessions of the Vita port, oldest first; everything else is in [HISTORY.md](../HISTORY.md). Add new entries at the end. State:
+[vita-state.md](vita-state.md); durable facts: [vita-research.md](vita-research.md).
+
+Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not proven; **[uncertain]** = guess / needs work.
+
+## 2026-12-27: Vita stage 1: how much decoded geometry repeats (PC measurement, fork)
+
+- Question: is a cache of decoded vertices worth building for the Vita, and can the game's cache flushes keep it right?
+- **Implemented:** `SR_GEOSTAT=1` (runtime/src/geostat.c, hooks in gx_render.c, di.c, dsp.c, perftest.c) and the
+  `RECOMP_DCNOTE=1` recompile switch; default recompiler output compared with the old one: identical, 38 files.
+- **Tested (PC, two demo races, 1,800 steps each):** same list and content as the last step 76.5 % of vertices in 1P,
+  64.1 % in 2P; ~90 % in both with repeats inside a step; changes no flush announced: 0. Control run without the flush
+  hooks reported every change as unannounced [confirmed for these scenes].
+- Unproven: any speed gain (nothing ran on a Vita), other tracks and modes, the order of flushes and draws with the
+  GP thread on. Numbers and limits: docs/notes/vita-research.md.
+
+## 2026-12-27 (afternoon): Vita stage 2: the probe runs on a second Vita (PCH-1101)
+
+- The `vita` branch no longer linked (main.c called the desktop-only platform_bug_report): fixed.
+- **Tested (hardware, CPU 444 / GPU 222, one run):** boots, loads the ISO, finishes both demo races: 39.1 / 37.4 ms game
+  time per step. Table: docs/notes/vita-research.md. Not done: 500 MHz runs, RAM hash against the PC.
+
+## 2026-12-27 (evening): Vita stage 2 done: 500 MHz baseline and RAM identical to the PC
+
+- **Tested (hardware, CPU 500 / GPU 222, three runs):** game 35.6 / 31.9 ms per step (1P / 2P), GP thread 46 / 35 ms.
+- **RAM hash against the PC:** differed from step 347 (host-clock backstop on a slow machine; new `SR_DETSTRICT=1`), then
+  in one or two words from step 3950. RAM dumps showed an integer turned into 0: the Vita's threads start with the FPU
+  flushing denormals to zero. Fixed in platform_vita.c; 1,131 of 1,131 compared steps now match [confirmed].
+- New: test queue `env.<n>.txt`, `SR_RAMHASH_EVERY`. Unproven: speed after the FPU fix, anything outside the two demo races.
+
+## 2026-12-27 (night): Vita stage 3: display lists kept converted, compact vertex (PC)
+
+- **Implemented:** gx_vcache.c keeps converted display lists (12-24 bytes per vertex instead of 160) until the game flushes
+  or a device writes their memory; ~89 % of the race vertices are reused. On for the Vita, off elsewhere.
+- **Tested on PC:** 0 mismatches in ~815 M vertices compared, guest RAM identical in 11,306 steps, 268 captures identical to
+  the build before (demo races on / off / 16:9, menus and a Normal Race) [confirmed]. The control build without flush notices fails.
+- The Vita build links; nothing was sent to a console. Unproven: any speed gain, other tracks, story mode, 3-4 players.
+
+## 2026-12-27 (late): Vita stage 4: kept vertices measured on the console
+
+- **Tested (hardware, CPU 500 / GPU 222, three runs each way):** GP thread -28 % in both races (1P 47.9 -> 34.6 ms, 2P 37.8 ->
+  27.3 ms per drawn frame), game step unchanged [confirmed]. 1P is 1.6 ms over the plan's 33 ms.
+- The test queue takes `env.1.txt` to `env.99.txt`.
+- Unproven: where the remaining ~7.6 us per draw go; anything with a picture.
+
+## 2026-12-27 (night): Vita extra round: texture lookups
+
+- **Found with** a sampler of the GP thread (`SR_GPPROF=1`): a third of its time was looking up and hashing textures, repeated for
+  every strip of an unchanged state.
+- **Fix:** the last draw's textures are reused until a BP write or a new frame; texture bytes are sampled only after a change
+  notice, with the full hash every 16th frame kept as a net. `SR_TEXKEEP=0` turns it off.
+- **Tested (hardware, CPU 500 / GPU 222, three runs each way):** GP thread 1P 32.6 -> 22.8 ms, 2P 27.7 -> 19.0 ms per drawn frame
+  [confirmed]; game step and fps unchanged. PC: 0 mismatches, 124 captures identical.
+- Unproven: videos, story mode, 3-4 players; anything with a picture on the Vita.
+
+## 2026-12-27 (evening): Vita stage 5: first picture, and the 30 fps mode measured
+
+- **Wrong until now:** the notes gave the 30 fps mode 33 ms per step. It runs 60 logic steps a second and skips every second
+  drawing, so a drawn and an undrawn step share 33.3 ms. Measured (three runs, CPU 500 / GPU 222): 71 ms, 41 % speed [confirmed].
+- **Implemented:** gxm_vita.c, the race in plain colours with the game's camera, depth, blending and culling; `SR_SCREENSHOT` on the
+  Vita; `[perftest]` splits drawn and undrawn steps.
+- **Tested (hardware, one run):** five 1P race frames match the PC by eye; sending 6.9 / 5.3 ms, GPU 8.0 / 7.1 ms per frame (1P / 2P).
+- Unproven: split screen not compared; holes in the title screen's panels, cause unknown; no textures, light or effects yet.
+
+## 2026-12-27 (late evening): Vita: cheaper recompiled code
+
+- **Found with** exact block counts on the PC times the Vita machine code (tools/vita/codecost.py): 5.6 ARM instructions per PowerPC one,
+  much of it device tests, address masks and CR bytes that nobody needs.
+- **Implemented, off by default:** `RECOMP_GQRCONST`, `RECOMP_RAMSITES`, `RECOMP_CRPRIV`: 39 % fewer instructions in the hot files.
+- **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode: 40-42 % -> 48-52 % speed
+  with the first cut [confirmed, two runs each way], 54 % with the second [confirmed, three runs]; -O3 on top
+  gives nothing (two runs).
+- Unproven: any route but the demo; a listed access that meets a device crashes. ScePerf counters crashed the app at start (removed).
+- Still 1.56x to go. About 16-18 ms of a drawn step do not shrink with the instruction count [uncertain]; the 333 MHz run meant to test
+  that ran at 500.
+
+## 2026-12-27 (late night): Vita: race at 72 % speed, and a safety net for the cheap memory code
+
+- **Fault handler:** an unchecked access to a device is redone the slow way instead of crashing. The first test passed silently: a system block sat
+  where the access should fault. The guest window moved to 0x91000000. Hardware: 0 errors, 11 of 11 faults redone [confirmed].
+- **Extra wait:** the 30 fps mode waited for one more retrace after every late frame. Removed on the Vita.
+- **Cheaper code, off by default:** short GX pipe stores, CTR in locals, dense jump tables, inline leaf functions, no entry cost.
+- **Found on the way:** the new jump tables cost 133 functions their local registers; seen through one dead stack word that differed from the PC reference.
+- **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode, no renderer: 55 % -> 67 / 71 %
+  -> 72 / 72 % speed (1P / 2P) [likely: one run each].
+- **Not done, on purpose:** dropping the game's wait for the draw done (~5 ms per pair of steps). A PC check showed the game changes vertices and
+  display lists of the last picture right after it. Next: a faster GP thread.
+- **GP thread:** a Vita round with `SR_GPPROF=1` put ~65 % of its 1P race time in per-strip work. A whole display list (~16 strips) is now one kept draw
+  (`SR_VCLIST`, with kept vertices only). PC with `SR_VCACHE=1`: identical (11,306 RAM hashes, 74 captures, 187 M vertices) [confirmed].
+  Vita, two runs each, alternated, CPU 500 / GPU 222: GP thread 18.9 -> 6.9 ms (1P), 15.9 -> 7.3 ms (2P) [confirmed]; speed 70 -> 76 % (1P),
+  74 -> 76 % (2P) [likely: runs differ by as much]. The Vita's picture with it was not drawn yet.
+- Unproven: any route but the demo; speed with a picture; the handler on a real access of the game. ~1.25x to go.
+
+## 2026-12-28: Vita stage 6, textures and materials (implemented; PC tested; not run on the Vita)
+
+- One small shader pair per material (`gx_material.c`), tested on the PC against the shared shader (`SR_GENSHADER=1`): 74 captures within 0.22 % [confirmed].
+  First version: the board trail was wrong (1.6 %); cause: the constant stored alpha was dropped, and the game reads it back.
+- CMPR textures handed over as BC1; `gxm_vita.c` draws with textures, lighting, TEV, fog and blending, keeps compiled shaders and the list of
+  materials on the card. Links; **unproven on hardware**: the surface read in the shaders, the texture order, speed, video memory.
+- Normal PC build unchanged: 11,306 RAM hashes and 74 captures identical [confirmed].
+- The disc's archive format is known now, and it holds PS2 and Xbox button icons (notes/vita-research.md).
+- **First run on the Vita** (same day): both races with textures, 71 % / 77 % speed (1P / 2P), 21 captures agree with the PC but
+  for the speed blur [confirmed, one run]. The compiler refused `FRAGCOLOR`; found on the PC that nearly all those draws do not write alpha, so
+  the rest take two passes [PC route: 74 captures unchanged; not run on the Vita].
+- The opponents' places differed from the PC: `PPC_NO_ENTER` (reproduced with a PC build that has it) [confirmed].
+- On hardware the "Press Start" menu flickers and the opening movie stutters. Not explained yet.
+- STATE.md of this branch now covers the Vita only; the rest is in `main`'s.
+
+## 2026-12-28 (later): the Vita's code apart from the other versions, second textured run, icon
+
+- **Apart**: the Vita's changes touch nothing else. `gx_fifo.c`, `gx_render.c`, `gx_texture.c` are the author's again, ours are in
+  `runtime/src/vita/`; the rest under `VITA_PORT`; `gcrecomp.py --vita` for the generated code. Normal PC build and PC build with the Vita's code:
+  11,306 RAM hashes and 74 captures identical each [confirmed]. Switch and Android: same source text by `check_separate.py`, not built.
+- The Vita build did not have the fast recompiler switches (they had been set by hand): now the default, output identical to the tested variant.
+- **Second textured run** (runs 50 / 51): 75 / 73 %. One of 12 title-menu captures shows the flicker: pieces of pictures missing along
+  tiles. Cause [likely]: 29 pictures at one depth, "less or equal", and the GPU's rounding. Fix `flat_depth`, checked on the PC for side effects only.
+- Compiled shaders were refused by our own size check and compiled again at each start: fixed [unproven on hardware].
+- App name, icon and LiveArea (`tools/vita/livearea.py`), from the disc image while building; previewed on the PC, not installed.
+
+## 2026-12-28 (night): the author's v0.16.5 merged (branch `vita-main`)
+
+- 1,508 commits of the author since 2026-11-06. Conflicts resolved so that every shared runtime file is the author's text outside `VITA_PORT` /
+  `__vita__` blocks (`check_separate.py`: 14 files touched, 0 differ); generated code of the normal build = the author's recompiler's [confirmed].
+- The three copies in `runtime/src/vita/` took the author's changes; first try with a wrong base commit lost lines of ours, done again with the
+  real merge base. The extras that rebuild the finished picture (own view, wide HUD, gauges) are left out on the Vita.
+- PC, demo route: normal and Vita-code builds agree on 11,306 RAM hashes and 74 captures [confirmed]. Five captures differed at first: the new
+  start-up tip goes by the wall clock; the same with `SR_NOTIP=1`.
+- The Vita's shaders on the PC (`SR_GENSHADER=1`), 14 captures of the 1P race by game step: within 0.24 % [confirmed]. Only the author's new colour lift in
+  Metal City (`GX_XR_GRADE`) is missing there: the Vita keeps the original game's colours. No new material on the demo route (23, all in the list).
+- Lesson: `SR_SCREENSHOT` counts presented pictures, so a busy PC shifts them. Compare with `SR_SHOTSTEP=1`, or with nothing else running.
+- Vita: builds after an `SDL.h` stand-in and a `platform_restart_online` stub. Not run there.
+- Icon and LiveArea now from `setup/icon.png`, no longer from the disc. README: a PS Vita section.
+- Folders as the author does for the PS5: everything of the Vita's in `vita/` (`src`, `include`, `tools`, README; before: `runtime/src/vita`,
+  `runtime/src/platform/vita`, `runtime/include/compat_vita`, `tools/vita`). `VITA_PORT` blocks stay in the shared runtime, as `SR_PS5` does.
+- The Vita's state and history moved out of STATE.md / HISTORY.md into `docs/notes/`, so the author's files merge cleanly.
+
+## 2026-12-28 (late night): first Vita run of the merge
+
+- The new `.vpk` did not install (VitaShell: an error, then a power-off on the second try) [cause unknown; the package matches the SDK's samples].
+  Tested instead with the new `eboot.bin` in the installed app.
+- **Run 52** (captures) closed in the 1P race: `cannot create a thread`. The author's new FPS drop reports (`drop_report.c`) start a thread per report
+  and the game is always slow here; our `rt_thread_start` never detached its threads, so each ended one kept its 4 MB stack [likely: out of memory;
+  the free memory was not logged, it is now]. Fix: detached threads, reports off on the Vita. The PC runs had left such reports, which was the hint missed.
+- Menu frames 2100-2115 and 2400-2407: no holes; 12 captures equal to run 50's [confirmed]. Speed up to the stop like run 50's.
+- **Opening movie:** the performance test itself skips it with START at step 1500. In the 30 fps mode it shows ~24.5 of 30 pictures/s; the game
+  thread has no idle time (disc 2-3 ms, sound 1.5 ms of ~41 ms per picture), so decoding it in the game's code is the limit [likely]. In capture runs
+  (`SR_DETSTRICT`) it falls to ~11 pictures/s.
+- **Start-up:** the renderer is ready in 0.3 s instead of 6.8 s, all 53 shaders come from the card [confirmed].
+- **`SR_DEBUG=1`** in env.txt switches logs, captures and the queue of runs on; all in `ux0:data/sonicriders/debug/`. Off: one `sonicriders.log`, empty
+  or with the error that closed the game. The list of materials moved into `shaders/`.
+- **Runs 54 / 55 after the fix:** both races to the end. Speed 76 / 75 % (45.5 / 45.2 steps/s; before the merge 75 / 73 %), no shader compiled in a
+  race, menu without holes, all files in `debug/` [confirmed, one run each].
+- The racers' places differ from run 50's at four race captures. Cause: the merge. A PC build with `PPC_NO_ENTER` changed in the same way, and run 54
+  follows the new PC pictures as run 50 followed the old ones (4-18 % of the values differ, the effects not drawn yet; 26-46 % against the other)
+  [confirmed].

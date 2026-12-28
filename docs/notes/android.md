@@ -66,8 +66,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   Quit inside the ImGui frame now trigger a redraw (`overlay_image`, `open_before`); no Fullscreen on Android;
   Controls tab text for touch + pads.
 - App icon: `tools/android_icon.py` makes an adaptive icon (foreground 432 px with the picture in the middle 288 px,
-  background of its edge colour) at APK build time from `baserom/_Main.rel` (the save icon without its 2-px frame,
-  whole-pixel scaled), or from `configure.py --icon <.ico|.png>` / setup `-Icon` (also used for the PC .exe icon).
+  background of its edge colour) at APK build time from `setup/icon.png` (the fan icon by cedry2kio; since 2026-11-11 the save icon is never
+  used as a default), or from `configure.py --icon <.ico|.png>` / setup `-Icon` (also used for the PC .exe icon).
   aapt2 compiles it (`res.zip`) and the manifest gets `android:icon` through `@ICON@`.
 - Triggers (PC and Android, input_sdl.c `trigger`): per pad, the deepest press is learned (start 26000 of 32767);
   analog = value scaled to that peak; digital L/R click from 85% of the peak (analog 255 while clicked). Log:
@@ -80,11 +80,11 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 
 - As on the Switch: `tools/gen_shaders.py --vk` compiles one SPIR-V fragment shader per recorded state key (TEV
   setup folded into constants) with the NDK's glslc into `build/android-<abi>/gen/gx_spec_spv.h`; keys come from
-  `build/shaderkeys/*.txt` (game-derived, never committed; the Switch's files work unchanged).
+  `config/GXEE8P/shader_keys.txt` (tracked since v0.5.2) plus local extras in `build/shaderkeys/*.txt`.
 - render_vk.c: `spec_bits()` per state change (binary search by key hash) → pipeline key bits 36-59 (low 24 bits
   of the hash) + bit 60; `gx_pipe_make` picks the module. A key from an older table that no longer matches keeps the
   ubershader. Misses go to `shader_keys.txt` in the app folder: pull it (`--pull shader_keys.txt`) into
-  `build/shaderkeys/android_<date>.txt` and rebuild to cover them. `SR_NOSPEC=1`: ubershader only (A/B).
+  `build/shaderkeys/android_<date>.txt`, rebuild, and merge new keys into `config/GXEE8P/shader_keys.txt`. `SR_NOSPEC=1`: ubershader only (A/B).
 - Log: `[vk] ... specialized shaders for N of M states` every 300 frames.
 - A/B on the S23 Ultra (Android 17), same build, `SR_PERFTEST=1 SR_DETCLOCK=1 SR_FRAMERATE=0`: 1P demo 55.1 → 59.3
   fps, 2P demo 58.4 → 59.8 fps; GPU per frame: title 9-11 → 1.6-1.8 ms, 1P race 13.7-18.2 → 11.9-13.2 ms (first
@@ -140,3 +140,103 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - Next ideas: an Adreno GPU profiler / snapshot (needs root or Snapdragon Profiler); test another Adreno phone or
   recorder; try a Vulkan render pass object instead of dynamic rendering; recording via the phone's own recorder
   (MediaProjection) to see whether it differs from `screenrecord`.
+
+## Thread placement and ADPF hint (#14, 2026-11-07, on main)
+- `rt_thread_pin` (platform_host.c, Android): every pinned runtime thread goes to the cores above the slowest
+  max-frequency tier (cpufreq `cpuinfo_max_freq`; S23 Ultra: 3-7) with nice game -10, audio mixer -16, render / GP /
+  devices -4, watchdog 0. Log: `[android] N cores, fast ones: ...`. `SR_NOPIN=1` off.
+- ADPF: `platform_game_step_work` creates an APerformanceHint session for the game thread (dlsym, Android 13+;
+  target 16.7 ms) and reports each step's work from hle_frame_end. Log: `[android] performance hint session ...`.
+  `SR_NOHINT=1` off. S23 A/B (both features): no difference; the S23 never stalls.
+
+## Open: Ayn Thor slowdown (#23, Kiri235, 2026-11-14) [uncertain, no log yet]
+
+- Report: frames drop badly when going fast (boost) or when a few racers are near. Most Thor models are SM8550
+  (as the S23 Ultra, 59.3 fps 1P demo); the Lite is a Snapdragon 865 (Adreno 650). Asked on #23 for the model,
+  version, frame rate mode (Auto switches 60 -> 30 in busy scenes, which may be what they see), a 60 vs 30 race,
+  the bottom screen state, and `sonicriders.log` (copied over USB from `Android/data/net.srnative.sonicriders/files/`).
+- What the log decides: `[vk]` line (GPU ms/frame, draws, pipeline switches, device name) vs `[perf]` game-thread
+  work and `[hitch]` lines: GPU-bound or CPU-bound.
+- Leading GPU suspect: boosting turns on the speed-blur effect, i.e. extra EFB copies and `GXC_TEXBLIT` blits;
+  each copy ends the render pass (`efb_end`), so the tiler stores and reloads the tiles (see "Remaining GPU
+  leads" above). Racers nearby = more character draws (and per-pixel lighting, if on).
+- Our own repro: S23 over adb, a race boosting next to CPU racers, compare GPU ms with the blur on and off.
+- Gaps: Android has no "Save a bug report" button (`HAVE_BUG_REPORT` is PC/Linux) and the `[vk]` line does not
+  count render passes / EFB copies per frame. Both worth adding.
+
+## 32-bit Android (armeabi-v7a, #33, 2026-11-19) [experimental]
+
+- Why: some phones run a 32-bit-only Android on a 64-bit CPU (Android Go builds; #33's Redmi A3, Helio G36
+  with 8x Cortex-A53 and PowerVR GE8320). `ro.product.cpu.abilist` lists only `armeabi-v7a,armeabi` there.
+- Build: `configure.py --abi armeabi-v7a` (target `armv7a-linux-androideabi30`, Thumb-2, normal ELF TLS) ->
+  `build/android/sonicriders-armeabi-v7a.apk`. The setup's default `-Abi auto` asks the connected phone
+  (`getprop ro.product.cpu.abilist`): arm64-v8a if listed, else armeabi-v7a; the choice is kept in
+  `build/android/abi.txt` for updates done with the phone unplugged (no phone, nothing kept: arm64-v8a).
+- Code changes needed: Vulkan non-dispatchable handles are `uint64_t` on 32-bit, so `NULL` arguments became
+  `VK_NULL_HANDLE` (3 `quad()` calls in render_vk.c); crash.txt gets pc/lr from `arm_pc`/`arm_lr`; the `[hitch]`
+  line printed a 64-bit frame counter with `%u` (shifted every later value on 32-bit). The guest window (512 MB)
+  fits a 32-bit address space; no other format mismatches (checked with `rt_log` declared printf-like).
+- Tested [confirmed]: S23 Ultra in 32-bit mode (its A710/A510 cores still run AArch32; `abilist32` lists
+  armeabi-v7a): full `SR_PERFTEST=1` both scenes, 1P 59.95 steps/s 46.9 fps, 2P 59.96 steps/s 53.9 fps,
+  game 2.9-3.3 ms/step, 0 steps over 16.7 ms, 100% specialized shaders, clean shutdown (status 0).
+  Not tested: a real 32-bit-only phone, a PowerVR GPU, Cortex-A53 speed (expect roughly 3-4x the game time).
+- Emulator: the API 30 x86_64 image (the last with 32-bit ARM translation) cannot run the armeabi-v7a build:
+  libndk_translation crashes in `ExecuteGuest` jumping to a low address (Thumb, ARM mode and emulated TLS all
+  crash). A dev-only `--abi x86` build (same 32-bit pointers, no translator) ran both scenes there at 60 fps.
+  Use real ARM hardware for armeabi-v7a; the x86 build only checks 32-bit pointer/format issues.
+
+## PowerVR: pipelines prepared at the first start (#45; 2026-12-23)
+
+- The Redmi A3 (GE8320) needs 1.4-2 s per new pipeline [confirmed, reporter's log of v0.15.5-pvr-fix2]: 13 were asked
+  for in its first race, one after the other, and about 96 % of the draws were left out meanwhile.
+- `runtime/src/platform/android/vk_pipe_list.h` (tracked, generated) lists the graphics states of the menus and all 16
+  tracks. The prewarm helper builds this device's recorded keys first, then the list (`prewarm_list`, PowerVR only);
+  a draw that needs a listed pipeline now takes it out of turn (`gx_pipe_async`, `PW_ELSEWHERE`). The driver cache keeps
+  them for later starts. Off with the shader, cache or prewarm safe switches. The overlay shows how long is left.
+- Keys are for single-source blending; `CONST_ALPHA_FLAG` keys also get their separate alpha pass. States whose shader is
+  not in `config/GXEE8P/shader_keys.txt` are left out.
+- Remake the list after a change to `state_key`, the shader table or the drawing states: PC build, one offline race per
+  track with `SR_PIPE_STATES=<file>`, then `python tools/make_pipe_list.py <files>`. `--check <vk_pipeline_keys*.bin>`
+  compares with a phone's own file.
+
+## Weak phones: ARM Mali safe mode, merged draws, low resolutions (#42, #56, #57, #66; 2026-12-11, branch `claude/mali-perf`)
+
+- **Safe mode is five switches** (render_vk.c `g_safe`, `safe_setup`): `dualsrc` (dual-source blending), `push` (push
+  descriptors), `spec` (specialized fragment shaders), `cache` (pipeline cache file), `prewarm` (pipeline thread).
+  A switch in the set = that fast path is off. `SR_VK_SAFE=<list>` sets them by hand (`none` = all fast paths on),
+  `SR_VK_MALI_SAFE=1/0` all / none.
+- **Which switch costs speed** (S23 Ultra, Adreno 740, perf test demo_1p, 1x, 4:3, GPU ms per frame, v0.14.1 code):
+  none off 14.7, all off 17.5, only `spec` off 17.5, only `dualsrc` off 14.2, only `push` off 14.5 [confirmed on
+  the S23]. So the whole cost of safe mode is the ubershader. Not measured on a Mali, where the ubershader should
+  cost far more [likely].
+- **Self-test on ARM Mali** (no variable set): `dualsrc` stays off; the other four are switched on together and
+  written down as proven after 600 race frames (`vk_fast_mode.txt` in the app folder: version, driver version,
+  proven, failed, on trial, one-at-a-time flag, starts that reached a race). A crash on a drawing thread while a
+  trial runs (crash handler hook `g_crash_hook` leaves `vk_fast_mode.crashed`), or three starts that reach a race
+  without finishing the trial, makes the next starts try one path at a time (order spec, cache, prewarm, push); a
+  path that fails alone stays off. `cache` and `prewarm` are proven only by a run that loaded a cache / prewarmed.
+  A new driver version starts over. Tested on the S23 with `SR_VK_MALI_TRIAL=1` and `SR_VK_TRIALCRASH=300`
+  (simulated crash): all four steps behaved as described [confirmed on the S23]; never run on a Mali.
+- **Menu** (Picture page, Android, "Drawing speed"): Automatic (the above) / Safe (all five off) / Choose by hand
+  (one tick per path); saved as `vk_mode` 0-2 and `vk_off` (bit set = off: 1 dualsrc, 2 push, 4 spec, 8 cache,
+  16 prewarm) in settings.ini, used at the next start. By hand + a crash on a drawing thread = back to Safe. The
+  page shows the chip and the paths that are off in this run (`render_vk_paths`). The variables win over the menu.
+- **Merged draws**: the game sends one strip or fan per draw (about 4,000 per race frame, about 200 state changes).
+  `execute` now sends consecutive draws with the same state, textures and primitive as one `vkCmdDrawIndexed`
+  (their indices already follow each other). S23: about 2,900 of 4,000 draws merged; GPU 15.2 -> 10.6 ms per frame,
+  presented 54.3 -> 59.9 fps (same build, `SR_VK_NOMERGE=1` vs default); two deterministic captures identical
+  outside the fps counter's box [confirmed on the S23]. With all safe switches on: 17.5 -> 13.2 ms.
+- **Resolutions 0.75x and 0.5x** (`RES_0_75X`, `RES_0_5X`; Picture page on Android; `SR_RES=4/5`). The S23 is not
+  pixel-bound (10.4 / 10.0 ms vs 10.6), so their gain is unmeasured. `settings_weak_gpu` (called from render_vk.c
+  for Mali-T / G3x / G5x, every PowerVR, Adreno 5xx and 610-613): once per install, 1x becomes 0.75x and glow
+  goes off; `perf_auto=1` in settings.ini remembers it. `SR_PERF_AUTO=0/1` never / always.
+- **Known Mali driver faults guarded (2026-12-11, from other projects' workarounds; none seen by us):** viewport and
+  scissor are sent again after every pipeline bind on Mali (lost on drivers before r44p1, Arm erratum 3809538;
+  `SR_VK_REDYN`); depth write is off when the compare is NEVER (driver crash, PPSSPP); a pipeline cache file
+  whose header names another vendor / device / driver UUID is not loaded. Facts for reading tester logs: Mali-G52
+  phones (drivers up to r51) have no push descriptors and mostly no dual-source blending, so the `push` and
+  `dualsrc` switches change nothing there; old Mali drivers create pipelines under one lock (a prewarm thread
+  gives no speed-up). Without push descriptors the frame's descriptor sets are reused per texture combination.
+  Open ideas, by expected gain: a no-discard shader variant where the alpha test cannot fail (the game leaves
+  the alpha test on for 29 of 32 shader keys, which blocks Mali's hidden-surface removal), fewer or cheaper EFB
+  passes (6 per frame, each a load + store of colour and depth), mediump in the specialized shaders.

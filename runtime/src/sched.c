@@ -26,7 +26,7 @@
 #include "gx.h"
 #include "runtime.h"
 
-/* g_core_preempt[0] (ppc.h, in g_ppc_hot): an interrupt is pending */
+volatile int g_core_preempt[3];  /* [0]: an interrupt is pending */
 
 /* ---- guest threads ---- */
 typedef struct GThread {
@@ -35,6 +35,11 @@ typedef struct GThread {
     cnd_t cv;
     Cpu cpu;
     uint32_t bt[12];     /* guest backtrace where it last parked (diagnostics) */
+#ifdef __SWITCH2__
+    _Atomic unsigned diag_phase; /* 1=start wait,2=guest,3=handoff lock,4=park,5=resumed */
+    _Atomic unsigned diag_switches;
+    _Atomic uint32_t diag_target;
+#endif
     struct GThread* next;
 } GThread;
 
@@ -68,9 +73,15 @@ static int thread_main(void* arg) {
     GThread* g = arg;
     rt_thread_pin(0);
     profile_register_thread();
+#ifdef __SWITCH2__
+    atomic_store(&g->diag_phase, 1);
+#endif
     mtx_lock(&g_lock);
     while (g_running != g) cnd_wait(&g->cv, &g_lock);
     mtx_unlock(&g_lock);
+#ifdef __SWITCH2__
+    atomic_store(&g->diag_phase, 2);
+#endif
     t_self = g;
     Cpu* c = &g->cpu;
     ppc_enter_guest_thread();  /* the Switch's generated code reads the memory base from x28 */
@@ -104,6 +115,11 @@ static void det_bt_log(const Cpu* c) {
 static void handoff(GThread* next) {
     uint32_t prof_fn = g_ppc_cur_fn;
     g_ppc_cur_fn = PROF_SWITCH;
+#ifdef __SWITCH2__
+    atomic_store(&t_self->diag_target, next->ctx);
+    atomic_fetch_add(&t_self->diag_switches, 1);
+    atomic_store(&t_self->diag_phase, 3);
+#endif
     mtx_lock(&g_lock);
     g_running = next;
     if (!next->started) {
@@ -112,7 +128,13 @@ static void handoff(GThread* next) {
     } else {
         cnd_signal(&next->cv);
     }
+#ifdef __SWITCH2__
+    atomic_store(&t_self->diag_phase, 4);
+#endif
     while (g_running != t_self) cnd_wait(&t_self->cv, &g_lock);
+#ifdef __SWITCH2__
+    atomic_store(&t_self->diag_phase, 5);
+#endif
     mtx_unlock(&g_lock);
     /* this thread runs again. It returns through the scheduler into code that enters no new function
      * for a while, so the profiler would keep charging that time to the scheduler's last call: charge
@@ -174,6 +196,18 @@ void hle_OSLoadContext(Cpu* c) {
 static _Atomic uint32_t g_irq_bits;
 static mtx_t g_irq_lock;
 static cnd_t g_irq_cv;
+#ifdef _WIN32
+/* A due field is work for det_idle, not a guest interrupt. Keep the notification
+ * under the same lock as the wait so it cannot be lost between checking VI and
+ * going to sleep. Multiple notifications can coalesce, vi.c owns the count. */
+static int g_det_recheck;
+void sched_det_wake(void) {
+    mtx_lock(&g_irq_lock);
+    g_det_recheck = 1;
+    cnd_signal(&g_irq_cv);
+    mtx_unlock(&g_irq_lock);
+}
+#endif
 typedef struct { void (*fn)(Cpu*, void*); void* arg; } NativeIrq;
 #define NATIVE_IRQ_MAX 256
 static NativeIrq g_native[NATIVE_IRQ_MAX];
@@ -277,6 +311,11 @@ static void deliver(Cpu* c) {
 }
 
 void ppc_preempt(Cpu* c) {
+#ifdef __SWITCH2__
+    /* Native shutdown sets the existing generated-code polling flag. */
+    void switch2_thread_checkpoint(void);
+    switch2_thread_checkpoint();
+#endif
     if (c->msr & MSR_EE) deliver(c);
 }
 
@@ -318,26 +357,82 @@ static void det_idle(Cpu* c) {
         while (gx_gp_backlog()) platform_sleep_ns(50000);
         if (gx_det_deliver()) continue;
         if (gx_det_wg()) { gx_pipe_idle(); continue; }
-        if (di_det_busy()) { di_det_poll(); continue; }
+        {   /* a seamless online session (di.c di_immediate) completes disc commands only at frame end: idle moments
+             * differ between machines (their audio threads run in other phases) */
+            int di_immediate(void);
+            if (di_det_busy() && !di_immediate()) { di_det_poll(); continue; }
+        }
         int vi_det_idle(void);
         if (vi_det_idle()) continue;
         mtx_lock(&g_irq_lock);
+#ifdef _WIN32
+        if (g_det_recheck) {
+            g_det_recheck = 0;
+            mtx_unlock(&g_irq_lock);
+            continue;
+        }
+#endif
         if (!g_core_preempt[0]) {
             struct timespec ts;
             timespec_get(&ts, TIME_UTC);
             ts.tv_nsec += 2000000;
             if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+#ifdef _WIN32
+            uint64_t start = rt_ticks();
+#endif
             cnd_timedwait(&g_irq_cv, &g_irq_lock, &ts);
+#ifdef _WIN32
+            /* Account for the fixed-clock sleep in FPS drop reports, too. */
+            uint64_t idle = rt_ticks() - start;
+            g_idle_ticks += idle;
+            g_idle_total += idle;
+            g_det_recheck = 0;
+#endif
         }
         mtx_unlock(&g_irq_lock);
     }
 }
 
+/* patches.txt 80010574: each pass of the game's idle spin (SelectThread: "while no thread is ready: loop", interrupts
+ * on). Interrupts that ready no thread (audio, alarms) return there and it spun again, a whole core busy for the rest
+ * of every frame (iPad, 2026-12-18: the game thread at 95 %, 99 % of it here; the device got hot). Sleep instead
+ * until an interrupt is pending (posting one signals g_irq_cv) or 2 ms pass, doing the idle chores as
+ * sched_interrupts_enabled does. Not with the fixed clock (online, recordings: det_idle). SR_IDLE_SPIN=1: spin. */
+void sched_idle_wait(Cpu* c) {
+    (void)c;
+    static int spin = -1;
+    if (spin < 0) spin = getenv("SR_IDLE_SPIN") && atoi(getenv("SR_IDLE_SPIN")) == 1;
+    int ppc_detclock(void);
+    if (spin || ppc_detclock() || g_core_preempt[0] || ld32(OS_RUNQUEUE_BITS) != 0) return;
+    gx_pipe_idle();
+    { void di_det_poll(void); di_det_poll(); }
+    uint64_t t_idle = rt_ticks();
+    mtx_lock(&g_irq_lock);
+    if (!g_core_preempt[0]) {
+        struct timespec ts;
+        timespec_get(&ts, TIME_UTC);
+        ts.tv_nsec += 2000000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        cnd_timedwait(&g_irq_cv, &g_irq_lock, &ts);
+    }
+    mtx_unlock(&g_irq_lock);
+    uint64_t d = rt_ticks() - t_idle;
+    g_spin_idle += d;
+    g_idle_ticks += d;
+    g_idle_total += d;
+}
+
 void sched_interrupts_enabled(Cpu* c) {
     if (g_det_bt_req && (uint32_t)g_det_bt_req == ld32(0x800000E4u)) { g_det_bt_req = 0; det_bt_log(c); }
     {
+#ifdef VITA_PORT
+#else
+        uint64_t now = rt_ticks();
+#endif
         if (ld32(OS_RUNQUEUE_BITS) == 0) {
+#ifdef VITA_PORT
             uint64_t now = rt_ticks();  /* only here: a clock read is slow on some hosts (Vita ~0.7 us) */
+#endif
             if (g_spin_last && now - g_spin_last < 40500) {  /* consecutive idle checks (< 1 ms apart) */
                 g_spin_idle += now - g_spin_last;
                 if (gx_gp_backlog()) g_spin_idle_gp += now - g_spin_last;
@@ -604,7 +699,39 @@ static void dbg_events_dump(void) {
 
 void dsp_dump(void);
 
+#ifdef __SWITCH2__
+void sched_stream_dump(void) {
+    /* Brief periodic progress snapshots even when SFX/gameplay remain alive.
+     * No runtime lock held during logging; guest state is best effort. */
+    extern unsigned long long di_bytes_read(void);
+    rt_log("[stream2] disc_total=%llu irq_running=%d preempt=%d irq_head=%u tail=%u",
+           di_bytes_read(), atomic_load(&g_irq_running), g_core_preempt[0], g_native_head, g_native_tail);
+    for (GThread* g = g_threads; g; g = g->next) {
+        uint32_t t = g->ctx;
+        rt_log("[stream2] ctx=%08X selected=%d state=%u suspend=%d queue=%08X phase=%u switches=%u parked=%08X/%08X/%08X",
+               t, g == g_running, t ? ld16(t+0x2C8) : 0, t ? (int)ld32(t+0x2CC) : 0,
+               t ? ld32(t+0x2DC) : 0, atomic_load(&g->diag_phase), atomic_load(&g->diag_switches), g->bt[0], g->bt[1], g->bt[2]);
+    }
+    di_dump(); dsp_dump(); os_irq_dump(); render_dump();
+}
+#endif
 void sched_dump(void) {
+#ifdef __SWITCH2__
+    int available = mtx_trylock(&g_lock) == thrd_success;
+    if (available) mtx_unlock(&g_lock);
+    rt_log("[sched2] scheduler_lock_available=%d irq_running=%d preempt=%d", available, atomic_load(&g_irq_running), g_core_preempt[0]);
+    int irq_available = mtx_trylock(&g_irq_lock) == thrd_success;
+    if (irq_available) mtx_unlock(&g_irq_lock);
+    rt_log("[sched2] irq_lock_available=%d bits=%08X native_head=%u tail=%u dec_deadline=%lld",
+           irq_available, atomic_load(&g_irq_bits), g_native_head, g_native_tail, (long long)g_dec_deadline);
+    /* Best effort, never hold scheduler lock while doing SD I/O. Correlate cv
+     * addresses with native worker wait objects; samples are not transactional. */
+    for (GThread* g = g_threads; g; g = g->next) {
+        rt_log("[sched2] ctx=%08X host=%p cv=%p selected=%d started=%d phase=%u switches=%u target=%08X",
+               g->ctx, (void*)g, (void*)&g->cv, g == g_running, g->started,
+               atomic_load(&g->diag_phase), atomic_load(&g->diag_switches), atomic_load(&g->diag_target));
+    }
+#endif
     dbg_events_dump();
     dbg_quiet_dump();
     profile_dump();
@@ -627,3 +754,28 @@ void sched_dump(void) {
 
 /* the calling host thread runs the game's boot code (the default thread until __OSThreadInit) */
 void sched_enter_boot_thread(void) { t_self = &g_boot; }
+
+/* SR_RBTEST (rbtest.c, rollback research): every guest thread's host-side registers and park site, and the
+ * decrementer, saved and put back at a frame end. Only the game thread runs guest code there; the others
+ * are parked. */
+int sched_rb_count(void) { int n = 0; for (GThread* g = g_threads; g; g = g->next) n++; return n; }
+void sched_rb_get(int i, uint32_t* ctx, Cpu* cpu, uint32_t bt[12], int* self) {
+    GThread* g = g_threads;
+    while (g && i--) g = g->next;
+    if (!g) return;
+    *ctx = g->ctx; *cpu = g->cpu; memcpy(bt, g->bt, sizeof g->bt); *self = g == t_self;
+}
+void sched_rb_set_cpu(int i, const Cpu* cpu) {
+    GThread* g = g_threads;
+    while (g && i--) g = g->next;
+    if (!g || g == t_self) return;  /* the running thread's registers are the caller's c */
+    void* th = g->cpu.thread;
+    g->cpu = *cpu;
+    g->cpu.thread = th;
+}
+void sched_rb_dec(int64_t v[2], int put) {
+    mtx_lock(&g_dec_lock);
+    if (put) { g_dec_deadline = v[0]; g_dec_vdeadline = v[1]; }
+    else { v[0] = g_dec_deadline; v[1] = g_dec_vdeadline; }
+    mtx_unlock(&g_dec_lock);
+}

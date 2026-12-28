@@ -6,7 +6,7 @@
  * staging) reused once their fence has passed.
  *
  * Vulkan specifics:
- *   - dynamic rendering (no render pass objects); one pipeline per fixed-function state (blend, colour
+ *   - dynamic rendering when supported, otherwise Vulkan 1.1 render passes; one pipeline per fixed-function state (blend, colour
  *     mask, depth, cull, primitive, shader), cached in memory and on disk (vk_pipeline_cache.bin);
  *   - set 0 = the register block and the state's XF image (dynamic uniform offsets), set 1 = 8 textures
  *     (push descriptors when the driver has them, else a per-frame pool);
@@ -15,30 +15,66 @@
  *     and the touch controls (touch_android.c) over it;
  *   - the swapchain is made again when the surface is lost (the app went to the background).
  * Not yet: specialized shaders (the ubershader runs every draw), GPU timestamps, pre-rotation. */
+#ifdef __SWITCH2__
+#include <switch.h>
+#include "platform/switch2/switch2_platform.h"
+#define VK_USE_PLATFORM_VI_NN 1
+#elif defined(SR_PS5)
+/* PS5 (ps5/): no SDL. The picture goes to the console's VideoOut through VK_KHR_display (surface_create),
+ * on Mesa's RADV linked into the title (ps5/src: the console's input, sound and files). */
+#else
 #include <SDL.h>
 #include <SDL_vulkan.h>
+#endif
+#ifdef __ANDROID__
+#include <SDL_syswm.h>
+#endif
 #include <vulkan/vulkan.h>
 #include <math.h>
+#include "../../pictest.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#ifdef __ANDROID__
+#include <fcntl.h>
+#endif
+#if defined(__ANDROID__) || defined(__APPLE__)
+#include <unistd.h>  /* getcwd: the custom sky file */
+#endif
 #include <threads.h>
 
 #include "gx.h"
 #include "gx_render.h"
 #include "gx_shaders_spv.h"  /* generated: tools/embed_shaders.py spv */
+#include "platform/android/vk_pipe_list.h"  /* tools/make_pipe_list.py */
 #include "gx_shader_key.h"
 #include "gx_spec_spv.h"     /* generated: tools/gen_shaders.py --vk (specialized fragment shaders) */
 #include "overlay.h"
+#include "online_boot.h"
 #include "runtime.h"
+#include "drop_report.h"
 #include "settings.h"
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
 #include "touch_android.h"
 #include "touch_icons.h"     /* generated: tools/embed_icons.py (android/touch_icons) */
+#endif
+#if !defined(__APPLE__) && !defined(__SWITCH2__) && !defined(SR_PS5)
+extern const char* volatile g_crash_step;  /* platform_host.c: printed in crash.txt (#42) */
+extern volatile unsigned long long g_crash_step_val;
+#define VK_STEP(name, val) (g_crash_step_val = (unsigned long long)(val), g_crash_step = (name))
+#else
+#define VK_STEP(name, val) ((void)0)
+#endif
 
 void input_init(void);
 void input_pump(void);
 
+#ifdef SR_PS5
+#define EFB_SCALE 4  /* the PS5's 3x and 4x (vk_scale) */
+#else
 #define EFB_SCALE 2
+#endif
 static float g_s = EFB_SCALE;
 #define SC(v) ((uint32_t)((float)(v) * g_s + 0.5f))
 /* the wide screen modes (gx_render.h GX_XR_WIDE_K): X is also scaled by this frame's k; the EFB is
@@ -46,8 +82,24 @@ static float g_s = EFB_SCALE;
 #define WIDE_K_MAX (1708.0f / 640.0f)
 static float g_k = 1.0f;
 #define XSC(v) ((uint32_t)((float)(v) * g_k * g_s + 0.5f))
-#define EFB_W ((int)(EFB_WIDTH * WIDE_K_MAX + 0.5f) * EFB_SCALE)
-#define EFB_H (EFB_HEIGHT * EFB_SCALE)
+/* the EFB image's size. Normally the largest the settings can ask for (2x, 32:9). Where every pass covers the
+ * whole image (g_full_area, PowerVR) that cost 19x the pixels of a 0.75x 4:3 picture on each pass (#45: 22 ms of
+ * GPU time in an empty menu), so there the image is made just big enough for this start's resolution and this
+ * screen's shape (efb_size_pick); a larger resolution chosen in the menu then counts from the next start. */
+static int g_efb_w = (int)(EFB_WIDTH * WIDE_K_MAX + 0.5f) * EFB_SCALE, g_efb_h = EFB_HEIGHT * EFB_SCALE;
+static float g_s_cap = EFB_SCALE, g_k_cap = WIDE_K_MAX;
+#define EFB_W g_efb_w
+#define EFB_H g_efb_h
+
+/* the internal scale: the Display tab's resolution radio, and on the PS5 its 3x and 4x, which ride on pc_scale (the
+ * PC's 1-4x setting, saved on every platform) with the radio at 2x (menu.cpp) */
+static float vk_scale(void) {
+#ifdef SR_PS5
+    if (g_settings.resolution == RES_2X && g_settings.pc_scale >= 3)
+        return (float)(g_settings.pc_scale < EFB_SCALE ? g_settings.pc_scale : EFB_SCALE);
+#endif
+    return settings_internal_scale();
+}
 #define MAX_TEX 8192
 
 #define SLOT_VTX   (48u << 20)
@@ -63,30 +115,347 @@ static float g_k = 1.0f;
 #define XF_IMAGE_BYTES (XF_IMAGE_CHUNKS * GX_XFM_CHUNK * 4)
 static const uint8_t k_xf_image_chunks[XF_IMAGE_CHUNKS] = {0, 1, 2, 3, 16, 17, 20, 21, 22, 23, 24, 25};
 #define IMAGE_POOL (384u << 20)
-#define PIPE_CACHE_FILE "vk_pipeline_cache.bin"
-#define PIPE_KEYS_FILE "vk_pipeline_keys.bin"  /* every pipeline key seen, prebuilt at boot (prewarm_thread) */
+#define PIPE_CACHE_FILE (g_dual_src ? (g_dynamic ? "vk_pipeline_cache.bin" : "vk_pipeline_cache_legacy.bin") : \
+                        (g_dynamic ? "vk_pipeline_cache_single_v1.bin" : "vk_pipeline_cache_legacy_single_v1.bin"))
+#define PIPE_KEYS_FILE (g_dual_src ? "vk_pipeline_keys.bin" : "vk_pipeline_keys_single_v1.bin")
 #define PIPE_KEYS_MAGIC 0x314B5056u            /* "VPK1" */
 
 #define VKC(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) rt_fatal("[vk] %s failed: %d", #x, (int)r_); } while (0)
 
 /* ---- device ---- */
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
 static SDL_Window* g_win;
+#endif
 static VkInstance g_inst;
 static VkPhysicalDevice g_pd;
 static VkPhysicalDeviceProperties g_props;
+/* PowerVR (#33, Redmi A3 GE8320: races showed only a small top-left corner of the scene). Safer choices, on by
+ * default on Imagination GPUs: EFB passes over the whole image, colour clears drawn as quads instead of
+ * vkCmdClearAttachments. SR_VK_FULLAREA=0/1 and SR_VK_QUADCLEAR=0/1 override either on any GPU. */
 static VkPhysicalDeviceMemoryProperties g_mem;
 static VkDevice g_dev;
 static VkQueue g_q;
 static uint32_t g_qfi;
 static int g_push_desc, g_dual_src;
+/* #42 (a Mali-G57 driver crashed at race start), #56 / #57 (Mali phones at 15-25 fps): the safe mode is a set of
+ * switches, each one turning a fast path OFF. g_safe = the paths that are off in this run.
+ *   SR_VK_SAFE=<list>   test: exactly these are off (dualsrc,push,spec,cache,prewarm; "none" = all fast paths on)
+ *   SR_VK_MALI_SAFE=1/0 test: all off / none off, on any GPU
+ * Neither set, ARM Mali: dual-source blending stays off; the other four are tried by themselves (safe_setup). */
+enum { SAFE_DUALSRC = 1, SAFE_PUSH = 2, SAFE_SPEC = 4, SAFE_CACHE = 8, SAFE_PREWARM = 16, SAFE_ALL = 31 };
+#define SAFE_TRIAL_BITS (SAFE_PUSH | SAFE_SPEC | SAFE_CACHE | SAFE_PREWARM)
+#define SAFE_FILE "vk_fast_mode.txt"
+#define SAFE_CRASH_FILE "vk_fast_mode.crashed"
+#define SAFE_TRIAL_FRAMES 600  /* race frames a tried path must survive */
+static unsigned g_safe;
+static unsigned g_tr_good, g_tr_bad, g_tr_try, g_tr_single, g_tr_armed;  /* SAFE_FILE: paths proven, failed, on trial */
+static unsigned g_tr_frames, g_tr_cache_loaded, g_tr_prewarmed;
+static int g_tr_manual;  /* paths chosen by hand in the menu: a driver crash puts the menu back on Safe */
+static char g_safe_status[256];  /* for the menu (render_vk_paths) */
+static int g_pipe_log;
+/* ARM Mali drivers before r44p1 can lose the viewport and scissor when another pipeline is bound (Arm erratum
+ * 3809538): on Mali both are sent again after every bind. SR_VK_REDYN=1/0 forces it on any GPU / off. */
+static int g_redyn;
+static int g_setc_on = 1;  /* SR_VK_NOSETCACHE=1 (test): a new descriptor set for every texture change, as before */
+static uint32_t g_fr_set_new, g_fr_set_hit;
+static int g_merge = 1;  /* SR_VK_NOMERGE=1 (test): one vkCmdDrawIndexed per game draw, as before */
+static unsigned g_fr_merged, g_merged_total;
 static PFN_vkCmdBeginRenderingKHR p_begin_rendering;
 static PFN_vkCmdEndRenderingKHR p_end_rendering;
 static PFN_vkCmdPushDescriptorSetKHR p_push_desc;
 static VkFormat g_depth_fmt;
 static int g_core13;  /* Vulkan 1.3 core on both sides (else the dynamic rendering extension) */
+static int g_dynamic, g_dr_deps;  /* selected path; 1.1 extension dependencies needed */
+static VkDeviceSize g_max_alloc;
+
+/* ---- safe mode: which fast paths this GPU gets (#42, #56, #57) ----
+ * An ARM Mali driver crashed at race start with every fast path on and ran with all five off; nobody knows which
+ * one it needed, and all five off costs most of the speed. So the game finds out on each phone by itself:
+ * the untried paths are switched on together; 600 race frames later they are written down as good. If the game
+ * crashes first (the crash handler leaves SAFE_CRASH_FILE), or three starts reach a race and neither finishes the
+ * trial, the next starts try the paths one at a time and the one that fails stays off for good. A new driver
+ * version starts over. Dual-source blending is not tried: it changes the shaders of every pipeline, so a phone
+ * would pay a second round of crashes for it; SR_VK_SAFE can switch it on by hand. */
+static const char* const k_safe_names[5] = {"dualsrc", "push", "spec", "cache", "prewarm"};
+
+static void safe_describe(char* out, size_t n, unsigned mask) {
+    out[0] = 0;
+    for (int i = 0; i < 5; i++)
+        if (mask & (1u << i)) snprintf(out + strlen(out), n - strlen(out), "%s%s", out[0] ? "," : "", k_safe_names[i]);
+    if (!out[0]) snprintf(out, n, "none");
+}
+
+static void safe_write(void) {
+    FILE* f = fopen(SAFE_FILE, "w");
+    if (!f) return;
+    fprintf(f, "1 %08X %u %u %u %u %u\n", g_props.driverVersion, g_tr_good, g_tr_bad, g_tr_try, g_tr_single, g_tr_armed);
+    fclose(f);
+}
+
+#ifdef __ANDROID__
+extern void (*volatile g_crash_hook)(void);  /* platform_host.c: called first by the crash handler */
+static _Thread_local int t_vk_thread;  /* this thread calls the Vulkan driver (render thread, prewarm thread) */
+/* A driver whose shader compiler crashes on one shader (PowerVR GE8320, Honor X5 Plus, 2026-12-26: libusc.so under
+ * vkCreateGraphicsPipelines, on a phone whose fast paths were already proven, so nothing was ever switched off and the
+ * game could end there at every start). The crash handler writes the key of the pipeline in the making to BAD_FILE, one
+ * line a crash; the next starts build that state with the ubershader, leave its draws out if that crashed as well, and
+ * after three different shaders switch the specialized ones off. Another driver version starts over. */
+#define BAD_FILE "vk_bad_pipelines.txt"
+static _Thread_local volatile uint64_t t_making;  /* the GX pipeline key this thread is building now */
+static char g_bad_drv[10];  /* "<driver version> ", ready for the handler */
+static void bad_note(uint64_t key) {  /* async-signal-safe */
+    char l[27];
+    memcpy(l, g_bad_drv, 9);
+    for (int i = 0; i < 16; i++) l[9 + i] = "0123456789ABCDEF"[(key >> (60 - 4 * i)) & 15];
+    l[25] = '\n';
+    int fd = open(BAD_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { if (write(fd, l, 26) != 26) {} close(fd); }
+}
+static void safe_crash_hook(void) {  /* async-signal-safe: open, write and close only */
+    if (t_making && g_bad_drv[0]) bad_note(t_making);
+    if ((!g_tr_try && !g_tr_manual) || !t_vk_thread) return;  /* a crash in game code says nothing about the driver */
+    int fd = open(SAFE_CRASH_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+#endif
+
+const char* render_vk_paths(void) { return g_safe_status; }
+
+/* the states whose pipeline crashed the driver in earlier runs */
+static struct { uint64_t key; int n; } g_bad[32];
+static int g_nbad;
+static int bad_count(uint64_t key) {
+    for (int i = 0; i < g_nbad; i++) if (g_bad[i].key == key) return g_bad[i].n;
+    return 0;
+}
+static void bad_load(void) {
+#ifdef __ANDROID__
+    snprintf(g_bad_drv, sizeof g_bad_drv, "%08X ", g_props.driverVersion);
+    t_vk_thread = 1;
+    g_crash_hook = safe_crash_hook;
+    FILE* f = fopen(BAD_FILE, "r");
+    if (!f) return;
+    unsigned drv;
+    unsigned long long key;
+    int other = 0;
+    while (fscanf(f, "%x %llx", &drv, &key) == 2) {
+        if (drv != g_props.driverVersion) { other = 1; continue; }
+        int i = 0;
+        while (i < g_nbad && g_bad[i].key != key) i++;
+        if (i == 32) break;
+        if (i == g_nbad) { g_bad[g_nbad].key = key; g_bad[g_nbad++].n = 0; }
+        g_bad[i].n++;
+    }
+    fclose(f);
+    if (other && !g_nbad) remove(BAD_FILE);
+    for (int i = 0; i < g_nbad; i++)
+        rt_log("[vk] the driver crashed %d time(s) on the shader of state %016llX: %s", g_bad[i].n, (unsigned long long)g_bad[i].key,
+               g_bad[i].n > 1 ? "its draws are left out" : "drawn with the general shader");
+#endif
+}
+
+static void safe_setup_inner(void);
+static void safe_setup(void) {
+    safe_setup_inner();
+    bad_load();
+    if (g_nbad >= 3 && !(g_safe & SAFE_SPEC)) {
+        g_safe |= SAFE_SPEC;
+        rt_log("[vk] %d different shaders crashed this driver: specialized shaders are off", g_nbad);
+    }
+    char off[64];
+    safe_describe(off, sizeof off, g_safe);
+    if (g_tr_try) {
+        char t[64];
+        safe_describe(t, sizeof t, g_tr_try);
+        snprintf(g_safe_status, sizeof g_safe_status, "%s. Off in this run: %s. Being tested now: %s.", g_props.deviceName, off, t);
+    } else
+        snprintf(g_safe_status, sizeof g_safe_status, "%s. Off in this run: %s.", g_props.deviceName, off);
+}
+
+static void safe_setup_inner(void) {
+    char a[64], b[64], c[64];
+    const char* list = getenv("SR_VK_SAFE");
+    const char* ms = getenv("SR_VK_MALI_SAFE");
+    if (list || ms) {
+        g_safe = 0;
+        if (list) {
+            for (int i = 0; i < 5; i++)
+                if (strstr(list, k_safe_names[i])) g_safe |= 1u << i;
+        } else if (atoi(ms)) g_safe = SAFE_ALL;
+        safe_describe(a, sizeof a, g_safe);
+        rt_log("[vk] safe mode set by %s: fast paths off: %s", list ? "SR_VK_SAFE" : "SR_VK_MALI_SAFE", a);
+        return;
+    }
+    if (g_settings.vk_mode == 2) {  /* by hand (Picture page) */
+        FILE* mf = fopen(SAFE_CRASH_FILE, "r");
+        if (mf) {
+            fclose(mf);
+            remove(SAFE_CRASH_FILE);
+            g_settings.vk_mode = 1;
+            settings_save();
+            rt_log("[vk] safe mode: the last run crashed in the graphics driver with the paths chosen by hand; the menu is back on Safe");
+        }
+    }
+    if (g_settings.vk_mode) {
+        g_safe = g_settings.vk_mode == 1 ? SAFE_ALL : (unsigned)g_settings.vk_off & SAFE_ALL;
+        safe_describe(a, sizeof a, g_safe);
+        rt_log("[vk] drawing paths set in the menu (%s): fast paths off: %s", g_settings.vk_mode == 1 ? "Safe" : "by hand", a);
+#ifdef __ANDROID__
+        if (g_settings.vk_mode == 2) {
+            g_tr_manual = 1;
+            t_vk_thread = 1;
+            g_crash_hook = safe_crash_hook;
+        }
+#endif
+        return;
+    }
+    /* ARM Mali and PowerVR (Honor X5 Plus, PowerVR GE8320, 2026-12-12: the driver's shader compiler crashed at boot
+     * with every fast path on, so the phone could not start the game at all) */
+    if (g_props.vendorID != 0x13B5 && g_props.vendorID != 0x1010 && !getenv("SR_VK_MALI_TRIAL")) return;  /* the variable: test the trial on another GPU */
+    unsigned ver = 0, drv = 0, good = 0, bad = 0, try_ = 0, single = 0, armed = 0;
+    FILE* f = fopen(SAFE_FILE, "r");
+    if (f) {
+        if (fscanf(f, "%u %x %u %u %u %u %u", &ver, &drv, &good, &bad, &try_, &single, &armed) != 7 || ver != 1 ||
+            drv != g_props.driverVersion)
+            good = bad = try_ = single = armed = 0;
+        fclose(f);
+    }
+    good &= SAFE_TRIAL_BITS, bad &= SAFE_TRIAL_BITS & ~good, try_ &= SAFE_TRIAL_BITS & ~good & ~bad;
+    FILE* cf = fopen(SAFE_CRASH_FILE, "r");
+    int crashed = cf != NULL;
+    if (cf) fclose(cf);
+    remove(SAFE_CRASH_FILE);
+    if (try_ && (crashed || armed >= 3)) {
+        safe_describe(a, sizeof a, try_);
+        if (!(try_ & (try_ - 1))) {
+            bad |= try_;
+            rt_log("[vk] safe mode: the last run %s while trying \"%s\"; it stays off on this phone", crashed ? "crashed" : "did not finish", a);
+        } else {
+            single = 1;
+            rt_log("[vk] safe mode: the last run %s while trying %s; trying them one at a time now", crashed ? "crashed" : "did not finish", a);
+        }
+        try_ = 0;
+        armed = 0;
+    }
+    unsigned cand = SAFE_TRIAL_BITS & ~good & ~bad;
+    unsigned next = !cand ? 0 : !single ? cand : (cand & SAFE_SPEC) ? SAFE_SPEC : (cand & SAFE_CACHE) ? SAFE_CACHE
+                  : (cand & SAFE_PREWARM) ? SAFE_PREWARM : SAFE_PUSH;
+    if (next != try_) armed = 0;
+    g_tr_good = good, g_tr_bad = bad, g_tr_try = next, g_tr_single = single, g_tr_armed = armed;
+    g_safe = SAFE_ALL & ~(good | next);
+    safe_write();
+#ifdef __ANDROID__
+    t_vk_thread = 1;
+    g_crash_hook = safe_crash_hook;
+#endif
+    safe_describe(a, sizeof a, good);
+    safe_describe(b, sizeof b, bad | SAFE_DUALSRC);
+    safe_describe(c, sizeof c, next);
+    rt_log("[vk] %s fast paths: proven %s; off %s; on trial in this run %s (SR_VK_SAFE=<list> or SR_VK_MALI_SAFE=1 "
+           "sets them by hand)", g_props.vendorID == 0x1010 ? "PowerVR" : "ARM Mali", a, b, c);
+}
+
+/* once per presented frame: a trial ends after SAFE_TRIAL_FRAMES race frames */
+static void safe_trial_frame(int in_race, unsigned draws) {
+    if (!g_tr_try || !in_race || draws < 200) return;
+    if (!g_tr_frames++) {
+        g_tr_armed++;
+        safe_write();
+    }
+    {   /* SR_VK_TRIALCRASH=<n> (test): crash at the trial's n-th race frame, as a broken driver would */
+        static int crash_at = -1;
+        if (crash_at < 0) crash_at = getenv("SR_VK_TRIALCRASH") ? atoi(getenv("SR_VK_TRIALCRASH")) : 0;
+        if (crash_at && (int)g_tr_frames == crash_at) *(volatile int*)(uintptr_t)0x64 = 0;
+    }
+    if (g_tr_frames < SAFE_TRIAL_FRAMES) return;
+    /* the cache and the prewarm thread are only proven by a run that really used them (the second one) */
+    unsigned proven = g_tr_try;
+    if (!g_tr_cache_loaded) proven &= ~(unsigned)SAFE_CACHE;
+    if (!g_tr_prewarmed) proven &= ~(unsigned)SAFE_PREWARM;
+    char a[64];
+    safe_describe(a, sizeof a, proven);
+    rt_log("[vk] safe mode: %u race frames drawn; fast paths now proven on this phone: %s", g_tr_frames, a);
+    g_tr_good |= proven;
+    g_tr_try = 0;
+    g_tr_armed = 0;
+    safe_write();
+}
 
 /* ---- swapchain ---- */
 static VkSurfaceKHR g_surf;
+
+#ifdef SR_PS5
+static int g_ps5_w = 1920, g_ps5_h = 1080;
+#endif
+static void drawable_size(int* w, int* h) {
+#ifdef __SWITCH2__
+    u32 width = 0, height = 0;
+    nwindowGetDimensions(nwindowGetDefault(), &width, &height);
+    *w = (int)width; *h = (int)height;
+#elif defined(SR_PS5)
+    *w = g_ps5_w; *h = g_ps5_h;  /* the display mode surface_create chose */
+#else
+    SDL_Vulkan_GetDrawableSize(g_win, w, h);
+#endif
+}
+
+static int g_full_area, g_quad_clear;
+static void efb_size_pick(void) {  /* before the EFB images are made; SR_VK_EXACTEFB=0/1 */
+    const char* ex = getenv("SR_VK_EXACTEFB");
+    g_s_cap = EFB_SCALE, g_k_cap = WIDE_K_MAX;
+    if (ex ? atoi(ex) != 0 : g_full_area) {
+        int w = 0, h = 0;
+        drawable_size(&w, &h);
+        if (w < h) { int t = w; w = h; h = t; }
+        float k = h > 0 ? (float)w / (float)h * 0.75f * 1.002f : WIDE_K_MAX;
+        g_k_cap = k < 1.0f ? 1.0f : k > WIDE_K_MAX ? WIDE_K_MAX : k;
+        g_s_cap = vk_scale();
+        if (g_s_cap > EFB_SCALE) g_s_cap = EFB_SCALE;
+    }
+    g_efb_w = (int)(EFB_WIDTH * g_k_cap * g_s_cap + 0.5f);
+    g_efb_h = (int)(EFB_HEIGHT * g_s_cap + 0.5f);
+    if (g_s_cap != EFB_SCALE || g_k_cap != WIDE_K_MAX)
+        rt_log("[vk] EFB image made to measure: %dx%d (resolution up to %.2fx, screen shape up to %.2f x 4:3)",
+               g_efb_w, g_efb_h, (double)g_s_cap, (double)g_k_cap);
+}
+
+static int surface_create(void) {
+#ifdef __SWITCH2__
+    switch2_checkpoint("BEGIN_VULKAN_NATIVE_SURFACE");
+    VkViSurfaceCreateInfoNN info = {.sType = VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN, .window = nwindowGetDefault()};
+    VkResult rc = vkCreateViSurfaceNN(g_inst, &info, NULL, &g_surf);
+    rt_log("[switch2] native surface rc=%d", rc);
+    return rc == VK_SUCCESS;
+#elif defined(SR_PS5)
+    /* the console's VideoOut: VK_KHR_display's first display in its first mode, as the Brawl Recompiled
+     * port's Dawn presents (RADV's PS5 window system registers the swapchain's images with VideoOut) */
+    uint32_t count = 1;
+    VkDisplayPropertiesKHR display = {0};
+    VkResult r = vkGetPhysicalDeviceDisplayPropertiesKHR(g_pd, &count, &display);
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !count) { rt_log("[vk] no display (%d)", (int)r); return 0; }
+    count = 1;
+    VkDisplayModePropertiesKHR mode = {0};
+    r = vkGetDisplayModePropertiesKHR(g_pd, display.display, &count, &mode);
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !count) { rt_log("[vk] no display mode (%d)", (int)r); return 0; }
+    VkDisplaySurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR};
+    info.displayMode = mode.displayMode;
+    info.planeIndex = 0;
+    info.planeStackIndex = 0;
+    info.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    info.globalAlpha = 1.0f;
+    info.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
+    info.imageExtent = mode.parameters.visibleRegion;
+    g_ps5_w = (int)info.imageExtent.width;
+    g_ps5_h = (int)info.imageExtent.height;
+    rt_log("[vk] display %s: %ux%u, %.2f Hz", display.displayName ? display.displayName : "VideoOut",
+           info.imageExtent.width, info.imageExtent.height, mode.parameters.refreshRate / 1000.0);
+    r = vkCreateDisplayPlaneSurfaceKHR(g_inst, &info, NULL, &g_surf);
+    if (r != VK_SUCCESS) rt_log("[vk] vkCreateDisplayPlaneSurfaceKHR: %d", (int)r);
+    return r == VK_SUCCESS;
+#else
+    return SDL_Vulkan_CreateSurface(g_win, g_inst, &g_surf);
+#endif
+}
 static VkSwapchainKHR g_swap;
 static VkFormat g_swap_fmt = VK_FORMAT_UNDEFINED;
 static VkExtent2D g_ext;      /* the screen as the game sees it (landscape) */
@@ -98,6 +467,20 @@ static VkImageView g_sview[8];
 static VkImageLayout g_slayout[8];
 static VkSemaphore g_sdone[8];
 static int g_swap_can_read;
+#ifdef __SWITCH2__
+static VkPresentModeKHR g_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+#include "platform/switch2/render_present.h"
+
+static void native_display_rate(int target) {
+    /* Request only rates the OS/display support. Zero means every refresh;
+     * default/30 mode retains the accepted 60 Hz window interval. */
+    unsigned fps = target > 0 ? (unsigned)target : 0;
+    Result rc = target ? nwindowSetFrameRates(nwindowGetDefault(), fps, fps, true)
+                       : nwindowSetSwapInterval(nwindowGetDefault(), 1);
+    rt_log("[vk2-rate] window request=%d (0=default, -1=every refresh) rc=%08X", target, rc);
+}
+
+#endif
 static int g_swap_bad;  /* needs making again before the next present */
 /* VK_ERROR_DEVICE_LOST seen (the GPU was reset): the frame is dropped and execute() rebuilds the device first.
  * Seen on Adreno while the screen is recorded (docs/notes/android.md "Open: device lost"). */
@@ -106,14 +489,18 @@ static int g_lost;
  * each frame to the GPU; SR_VK_ONEPIPE=1 keeps a pass's first pipeline (wrong picture) */
 static unsigned g_draw_lo, g_draw_hi = ~0u;
 static int g_one_pipe;
+static unsigned g_cnt[5];  /* per-draw state changes over the report's 300 frames: uniform rebinds, texture changes, viewports, scissors, alpha passes */
 static unsigned g_fr_binds, g_binds_sum;  /* GX pipeline switches this frame, and summed for the report */
 static uint64_t g_last_gpu_ns;  /* the last measured frame's GPU time (for the [hitch] line) */
+#if defined(__SWITCH2__) || defined(__ANDROID__) || defined(SR_PS5)  /* the frame pacer needs it to know when 60 fits again */
+double platform_gpu_frame_ms(void) { return g_last_gpu_ns ? (double)g_last_gpu_ns / 1e6 : -1.0; }
+#endif
 
 /* a call's result where the device can be lost: 1 if it worked, 0 if lost (noted), else a fatal error */
 static int vk_ok(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return 1;
     if (r == VK_ERROR_DEVICE_LOST) {
-        if (!g_lost) rt_log("[vk] device lost (%s)", what);
+        if (!g_lost) { rt_log("[vk] device lost (%s)", what); tl_dump("GPU device lost"); }
         g_lost = 1;
         return 0;
     }
@@ -141,13 +528,18 @@ static uint32_t g_stage_off;
 static VkDescriptorSetLayout g_dsl_ubo, g_dsl_tex, g_dsl_one;
 static VkPipelineLayout g_pl_gx, g_pl_quad;
 static VkShaderModule g_sm_vs, g_sm_fs, g_sm_fs_ind, g_sm_qvs, g_sm_tex, g_sm_fill, g_sm_touch;
+static VkShaderModule g_sm_fs_alpha, g_sm_fs_ind_alpha;
+static VkShaderModule g_sm_bright, g_sm_blur, g_sm_grade, g_sm_easu, g_sm_rcas, g_sm_sky;  /* picture options */
 /* Specialized fragment shaders (as on the Switch): one per recorded state key, with the TEV setup folded
  * into constants. A GX pipeline key carries SPEC_FLAG and the low 24 bits of the state's key hash in
  * bits 36-59; states without one use the ubershader, and their keys go to shader_keys.txt in the app
  * folder for the next build (tools/gen_shaders.py, build/shaderkeys/). SR_NOSPEC=1: ubershader only. */
 #define SPEC_FLAG (1ull << 60)
 #define SPEC_SHIFT 36
+#define ALPHA_PASS_FLAG (1ull << 61)
+#define CONST_ALPHA_FLAG (1ull << 62)
 static VkShaderModule g_spec_sm[GX_SPEC_COUNT > 0 ? GX_SPEC_COUNT : 1];
+static VkShaderModule g_spec_alpha_sm[GX_SPEC_COUNT > 0 ? GX_SPEC_COUNT : 1];
 static int g_spec_on = 1;
 static unsigned long long g_spec_hits, g_spec_misses;  /* states, for the log */
 static VkPipelineCache g_pcache;
@@ -183,8 +575,117 @@ static VkImg g_efb, g_depth, g_ov, g_dummy, g_icons;
 static VkImg* g_tex;
 static int g_tex_cap;
 static unsigned g_ov_version = ~0u;
-static int g_ov_box[4];
+static int g_ov_box[4];      /* what the shown picture covers (cleared while nothing shows) */
+static int g_ov_tex_box[4] = {0, 0, OVERLAY_W, OVERLAY_H};  /* what the overlay texture holds, kept until an upload clears it */
 static unsigned g_presented, g_frames_done;
+
+/* ---- legacy rendering objects ----
+ * Render passes outlive pipelines, including background prewarm. Only this cache is shared with
+ * prewarm; framebuffers belong to the render thread and follow the lifetime of their image views.
+ * LOAD and CLEAR passes are compatible (same formats/sample counts/subpass references). */
+typedef struct LegacyPass {
+    VkFormat color, depth;
+    int clear;
+    VkRenderPass pass;
+    struct LegacyPass* next;
+} LegacyPass;
+typedef struct LegacyFramebuffer {
+    VkImageView color, depth;
+    uint32_t w, h;
+    VkFramebuffer fb;
+    struct LegacyFramebuffer* next;
+} LegacyFramebuffer;
+static LegacyPass* g_legacy_passes;
+static LegacyFramebuffer* g_legacy_fbs;
+static mtx_t g_pass_lock;
+
+static VkRenderPass legacy_pass(VkFormat color, VkFormat depth, int clear) {
+    mtx_lock(&g_pass_lock);
+    for (LegacyPass* p = g_legacy_passes; p; p = p->next)
+        if (p->color == color && p->depth == depth && p->clear == clear) {
+            mtx_unlock(&g_pass_lock);
+            return p->pass;
+        }
+    VkAttachmentDescription a[2] = {
+        {0, color, VK_SAMPLE_COUNT_1_BIT, clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+         VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {0, depth, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+         VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}};
+    VkAttachmentReference c = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference d = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, NULL, 1, &c, NULL,
+                                depth != VK_FORMAT_UNDEFINED ? &d : NULL, 0, NULL};
+    /* Also order LOAD after an earlier pass with the same layout (to_layout is then a no-op).
+     * Layout changes and transfer/sample hazards remain in barrier()/to_layout(), outside the pass. */
+    VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    VkAccessFlags reads = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    VkAccessFlags writes = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    VkSubpassDependency deps[2] = {
+        {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stages,
+         VK_ACCESS_MEMORY_WRITE_BIT, reads | writes, 0},
+        {0, VK_SUBPASS_EXTERNAL, stages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+         writes, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0}};
+    VkRenderPassCreateInfo ci = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0,
+                                depth != VK_FORMAT_UNDEFINED ? 2u : 1u, a, 1, &sub, 2, deps};
+    LegacyPass* p = calloc(1, sizeof *p);
+    VKC(vkCreateRenderPass(g_dev, &ci, NULL, &p->pass));
+    p->color = color; p->depth = depth; p->clear = clear;
+    p->next = g_legacy_passes; g_legacy_passes = p;
+    mtx_unlock(&g_pass_lock);
+    return p->pass;
+}
+
+static VkFramebuffer legacy_framebuffer(VkRenderPass pass, VkImageView color, VkImageView depth,
+                                        uint32_t w, uint32_t h) {
+    for (LegacyFramebuffer* f = g_legacy_fbs; f; f = f->next)
+        if (f->color == color && f->depth == depth && f->w == w && f->h == h) return f->fb;
+    VkImageView views[2] = {color, depth};
+    VkFramebufferCreateInfo ci = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, pass,
+                                 depth ? 2u : 1u, views, w, h, 1};
+    LegacyFramebuffer* f = calloc(1, sizeof *f);
+    VKC(vkCreateFramebuffer(g_dev, &ci, NULL, &f->fb));
+    f->color = color; f->depth = depth; f->w = w; f->h = h;
+    f->next = g_legacy_fbs; g_legacy_fbs = f;
+    return f->fb;
+}
+
+/* Called only when the image's existing fence/idle retirement permits destroying its view.
+ * A null view drops every framebuffer at device teardown, after prewarm and GPU work have stopped. */
+static void setc_clear(void);
+static void legacy_forget_view(VkImageView view) {
+    setc_clear();  /* a remembered descriptor set may name this view */
+    for (LegacyFramebuffer** pp = &g_legacy_fbs; *pp;) {
+        LegacyFramebuffer* f = *pp;
+        if (!view || f->color == view || f->depth == view) {
+            vkDestroyFramebuffer(g_dev, f->fb, NULL);
+            *pp = f->next; free(f);
+        } else pp = &f->next;
+    }
+}
+
+static void legacy_teardown(void) {
+    legacy_forget_view(VK_NULL_HANDLE);
+    while (g_legacy_passes) {
+        LegacyPass* p = g_legacy_passes;
+        vkDestroyRenderPass(g_dev, p->pass, NULL);
+        g_legacy_passes = p->next; free(p);
+    }
+}
+
+/* the picture test (pictest.h): 1 = the normal way */
+static int g_ptest = PT_NORMAL;
+/* Adreno 61x (Mi Note 10 Lite, Adreno 618, driver 801F6000): the race picture kept compressed comes out in torn 16 x 4 blocks, and
+ * objects with a shiny second layer are not drawn at all (gx.vert SHINE_WAY). SR_VK_PLAIN=0/1, SR_VK_SHINE=0-4 override. */
+static int g_plain_efb, g_shine;
+#define PTEST_FILE "pictest.running"  /* the test that is starting; gone once it has shown 900 pictures or the player moves on */
+static void rendering_end(void) {
+    if (g_dynamic) p_end_rendering(g_cmd);
+    else vkCmdEndRenderPass(g_cmd);
+}
+/* ---- end legacy rendering objects ---- */
 
 /* ---------------------------------------------------------------- small helpers */
 static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer) {
@@ -228,7 +729,7 @@ static uint32_t pool_alloc(uint32_t size, uint32_t align) {
     for (Block** pp = &g_free_list; *pp; pp = &(*pp)->next) {
         Block* b = *pp;
         uint32_t start = (b->off + align - 1) & ~(align - 1);
-        if (start + size > b->off + b->size) continue;
+        if (start < b->off || size > b->size || start - b->off > b->size - size) continue;
         uint32_t end = start + size, b_end = b->off + b->size;
         if (start > b->off) {
             b->size = start - b->off;
@@ -245,7 +746,7 @@ static uint32_t pool_alloc(uint32_t size, uint32_t align) {
         }
         return start;
     }
-    rt_fatal("image pool exhausted (%u bytes)", size);
+    return UINT32_MAX;  /* fragmented/full: give this image its own allocation */
 }
 
 static void pool_free(uint32_t off, uint32_t size) {
@@ -266,21 +767,38 @@ static void pool_free(uint32_t off, uint32_t size) {
         }
 }
 
+/* g_plain_efb: an image the driver does not keep compressed (another view format or a storage image allowed) */
+static int g_img_plain;
 static void image_make(VkImg* t, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, int in_pool) {
     uint64_t t0 = platform_now_ns();
     memset(t, 0, sizeof *t);
+    VkImageFormatProperties fp;
+    VkResult supported = vkGetPhysicalDeviceImageFormatProperties(g_pd, fmt, VK_IMAGE_TYPE_2D,
+                                                                  VK_IMAGE_TILING_OPTIMAL, usage, 0, &fp);
+    if (supported != VK_SUCCESS || w > fp.maxExtent.width || h > fp.maxExtent.height)
+        rt_fatal("[vk] unsupported image: format %d usage %X extent %ux%u (result %d)", fmt, usage, w, h, supported);
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1,
                             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
                             VK_IMAGE_LAYOUT_UNDEFINED};
+    if (g_img_plain) {
+        VkImageFormatProperties q;
+        if (vkGetPhysicalDeviceImageFormatProperties(g_pd, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage | VK_IMAGE_USAGE_STORAGE_BIT,
+                                                          VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &q) == VK_SUCCESS && w <= q.maxExtent.width && h <= q.maxExtent.height) {
+            ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+        rt_log("[vk] the game's picture is %s", ci.flags ? "a changeable-format storage image" : "as always (this chip takes neither)");
+    }
     VKC(vkCreateImage(g_dev, &ci, NULL, &t->img));
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(g_dev, t->img, &mr);
-    if (in_pool) {
-        if (!(mr.memoryTypeBits & (1u << g_pool_type))) rt_fatal("[vk] an image cannot live in the image pool's memory");
+    if (mr.size > g_max_alloc) rt_fatal("[vk] image allocation exceeds device limit (%llu bytes)", (unsigned long long)mr.size);
+    if (in_pool && (mr.memoryTypeBits & (1u << g_pool_type)) && mr.size <= UINT32_MAX && mr.alignment <= UINT32_MAX) {
         t->size = (uint32_t)mr.size;
         t->off = pool_alloc(t->size, (uint32_t)mr.alignment);
-        VKC(vkBindImageMemory(g_dev, t->img, g_pool_mem, t->off));
-    } else {
+    } else t->off = UINT32_MAX;
+    if (t->off != UINT32_MAX) VKC(vkBindImageMemory(g_dev, t->img, g_pool_mem, t->off));
+    else {
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size,
                                    mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
         VkDeviceMemory m;
@@ -289,8 +807,10 @@ static void image_make(VkImg* t, uint32_t w, uint32_t h, VkFormat fmt, VkImageUs
         t->mem = m;
     }
     int depth = fmt == g_depth_fmt && (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    if (depth && fmt != VK_FORMAT_D32_SFLOAT) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, t->img, VK_IMAGE_VIEW_TYPE_2D, fmt,
-                                {0, 0, 0, 0}, {depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                                {0, 0, 0, 0}, {aspect, 0, 1, 0, 1}};
     VKC(vkCreateImageView(g_dev, &vi, NULL, &t->view));
     t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     t->w = w;
@@ -303,9 +823,11 @@ static void image_make(VkImg* t, uint32_t w, uint32_t h, VkFormat fmt, VkImageUs
 
 static void image_free(VkImg* t) {
     if (!t->live) return;
+    legacy_forget_view(t->view);
     vkDestroyImageView(g_dev, t->view, NULL);
     vkDestroyImage(g_dev, t->img, NULL);
-    pool_free(t->off, t->size);
+    if (t->mem) vkFreeMemory(g_dev, t->mem, NULL);
+    else pool_free(t->off, t->size);
     t->live = 0;
 }
 
@@ -330,7 +852,8 @@ static VkImg* tex_prepare(int id) {
     GxTexture* gt = gx_texture_get(id);
     if (!gt) return NULL;
     VkImg* t = tex_slot(id);
-    float cs = settings_internal_scale();
+    float cs = vk_scale();
+    if (cs > g_s_cap) cs = g_s_cap;
     uint32_t w = gt->is_copy ? (uint32_t)(gt->width * cs + 0.5f) : gt->width;
     uint32_t h = gt->is_copy ? (uint32_t)(gt->height * cs + 0.5f) : gt->height;
     if (!w) w = 1;
@@ -356,7 +879,8 @@ static VkImg* tex_prepare(int id) {
 
 /* ---------------------------------------------------------------- pipelines */
 enum { TGT_EFB, TGT_TEX, TGT_SWAP };
-enum { Q_TEX_OPAQUE, Q_TEX_OVER, Q_FILL, Q_TOUCH };
+/* new kinds go at the end: the pipeline-key files of earlier runs stay valid */
+enum { Q_TEX_OPAQUE, Q_TEX_OVER, Q_FILL, Q_TOUCH, Q_BRIGHT, Q_BLUR, Q_SCREEN, Q_GRADE, Q_EASU, Q_RCAS, Q_SKY };
 
 typedef struct { uint64_t key; VkPipeline p; } PipeEntry;
 static PipeEntry* g_pipes;
@@ -393,6 +917,9 @@ static VkPipeline pipe_build(VkShaderModule vs, VkShaderModule fs, VkPipelineLay
     VkPipelineShaderStageCreateInfo st[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", NULL},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", NULL}};
+    static const VkSpecializationMapEntry se = {0, 0, sizeof(int)};  /* gx.vert SHINE_WAY */
+    const VkSpecializationInfo si = {1, &se, sizeof g_shine, &g_shine};
+    if (gx_vertices && g_shine) st[0].pSpecializationInfo = &si;
     VkVertexInputBindingDescription vb = {0, sizeof(GxVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     static const uint32_t offs[10] = {
         offsetof(GxVertex, pos), offsetof(GxVertex, nrm), offsetof(GxVertex, col[0]), offsetof(GxVertex, col[1]),
@@ -417,12 +944,26 @@ static VkPipeline pipe_build(VkShaderModule vs, VkShaderModule fs, VkPipelineLay
     VkPipelineRenderingCreateInfoKHR ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR, NULL, 0, 1, &cf,
                                            target == TGT_EFB ? g_depth_fmt : VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
     VkPipelineDepthStencilStateCreateInfo no_ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, 2, st, &vi, &ia, NULL, &vp, &rs, &ms,
-                                       target == TGT_EFB ? (ds ? ds : &no_ds) : NULL, &cb, &dy, layout, VK_NULL_HANDLE, 0,
+    VkRenderPass pass = g_dynamic ? VK_NULL_HANDLE : legacy_pass(cf, target == TGT_EFB ? g_depth_fmt : VK_FORMAT_UNDEFINED, 0);
+    VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, g_dynamic ? &ri : NULL, 0, 2, st, &vi, &ia, NULL, &vp, &rs, &ms,
+                                       target == TGT_EFB ? (ds ? ds : &no_ds) : NULL, &cb, &dy, layout, pass, 0,
                                        VK_NULL_HANDLE, -1};
+    if (g_pipe_log) {
+        rt_log("[vk] pipeline state: target %d, gx vertices %d, topology %d, cull %u, blend %u (%d,%d,%d / %d,%d,%d) mask %X, "
+               "depth %s test %u write %u op %d, fragment %s, %s", target, gx_vertices, (int)topo, (unsigned)cull,
+               blend->blendEnable, (int)blend->srcColorBlendFactor, (int)blend->dstColorBlendFactor, (int)blend->colorBlendOp,
+               (int)blend->srcAlphaBlendFactor, (int)blend->dstAlphaBlendFactor, (int)blend->alphaBlendOp,
+               (unsigned)blend->colorWriteMask, target == TGT_EFB ? "on" : "none", ds ? ds->depthTestEnable : 0,
+               ds ? ds->depthWriteEnable : 0, ds ? (int)ds->depthCompareOp : -1,
+               fs == g_sm_fs ? "ubershader" : fs == g_sm_fs_ind ? "ubershader+indirect" : fs == g_sm_fs_alpha ? "alpha pass"
+               : fs == g_sm_fs_ind_alpha ? "alpha pass+indirect" : "other", g_dynamic ? "dynamic" : "legacy pass");
+        fflush(stderr);
+    }
     VkPipeline p;
     uint64_t t0 = platform_now_ns();
+    VK_STEP("vkCreateGraphicsPipelines (target << 32 | fragment module)", ((uint64_t)target << 32) | (uint32_t)(uintptr_t)fs);
     VKC(vkCreateGraphicsPipelines(g_dev, g_pcache, 1, &gi, NULL, &p));  /* the cache is internally synchronized */
+    VK_STEP("after vkCreateGraphicsPipelines", 0);
     __atomic_fetch_add(&g_pipes_new, 1, __ATOMIC_RELAXED);
     uint64_t dt = platform_now_ns() - t0;
     if (dt > 20000000ull) rt_log("[vk] a pipeline took %.0f ms to make", dt / 1e6);
@@ -438,6 +979,7 @@ static VkBlendFactor src1_ok(VkBlendFactor f) {  /* without dual-source blending
 
 /* the pipeline for a GX state: key bits (see gx_pipe) */
 static VkPipeline gx_pipe_make(uint64_t key) {
+    int alpha_pass = (key & ALPHA_PASS_FLAG) != 0;
     int ind = key & 1, blend_on = (key >> 1) & 1, revsub = (key >> 2) & 1;
     VkPipelineColorBlendAttachmentState b = {0};
     b.blendEnable = blend_on;
@@ -447,19 +989,44 @@ static VkPipeline gx_pipe_make(uint64_t key) {
     b.dstAlphaBlendFactor = src1_ok((VkBlendFactor)((key >> 18) & 31));
     b.colorBlendOp = b.alphaBlendOp = revsub ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
     b.colorWriteMask = (VkColorComponentFlags)((key >> 23) & 15);
+    if (alpha_pass) b.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+    else if (key & CONST_ALPHA_FLAG) b.colorWriteMask &= ~VK_COLOR_COMPONENT_A_BIT;
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = (key >> 27) & 1;
     ds.depthWriteEnable = (key >> 28) & 1;
     ds.depthCompareOp = (VkCompareOp)((key >> 29) & 7);
+    if (alpha_pass) {
+        /* Re-test exactly the fragments the colour draw wrote, without writing depth twice. */
+        if (ds.depthTestEnable && ds.depthWriteEnable && ds.depthCompareOp != VK_COMPARE_OP_NEVER)
+            ds.depthCompareOp = VK_COMPARE_OP_EQUAL;
+        ds.depthWriteEnable = VK_FALSE;
+    }
     VkCullModeFlags cull = (VkCullModeFlags)((key >> 32) & 3);
     VkPrimitiveTopology topo = (VkPrimitiveTopology)((key >> 34) & 3);
-    VkShaderModule fs = ind ? g_sm_fs_ind : g_sm_fs;
-    if (key & SPEC_FLAG) {  /* a key from an older table that no longer matches keeps the ubershader */
+    VkShaderModule fs = alpha_pass ? (ind ? g_sm_fs_ind_alpha : g_sm_fs_alpha) : (ind ? g_sm_fs_ind : g_sm_fs);
+    const int bad = g_nbad ? bad_count(key) : 0;  /* crashed the driver before (bad_load) */
+    if (bad > 1 || (bad && !(key & SPEC_FLAG))) return VK_NULL_HANDLE;  /* the general shader crashed too: left out */
+    if ((key & SPEC_FLAG) && !bad && g_spec_on) {  /* off: recorded keys too; a key from an older table that no longer matches keeps the ubershader */
         uint32_t tag = (uint32_t)(key >> SPEC_SHIFT) & 0xFFFFFFu;
         for (int i = 0; i < GX_SPEC_COUNT; i++)
-            if ((uint32_t)(k_spec_keys[i] & 0xFFFFFFu) == tag && g_spec_sm[i]) { fs = g_spec_sm[i]; break; }
+            if ((uint32_t)(k_spec_keys[i] & 0xFFFFFFu) == tag && g_spec_sm[i]) {
+                fs = alpha_pass ? g_spec_alpha_sm[i] : g_spec_sm[i]; break;
+            }
     }
-    return pipe_build(g_sm_vs, fs, g_pl_gx, 1, topo, &b, &ds, cull, TGT_EFB);
+#ifdef __ANDROID__
+    t_making = key;
+    {   /* SR_VK_PIPECRASH=<n> (test): crash while building this run's n-th specialized pipeline, as that driver does */
+        static int at = -1;
+        static _Atomic int made;
+        if (at < 0) at = getenv("SR_VK_PIPECRASH") ? atoi(getenv("SR_VK_PIPECRASH")) : 0;
+        if (at && fs != g_sm_fs && fs != g_sm_fs_ind && fs != g_sm_fs_alpha && fs != g_sm_fs_ind_alpha && ++made == at) *(volatile int*)(uintptr_t)0x64 = 0;
+    }
+#endif
+    VkPipeline p = pipe_build(g_sm_vs, fs, g_pl_gx, 1, topo, &b, &ds, cull, TGT_EFB);
+#ifdef __ANDROID__
+    t_making = 0;
+#endif
+    return p;
 }
 
 /* a screen quad's pipeline: kind (Q_*), target */
@@ -475,9 +1042,29 @@ static VkPipeline quad_pipe_make(uint64_t key) {
         b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         b.colorBlendOp = b.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if (kind == Q_SKY) {  /* the sky panorama: alpha = the setting's amount */
+        b.blendEnable = VK_TRUE;
+        b.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        b.colorBlendOp = b.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if (kind == Q_SCREEN) {  /* bloom: screen blend, 1 - (1 - dst) * (1 - src) */
+        b.blendEnable = VK_TRUE;
+        b.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        b.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        b.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        b.colorBlendOp = b.alphaBlendOp = VK_BLEND_OP_ADD;
     }
-    VkShaderModule fs = kind == Q_FILL ? g_sm_fill : kind == Q_TOUCH ? g_sm_touch : g_sm_tex;
+    VkShaderModule fs = kind == Q_FILL ? g_sm_fill : kind == Q_TOUCH ? g_sm_touch : kind == Q_BRIGHT ? g_sm_bright
+                      : kind == Q_BLUR || kind == Q_SCREEN ? g_sm_blur : kind == Q_GRADE ? g_sm_grade
+                      : kind == Q_EASU ? g_sm_easu : kind == Q_RCAS ? g_sm_rcas : kind == Q_SKY ? g_sm_sky : g_sm_tex;
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    if (kind == Q_SKY) {  /* only where the EFB depth is at the far plane (the shader writes 0.99999), no depth write */
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    }
     return pipe_build(g_sm_qvs, fs, g_pl_quad, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, &b, &ds, VK_CULL_MODE_NONE, target);
 }
 
@@ -488,7 +1075,11 @@ static VkPipeline quad_pipe_make(uint64_t key) {
 static mtx_t g_pw_lock;
 static PipeEntry* g_pw_done;
 static uint32_t g_pw_ndone, g_pw_cap;
-static volatile int g_pw_running;
+static _Atomic int g_pw_running;  /* the render thread waits for all pass/pipeline users before teardown */
+static _Atomic int g_pw_cancel;
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
+static SDL_Thread* g_pw_thread;
+#endif
 
 static VkPipeline pipe_make(uint64_t key) { return (key >> 63) ? quad_pipe_make(key) : gx_pipe_make(key); }
 
@@ -522,18 +1113,127 @@ static void pipe_drain(void) {  /* render thread: take the helper's finished pip
     mtx_unlock(&g_pw_lock);
 }
 
-static uint64_t* g_pw_keys;  /* the helper's own copy of the recorded keys */
-static uint32_t g_pw_nkeys;
+/* swap_destroy has waited for GPU work. Stop the producer before changing the format it reads,
+ * then discard incompatible pipelines. Disk keys describe states, not handles, and remain useful. */
+static void async_stop(void);
+static void prewarm_stop(void) {
+    async_stop();
+    g_pw_cancel = 1;
+#if defined(__SWITCH2__) || defined(SR_PS5)
+    while (g_pw_running) platform_sleep_ns(1000000);  /* the helper clears it as its last step */
+#else
+    if (g_pw_thread) {
+        SDL_WaitThread(g_pw_thread, NULL);  /* includes SDL/JNI TLS cleanup, not only the last Vulkan call */
+        g_pw_thread = NULL;
+    }
+#endif
+    pipe_drain();
+}
+
+static void pipelines_invalidate(void) {
+    prewarm_stop();
+    for (uint32_t i = 0; i < g_pipes_cap; i++)
+        if (g_pipes[i].p) vkDestroyPipeline(g_dev, g_pipes[i].p, NULL);
+    if (g_pipes) memset(g_pipes, 0, g_pipes_cap * sizeof *g_pipes);
+    g_pipes_total = 0;
+}
+
+static uint64_t* g_pw_keys;  /* the helper's own copy of the recorded keys, then the shipped ones (under g_pw_lock) */
+static uint8_t* g_pw_state;  /* per key: PW_WAITING, PW_TAKEN by the helper, or PW_ELSEWHERE (gx_pipe_async took it) */
+static uint32_t g_pw_nkeys, g_pw_nrec;  /* all, and how many of them this device recorded itself */
+enum { PW_WAITING, PW_TAKEN, PW_ELSEWHERE };
+
+/* ---- the shipped list (PowerVR, #45): a Redmi A3 (GE8320) needs 1.4-2 s for each new pipeline, so its first race
+ * was over before its 13 pipelines were made and most of the scene was missing. vk_pipe_list.h holds the states the
+ * races and menus use (tools/make_pipe_list.py), and the helper builds them from the first start on, before a race
+ * asks for them; what a race needs first jumps the queue (gx_pipe_async). Later starts take them from the pipeline
+ * cache in a moment. SR_VK_SHIPLIST=0/1; SR_VK_PIPEDELAY=<ms> (test): each new pipeline takes that much longer. */
+static int g_async_pipes;  /* SR_VK_ASYNC=0/1; default on PowerVR */
+static int shipped_on(void) {
+    const char* e = getenv("SR_VK_SHIPLIST");
+    if (e ? !atoi(e) : !g_async_pipes) return 0;
+    return g_spec_on && !(g_safe & (SAFE_SPEC | SAFE_PREWARM | SAFE_CACHE));  /* no cache: 3 minutes at every start */
+}
+
+static void pipe_test_delay(void) {
+    const char* e = getenv("SR_VK_PIPEDELAY");
+    if (e && atoi(e) > 0) platform_sleep_ns((uint64_t)atoi(e) * 1000000ull);
+}
+
+static void prewarm_add(uint64_t key) {
+    for (uint32_t i = 0; i < g_pw_nkeys; i++)
+        if (g_pw_keys[i] == key) return;
+    g_pw_keys[g_pw_nkeys++] = key;
+}
+
+static void prewarm_list(void) {  /* no helper is running */
+    uint32_t nship = shipped_on() ? (uint32_t)(sizeof k_ship_keys / sizeof *k_ship_keys) : 0;
+    g_pw_keys = malloc((g_nkeys + 2 * nship + 1) * sizeof *g_pw_keys);
+    g_pw_state = calloc(g_nkeys + 2 * nship + 1, 1);
+    if (g_nkeys) memcpy(g_pw_keys, g_keys, g_nkeys * sizeof *g_pw_keys);
+    g_pw_nkeys = g_pw_nrec = g_nkeys;
+    for (uint32_t i = 0; i < nship; i++) {
+        uint64_t key = k_ship_keys[i];
+        int known = 0;  /* a list older than the shader table would build ubershaders nobody asks for */
+        for (int j = 0; j < GX_SPEC_COUNT && !known; j++)
+            known = (k_spec_keys[j] & 0xFFFFFFu) == ((key >> SPEC_SHIFT) & 0xFFFFFFu) && g_spec_sm[j];
+        if (!known) continue;
+        if (g_dual_src) key &= ~CONST_ALPHA_FLAG;
+        prewarm_add(key);
+        if (key & CONST_ALPHA_FLAG) prewarm_add(key | ALPHA_PASS_FLAG);
+    }
+}
+
+/* the player's notices while a slow phone builds the shipped list */
+static void prewarm_notice(uint32_t left, uint32_t cold, uint64_t cold_ns, int done) {
+    static uint64_t next;
+    static int shown;
+    uint64_t now = platform_now_ns();
+    char t[128];
+    if (done) {
+        if (shown) overlay_join_notice("The graphics are ready. Have a good race!");
+        shown = 0;
+        return;
+    }
+    if (cold < 3 || now < next) return;
+    double sec = (double)left * (double)cold_ns / cold / 1e9;
+    if (!shown && sec < 20) return;
+    next = now + 30000000000ull;
+    if (sec >= 90) snprintf(t, sizeof t, "Preparing the graphics (only once): about %.0f minutes left.\nUntil then, parts of a race can be missing.", sec / 60);
+    else snprintf(t, sizeof t, "Preparing the graphics (only once): about %.0f seconds left.\nUntil then, parts of a race can be missing.", sec < 10 ? 10 : sec);
+    overlay_join_notice(t);
+    shown = 1;
+}
 
 static int prewarm_thread(void* arg) {
+#ifdef __ANDROID__
+    t_vk_thread = 1;
+#endif
     (void)arg;
     rt_thread_lower_priority();
-    uint64_t t0 = platform_now_ns();
-    uint32_t n = 0;
+    uint64_t t0 = platform_now_ns(), cold_ns = 0;
+    uint32_t n = 0, nship = 0, cold = 0, elsewhere = 0;
     for (uint32_t i = 0; i < g_pw_nkeys; i++) {
+        if (g_pw_cancel) break;  /* finish the current driver call, never destroy its device underneath it */
+#ifdef __SWITCH2__
+        if (switch2_stopping()) break;
+#endif
         uint64_t key = g_pw_keys[i];
         if ((key >> 63) && ((key >> 4) & 15) == TGT_SWAP && g_swap_fmt == VK_FORMAT_UNDEFINED) continue;
+        mtx_lock(&g_pw_lock);
+        int skip = g_pw_state[i] != PW_WAITING;
+        if (!skip) g_pw_state[i] = PW_TAKEN;
+        mtx_unlock(&g_pw_lock);
+        if (skip) { elsewhere++; continue; }
+        uint64_t t1 = platform_now_ns();
         VkPipeline p = pipe_make(key);
+        if (i >= g_pw_nrec) {
+            nship++;
+            pipe_test_delay();
+            uint64_t dt = platform_now_ns() - t1;
+            if (dt >= 200000000ull) cold++, cold_ns += dt;
+            prewarm_notice(g_pw_nkeys - i - 1, cold, cold_ns, 0);
+        }
         mtx_lock(&g_pw_lock);
         if (g_pw_ndone == g_pw_cap) {
             g_pw_cap = g_pw_cap ? g_pw_cap * 2 : 64;
@@ -544,10 +1244,31 @@ static int prewarm_thread(void* arg) {
         mtx_unlock(&g_pw_lock);
         n++;
     }
-    rt_log("[vk] prewarm: %u of %u recorded pipelines built in %.0f ms", n, g_pw_nkeys, (platform_now_ns() - t0) / 1e6);
+    rt_log("[vk] prewarm: %u of %u recorded pipelines built in %.0f ms", n - nship, g_pw_nrec, (platform_now_ns() - t0) / 1e6);
+    if (g_pw_nkeys > g_pw_nrec)
+        rt_log("[vk] prewarm: shipped list: %u of %u pipelines built (%u slow ones, %.0f ms), %u made for a draw first%s",
+               nship, g_pw_nkeys - g_pw_nrec, cold, cold_ns / 1e6, elsewhere, g_pw_cancel ? "; stopped" : "");
+    if (!g_pw_cancel) prewarm_notice(0, cold, cold_ns, 1);
+    mtx_lock(&g_pw_lock);
     free(g_pw_keys);
+    free(g_pw_state);
+    g_pw_keys = NULL;
+    g_pw_state = NULL;
+    g_pw_nkeys = g_pw_nrec = 0;
+    mtx_unlock(&g_pw_lock);
     g_pw_running = 0;
     return 0;
+}
+
+static void prewarm_launch(void) {
+    g_pw_cancel = 0;
+    g_pw_running = 1;
+#if defined(__SWITCH2__) || defined(SR_PS5)
+    rt_thread_start(prewarm_thread, NULL);  /* the platform's helper thread (off the game's core) */
+#else
+    g_pw_thread = SDL_CreateThreadWithStackSize(prewarm_thread, "vk-prewarm", 8u << 20, NULL);
+    if (!g_pw_thread) rt_fatal("[vk] cannot create prewarm thread: %s", SDL_GetError());
+#endif
 }
 
 static void prewarm_start(void) {
@@ -560,15 +1281,15 @@ static void prewarm_start(void) {
     }
     if (f) fclose(f);
     g_keys_saved = g_nkeys;
-    if (!g_nkeys) {
-        rt_log("[vk] prewarm: no recorded pipelines yet");
+    if ((g_safe & SAFE_PREWARM) && g_nkeys) {
+        rt_log("[vk] prewarm: off (safe mode), %u recorded pipelines are made when first drawn", g_nkeys);
         return;
     }
-    g_pw_nkeys = g_nkeys;
-    g_pw_keys = malloc(g_nkeys * sizeof *g_pw_keys);
-    memcpy(g_pw_keys, g_keys, g_nkeys * sizeof *g_pw_keys);
-    g_pw_running = 1;
-    rt_thread_start(prewarm_thread, NULL);
+    g_tr_prewarmed = g_nkeys != 0;
+    if (!g_nkeys) rt_log("[vk] prewarm: no recorded pipelines yet");
+    if (!g_nkeys && !shipped_on()) return;
+    prewarm_list();
+    prewarm_launch();
 }
 
 /* the pipeline for a key: from the table, else made now (render thread) */
@@ -577,6 +1298,7 @@ static VkPipeline pipe_get(uint64_t key) {
     if (p) return p;
     pipe_drain();
     if ((p = pipe_find(key))) return p;
+    if (g_pipe_log) rt_log("[vk] new pipeline %u, key %016llX", g_pipes_total + 1, (unsigned long long)key);
     uint64_t t0 = platform_now_ns();
     p = pipe_make(key);
     g_fr_pipe_ns += platform_now_ns() - t0;
@@ -586,29 +1308,223 @@ static VkPipeline pipe_get(uint64_t key) {
     return p;
 }
 static VkPipeline gx_pipe(uint64_t key) { return pipe_get(key); }
+
+/* ---- pipelines built in the background (PowerVR, #45): a Redmi A3 (GE8320) needed 1-1.5 s per new pipeline,
+ * 14 at the first race frame froze the game for 15 s. With g_async_pipes a game draw whose pipeline is not made yet
+ * is skipped while a helper thread builds it (a missing object for a few frames instead of a frozen game); the key
+ * is recorded at once, so the next start prewarms it. Quad pipelines (EFB passes, post effects) stay synchronous. */
+static unsigned g_fr_skip, g_skip_sum;
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
+static SDL_Thread* g_aw_thread;
+static _Atomic int g_aw_running, g_aw_cancel;
+static uint64_t* g_aq;  /* keys waiting for the helper (under g_pw_lock) */
+static uint32_t g_aq_n, g_aq_cap;
+static uint64_t* g_apend;  /* keys asked for and not yet handed back (render thread only) */
+static uint32_t g_apend_n, g_apend_cap;
+
+static int async_thread(void* arg) {
+    (void)arg;
+#ifdef __ANDROID__
+    t_vk_thread = 1;  /* a driver crash here is caught by the fast-path self-test like the render thread's */
+#endif
+    rt_thread_lower_priority();
+    for (;;) {
+        mtx_lock(&g_pw_lock);
+        if (!g_aq_n || g_aw_cancel) {
+            g_aq_n = 0;
+            g_aw_running = 0;
+            mtx_unlock(&g_pw_lock);
+            return 0;
+        }
+        uint64_t key = g_aq[0];
+        memmove(g_aq, g_aq + 1, --g_aq_n * sizeof *g_aq);
+        mtx_unlock(&g_pw_lock);
+        uint64_t t0 = platform_now_ns();
+        VkPipeline p = pipe_make(key);
+        pipe_test_delay();
+        uint64_t ms = (platform_now_ns() - t0) / 1000000;
+        if (g_pipe_log || ms >= 200) rt_log("[vk] background pipeline %016llX built in %llu ms", (unsigned long long)key,
+                                            (unsigned long long)ms);
+        mtx_lock(&g_pw_lock);
+        if (g_pw_ndone == g_pw_cap) {
+            g_pw_cap = g_pw_cap ? g_pw_cap * 2 : 64;
+            g_pw_done = realloc(g_pw_done, g_pw_cap * sizeof *g_pw_done);
+        }
+        g_pw_done[g_pw_ndone] = (PipeEntry){key, p};
+        __atomic_store_n(&g_pw_ndone, g_pw_ndone + 1, __ATOMIC_RELEASE);
+        mtx_unlock(&g_pw_lock);
+    }
+}
+
+static void async_stop(void) {  /* from prewarm_stop: before teardown or a format change */
+    g_aw_cancel = 1;
+    if (g_aw_thread) {
+        SDL_WaitThread(g_aw_thread, NULL);
+        g_aw_thread = NULL;
+    }
+    g_aq_n = 0;
+    g_apend_n = 0;  /* asked again by the next draw that needs them */
+    g_aw_cancel = 0;
+}
+
+static VkPipeline gx_pipe_async(uint64_t key) {  /* render thread: the pipeline, or NULL while it is being built */
+    VkPipeline p = pipe_find(key);
+    if (p) return p;
+    if (g_apend_n) {
+        pipe_drain();
+        if ((p = pipe_find(key))) {
+            for (uint32_t i = 0; i < g_apend_n; i++)
+                if (g_apend[i] == key) { g_apend[i] = g_apend[--g_apend_n]; break; }
+            return p;
+        }
+        for (uint32_t i = 0; i < g_apend_n; i++)
+            if (g_apend[i] == key) return VK_NULL_HANDLE;  /* already on its way */
+    } else {
+        pipe_drain();  /* the boot prewarm may have made it */
+        if ((p = pipe_find(key))) return p;
+    }
+    if (g_apend_n == g_apend_cap) {
+        g_apend_cap = g_apend_cap ? g_apend_cap * 2 : 64;
+        g_apend = realloc(g_apend, g_apend_cap * sizeof *g_apend);
+    }
+    g_apend[g_apend_n++] = key;
+    key_note(key);
+    if (g_pipe_log) rt_log("[vk] new pipeline (background), key %016llX", (unsigned long long)key);
+    mtx_lock(&g_pw_lock);
+    for (uint32_t i = 0; i < g_pw_nkeys && g_pw_keys; i++)
+        if (g_pw_keys[i] == key) {
+            if (g_pw_state[i] == PW_TAKEN) {  /* the helper has it in hand: pipe_drain brings it */
+                mtx_unlock(&g_pw_lock);
+                return VK_NULL_HANDLE;
+            }
+            g_pw_state[i] = PW_ELSEWHERE;  /* wanted now: built here, ahead of the rest of the list */
+            break;
+        }
+    if (g_aq_n == g_aq_cap) {
+        g_aq_cap = g_aq_cap ? g_aq_cap * 2 : 64;
+        g_aq = realloc(g_aq, g_aq_cap * sizeof *g_aq);
+    }
+    g_aq[g_aq_n++] = key;
+    int start = !g_aw_running;
+    if (start) g_aw_running = 1;
+    mtx_unlock(&g_pw_lock);
+    if (start) {
+        if (g_aw_thread) SDL_WaitThread(g_aw_thread, NULL);  /* the last one has finished its queue */
+        g_aw_thread = SDL_CreateThreadWithStackSize(async_thread, "vk-async", 8u << 20, NULL);
+        if (!g_aw_thread) {  /* no thread: build it here, as without this mode */
+            mtx_lock(&g_pw_lock);
+            g_aq_n = 0;
+            g_aw_running = 0;
+            mtx_unlock(&g_pw_lock);
+            g_apend_n--;
+            return pipe_get(key);
+        }
+    }
+    return VK_NULL_HANDLE;
+}
+#else
+static void async_stop(void) {}
+static VkPipeline gx_pipe_async(uint64_t key) { return pipe_get(key); }
+#endif
 static VkPipeline quad_pipe(int kind, int target, VkColorComponentFlags mask) {
     return pipe_get((1ull << 63) | (uint64_t)kind | (uint64_t)target << 4 | (uint64_t)mask << 8);
+}
+
+/* Saving the pipeline cache (Switch 2 log 2026-11-20: a 2.8 MB save on the render thread took 7.6 s while the SD card
+ * was busy, and the whole file was rewritten on every launch because every pipeline made at start-up counts as new even
+ * when the cache already had it). Now the data is compared with what is on the card (size + hash) and only a real
+ * change is written, by a short-lived writer thread, to a temporary file renamed into place. A save at exit (force)
+ * still writes on the calling thread so it finishes before the process ends. */
+static size_t g_pcache_disk_len;
+static uint64_t g_pcache_disk_hash;
+static atomic_int g_pcache_writing;
+
+static uint64_t pcache_hash(const void* d, size_t n) {
+    const uint8_t* b = (const uint8_t*)d;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+typedef struct { void* data; size_t n; uint64_t hash; } PcacheJob;
+
+static int pcache_write(PcacheJob* j) {
+    uint64_t t0 = platform_now_ns();
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s.tmp", PIPE_CACHE_FILE);
+    int ok = 0;
+    FILE* f = fopen(tmp, "wb");
+    if (f) {
+        ok = fwrite(j->data, 1, j->n, f) == j->n;
+        ok = fclose(f) == 0 && ok;
+        if (ok) {
+            remove(PIPE_CACHE_FILE);
+            ok = rename(tmp, PIPE_CACHE_FILE) == 0;
+        }
+    }
+    if (ok) {
+        g_pcache_disk_len = j->n;
+        g_pcache_disk_hash = j->hash;
+    }
+    rt_log("[vk] pipeline cache %s: %zu KB in %.0f ms", ok ? "written" : "write FAILED", j->n >> 10,
+           (double)(platform_now_ns() - t0) / 1e6);
+    free(j->data);
+    free(j);
+    return ok;
+}
+
+static int pcache_writer(void* arg) {
+    rt_thread_pin(2);  /* off the game's core */
+    pcache_write((PcacheJob*)arg);
+    atomic_store(&g_pcache_writing, 0);
+    return 0;
 }
 
 static void pcache_save(int force) {
     uint64_t now = platform_now_ns();
     if (!force && now - g_pcache_saved_ns < 10000000000ull) return;
     keys_save();
+    if (g_safe & SAFE_CACHE) return;  /* safe mode: no pipeline cache file (#42) */
     if (!g_pipes_new) return;
+    if (!force && atomic_load(&g_pcache_writing)) return;  /* the last write is still going: try again later */
     size_t n = 0;
     if (vkGetPipelineCacheData(g_dev, g_pcache, &n, NULL) != VK_SUCCESS || !n) return;
     void* d = malloc(n);
-    if (vkGetPipelineCacheData(g_dev, g_pcache, &n, d) == VK_SUCCESS) {
-        FILE* f = fopen(PIPE_CACHE_FILE, "wb");
-        if (f) {
-            fwrite(d, 1, n, f);
-            fclose(f);
-        }
-        rt_log("[vk] pipeline cache saved: %u pipelines, %zu KB (%u new)", g_pipes_total, n >> 10, g_pipes_new);
+    if (!d) return;
+    if (vkGetPipelineCacheData(g_dev, g_pcache, &n, d) != VK_SUCCESS) {
+        free(d);
+        return;
     }
-    free(d);
+    uint64_t h = pcache_hash(d, n);
+    unsigned fresh = g_pipes_new;
     g_pipes_new = 0;
     g_pcache_saved_ns = now;
+    if (n == g_pcache_disk_len && h == g_pcache_disk_hash) {
+        rt_log("[vk] pipeline cache unchanged (%u pipelines, %zu KB): not rewritten", g_pipes_total, n >> 10);
+        free(d);
+        return;
+    }
+    rt_log("[vk] pipeline cache saving: %u pipelines, %zu KB (%u made since the last save)", g_pipes_total, n >> 10, fresh);
+    PcacheJob* j = malloc(sizeof *j);
+    if (!j) {
+        free(d);
+        return;
+    }
+    j->data = d;
+    j->n = n;
+    j->hash = h;
+    if (force) {
+        pcache_write(j);
+        return;
+    }
+    thrd_t t;
+    atomic_store(&g_pcache_writing, 1);
+    if (thrd_create(&t, pcache_writer, j) == thrd_success) {
+        thrd_detach(t);
+    } else {
+        atomic_store(&g_pcache_writing, 0);
+        pcache_write(j);
+    }
 }
 
 /* ---------------------------------------------------------------- setup */
@@ -616,6 +1532,7 @@ static void swap_destroy(void) {
     if (!g_swap) return;
     vkDeviceWaitIdle(g_dev);
     for (uint32_t i = 0; i < g_nimg; i++) {
+        legacy_forget_view(g_sview[i]);
         vkDestroyImageView(g_dev, g_sview[i], NULL);
         vkDestroySemaphore(g_dev, g_sdone[i], NULL);
     }
@@ -638,13 +1555,15 @@ static int swap_create(void) {
             fmt = fmts[i];
             break;
         }
-    if (g_swap_fmt != VK_FORMAT_UNDEFINED && fmt.format != g_swap_fmt)
-        rt_log("[vk] the screen's format changed (%d -> %d)", g_swap_fmt, fmt.format);  /* pipelines are per format */
+    if (g_swap_fmt != VK_FORMAT_UNDEFINED && fmt.format != g_swap_fmt) {
+        rt_log("[vk] the screen's format changed (%d -> %d): invalidating pipelines", g_swap_fmt, fmt.format);
+        pipelines_invalidate();
+    }
     g_swap_fmt = fmt.format;
     VkExtent2D ext = caps.currentExtent;
     if (ext.width == UINT32_MAX || !ext.width) {
         int w, h;
-        SDL_Vulkan_GetDrawableSize(g_win, &w, &h);
+        drawable_size(&w, &h);
         ext.width = (uint32_t)w;
         ext.height = (uint32_t)h;
     }
@@ -675,9 +1594,34 @@ static int swap_create(void) {
     const char* si_env = getenv("SR_VK_SWAPIMAGES");  /* test: swapchain length */
     if (si_env && atoi(si_env) >= (int)caps.minImageCount && atoi(si_env) <= 8) n = (uint32_t)atoi(si_env);
     g_swap_can_read = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+#ifdef __SWITCH2__
+    /* Preserve default VSync. Other PC render presets remove the software
+     * presentation lock where the surface supports it; never assume a refresh
+     * rate or request an unsupported mode. MAILBOX still displays at refresh.
+     * FIFO fallback can back-pressure rendering even with Unlimited selected. */
+    uint32_t nmodes = 0;
+    VKC(vkGetPhysicalDeviceSurfacePresentModesKHR(g_pd, g_surf, &nmodes, NULL));
+    VkPresentModeKHR* modes = malloc(nmodes * sizeof *modes);
+    if (!modes && nmodes) rt_fatal("[vk2] present modes allocation failed");
+    VKC(vkGetPhysicalDeviceSurfacePresentModesKHR(g_pd, g_surf, &nmodes, modes));
+    u16 interval_n = 0, interval_d = 0;
+    Result interval_rc = nwindowGetPresentInterval(nwindowGetDefault(), &interval_n, &interval_d);
+    int target = g_settings.framerate == FR_30 ? 0 : g_settings.pc_fps;
+    present_mode = native_present_mode(modes, nmodes, target,
+                                     R_SUCCEEDED(interval_rc) ? interval_n : 0, interval_d);
+    rt_log("[vk2-rate] effective presentation interval=%u/%u s rc=%08X", interval_n, interval_d, interval_rc);
+    for (uint32_t i = 0; i < nmodes; i++) rt_log("[vk2-rate] supported presentation mode=%d", (int)modes[i]);
+    free(modes);
+    g_present_mode = present_mode;
+    rt_log("[vk2-rate] presentation=%s; render limit=%d; display refresh remains system-controlled",
+           present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE (tearing possible)" :
+           present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX (refresh-limited display)" :
+           "FIFO (VSync, acquire may limit render rate)", g_settings.pc_fps);
+#endif
     VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, g_surf, n, fmt.format, fmt.colorSpace, iext, 1,
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (g_swap_can_read ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
-                                   VK_SHARING_MODE_EXCLUSIVE, 0, NULL, tf, ca, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, VK_NULL_HANDLE};
+                                   VK_SHARING_MODE_EXCLUSIVE, 0, NULL, tf, ca, present_mode, VK_TRUE, VK_NULL_HANDLE};
     if (vkCreateSwapchainKHR(g_dev, &ci, NULL, &g_swap) != VK_SUCCESS) return 0;
     g_ext = ext;
     g_img_ext = iext;
@@ -703,7 +1647,14 @@ static int swap_recreate(void) {
     if (!swap_create()) {
         if (g_surf) vkDestroySurfaceKHR(g_inst, g_surf, NULL);
         g_surf = VK_NULL_HANDLE;
-        if (!SDL_Vulkan_CreateSurface(g_win, g_inst, &g_surf)) {
+#ifdef __ANDROID__
+        /* no window (the app is being closed, or is in the background): SDL would read a null window
+         * (crash at app exit, S23 2026-11-08); skip the frame */
+        SDL_SysWMinfo wm;
+        SDL_VERSION(&wm.version);
+        if (!SDL_GetWindowWMInfo(g_win, &wm) || !wm.info.android.window) return 0;
+#endif
+        if (!surface_create()) {
             g_surf = VK_NULL_HANDLE;
             return 0;
         }
@@ -713,46 +1664,175 @@ static int swap_recreate(void) {
 }
 
 static void device_setup(void);
+/* Vulkan 1.1 supplies multiview/maintenance2, but not renderpass2/depth-stencil-resolve.
+ * Advertising the extension (or 1.3) alone is insufficient: query its feature too. */
+static int dynamic_supported(uint32_t api, int extension, int resolve, int renderpass2, int feature) {
+    return feature && (api >= VK_API_VERSION_1_3 ||
+                       (extension && (api >= VK_API_VERSION_1_2 || (resolve && renderpass2))));
+}
+#ifdef __APPLE__
+/* MoltenVK (iOS): a "portability" implementation; the spec requires enabling VK_KHR_portability_subset
+ * when the device lists it */
+static int g_portability;
+#endif
 
 static void vk_setup(void) {
+#ifdef __SWITCH2__
+    unsigned n = 2;
+    const char* ie[16] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_NN_VI_SURFACE_EXTENSION_NAME};
+    switch2_checkpoint("BEGIN_VULKAN_INSTANCE");
+#elif defined(SR_PS5)
+    unsigned n = 2;
+    const char* ie[16] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
+#else
     unsigned n = 0;
     SDL_Vulkan_GetInstanceExtensions(g_win, &n, NULL);
     const char* ie[16];
     if (n > 16) n = 16;
     SDL_Vulkan_GetInstanceExtensions(g_win, &n, ie);
+#endif
     uint32_t iv = VK_API_VERSION_1_1;
     vkEnumerateInstanceVersion(&iv);
+    if (iv < VK_API_VERSION_1_1) rt_fatal("[vk] Vulkan 1.1 or newer is required");
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "sonicriders", 1, "sonicriders", 1,
-                             iv >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1};
+                             iv >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : iv};
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, n, ie};
     VKC(vkCreateInstance(&ici, NULL, &g_inst));
     uint32_t npd = 1;
     VkResult er = vkEnumeratePhysicalDevices(g_inst, &npd, &g_pd);
     if ((er != VK_SUCCESS && er != VK_INCOMPLETE) || !npd) rt_fatal("[vk] no GPU");
     vkGetPhysicalDeviceProperties(g_pd, &g_props);
+    uint32_t api = g_props.apiVersion < app.apiVersion ? g_props.apiVersion : app.apiVersion;
+    if (api < VK_API_VERSION_1_1) rt_fatal("[vk] this GPU requires Vulkan 1.1 or newer");
     vkGetPhysicalDeviceMemoryProperties(g_pd, &g_mem);
+    VkPhysicalDeviceMaintenance3Properties m3 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 props2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m3};
+    vkGetPhysicalDeviceProperties2(g_pd, &props2);
+    g_max_alloc = m3.maxMemoryAllocationSize;
+    if (g_props.limits.maxUniformBufferRange < sizeof(GxUniforms) ||
+        g_props.limits.maxUniformBufferRange < XF_IMAGE_BYTES ||
+        g_props.limits.maxPushConstantsSize < 80 || g_props.limits.maxVertexInputAttributes < 10 ||
+        g_props.limits.maxVertexInputBindingStride < sizeof(GxVertex) ||
+        g_props.limits.maxPerStageDescriptorSamplers < 8 || g_props.limits.maxPerStageDescriptorSampledImages < 8 ||
+        g_props.limits.maxDescriptorSetUniformBuffersDynamic < 2)
+        rt_fatal("[vk] GPU limits cannot support the GX shader bindings");
     VkPhysicalDeviceFeatures f;
     vkGetPhysicalDeviceFeatures(g_pd, &f);
     g_dual_src = f.dualSrcBlend;
+    if (getenv("SR_VK_NODUALSRC")) g_dual_src = 0;  /* validate optional-feature shader variants */
     uint32_t nde = 0;
     vkEnumerateDeviceExtensionProperties(g_pd, NULL, &nde, NULL);
     VkExtensionProperties* de = calloc(nde ? nde : 1, sizeof *de);
     vkEnumerateDeviceExtensionProperties(g_pd, NULL, &nde, de);
-    int has_dr = 0;
+    int has_dr = 0, has_resolve = 0, has_rp2 = 0;
     for (uint32_t i = 0; i < nde; i++) {
         if (!strcmp(de[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) g_push_desc = 1;
         if (!strcmp(de[i].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) has_dr = 1;
+        if (!strcmp(de[i].extensionName, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) has_resolve = 1;
+        if (!strcmp(de[i].extensionName, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) has_rp2 = 1;
+#ifdef __APPLE__
+        if (!strcmp(de[i].extensionName, "VK_KHR_portability_subset")) g_portability = 1;
+#endif
     }
     free(de);
-    int core13 = g_core13 = g_props.apiVersion >= VK_API_VERSION_1_3 && iv >= VK_API_VERSION_1_3;
-    if (!core13 && !has_dr) rt_fatal("[vk] this GPU's driver has no dynamic rendering (Vulkan 1.3 or VK_KHR_dynamic_rendering)");
+    g_core13 = api >= VK_API_VERSION_1_3;
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR drf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+    if (g_core13 || has_dr) {
+        VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &drf};
+        vkGetPhysicalDeviceFeatures2(g_pd, &features);
+    }
+    const char* force = getenv("SR_VK_FORCE_LEGACY");
+    int forced = force && atoi(force) == 1;
+    /* #42: a Mali-G57 (Vulkan 1.3.303) crashed in its driver at race start on the dynamic path; the
+     * Mali-G57 of #32 raced fine on legacy render passes. ARM GPUs take legacy unless SR_VK_FORCE_LEGACY=0. */
+    int mali = g_props.vendorID == 0x13B5 && !(force && atoi(force) == 0);
+    g_dynamic = !forced && !mali && dynamic_supported(api, has_dr, has_resolve, has_rp2, drf.dynamicRendering);
+    if (mali) rt_log("[vk] ARM Mali GPU: legacy render passes (SR_VK_FORCE_LEGACY=0 tries dynamic rendering)");
+    g_dr_deps = api < VK_API_VERSION_1_2;
+    rt_log("[vk] rendering path: %s%s (dynamic feature %u, extension %d, 1.1 dependencies %d/%d)",
+           g_dynamic ? "dynamic" : "legacy render passes", forced ? " (SR_VK_FORCE_LEGACY=1)" : "",
+           drf.dynamicRendering, has_dr, has_resolve, has_rp2);
     if (getenv("SR_VK_NOPUSH")) g_push_desc = 0;
+    {
+        safe_setup();
+#ifdef __ANDROID__
+        {   /* weak phone chips start with the light picture choices (#56, #57, #66): the small Malis, every
+             * PowerVR, Adreno 5xx and 610-613 */
+            const char* n = g_props.deviceName;
+            const char* m = strstr(n, "Mali-");
+            const char* ad = strstr(n, "Adreno");
+            int num = 0;
+            if (ad) for (const char* q = ad; *q && !num; q++) if (*q >= '0' && *q <= '9') num = atoi(q);
+            int weak = (m && (m[5] == 'T' || (m[5] == 'G' && (m[6] == '3' || m[6] == '5')))) || g_props.vendorID == 0x1010 ||
+                       (ad && ((num >= 500 && num < 600) || (num >= 610 && num <= 613)));
+            const char* pa = getenv("SR_PERF_AUTO");
+            if (weak || (pa && atoi(pa) == 1)) settings_weak_gpu(n);
+        }
+#endif
+        g_pipe_log = g_tr_try || getenv("SR_VK_PIPELOG") != NULL;  /* a path on trial: the log shows the last pipeline */
+        {
+            const char* pt = getenv("SR_PICTEST");
+            g_ptest = pt ? atoi(pt) : PICTEST_UI && g_settings.pic_test ? g_settings.pic_test : PT_NORMAL;
+            if (g_ptest < PT_NORMAL || g_ptest > PT_COUNT) g_ptest = PT_NORMAL;
+#if PICTEST_UI
+            {   /* a test whose last start did not last 900 pictures closed the game: go on to the next one by itself */
+                FILE* pf = fopen(PTEST_FILE, "r");
+                int was = 0;
+                if (pf) { if (fscanf(pf, "%d", &was) != 1) was = 0; fclose(pf); }
+                if (!pt && was == g_ptest && was != PT_NORMAL) {
+                    g_ptest = g_ptest < PT_COUNT ? g_ptest + 1 : PT_NORMAL;
+                    g_settings.pic_test = g_ptest;
+                    settings_save();
+                    rt_log("[pictest] test %d closed the game at its start: going on with %d", was, g_ptest);
+                }
+                pf = fopen(PTEST_FILE, "w");
+                if (pf) { fprintf(pf, "%d\n", g_ptest); fclose(pf); }
+            }
+#endif
+            if (PICTEST_UI || pt) rt_log("[pictest] picture test %d of %d on %s", g_ptest, PT_COUNT, g_props.deviceName);
+            const char* ad = g_props.vendorID == 0x5143 ? strstr(g_props.deviceName, "Adreno") : NULL;
+            int num = 0;
+            if (ad) for (const char* q = ad; *q && !num; q++) if (*q >= '0' && *q <= '9') num = atoi(q);
+            const int a61x = num >= 610 && num <= 619;
+            g_plain_efb = a61x && g_ptest != PT_BEFORE;
+            g_shine = g_ptest == PT_SHINE_OWN ? 1 : g_ptest == PT_SHINE_FIXED ? 3 : g_ptest == PT_SHINE_NONE ? 4 : a61x && g_ptest != PT_BEFORE ? 2 : 0;
+            if (getenv("SR_VK_PLAIN")) g_plain_efb = atoi(getenv("SR_VK_PLAIN")) != 0;
+            if (getenv("SR_VK_SHINE")) g_shine = atoi(getenv("SR_VK_SHINE"));
+            if (g_plain_efb || g_shine) rt_log("[vk] %s: picture not kept compressed %s, shiny layers way %d", g_props.deviceName, g_plain_efb ? "yes" : "no", g_shine);
+        }
+        if (g_safe & SAFE_DUALSRC) g_dual_src = 0;
+        if (g_safe & SAFE_PUSH) g_push_desc = 0;
+        if (getenv("SR_VK_NOMERGE")) g_merge = 0;
+        if (getenv("SR_VK_NOSETCACHE")) g_setc_on = 0;
+        g_redyn = g_props.vendorID == 0x13B5;
+        if (getenv("SR_VK_REDYN")) g_redyn = atoi(getenv("SR_VK_REDYN")) != 0;
+        int pvr = g_props.vendorID == 0x1010;
+        const char* fa = getenv("SR_VK_FULLAREA");
+        const char* qc = getenv("SR_VK_QUADCLEAR");
+        g_full_area = fa ? atoi(fa) != 0 : pvr;
+        g_quad_clear = qc ? atoi(qc) != 0 : pvr;
+        const char* as = getenv("SR_VK_ASYNC");
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
+        g_async_pipes = as ? atoi(as) != 0 : pvr;
+#else
+        (void)as;
+#endif
+        if (g_async_pipes) rt_log("[vk] new pipelines are built in the background; a draw waiting for one is left out");
+        rt_log("[vk] vendor %04X device %04X: EFB passes over %s, colour clears %s", g_props.vendorID, g_props.deviceID,
+               g_full_area ? "the whole image" : "the used area", g_quad_clear ? "drawn as quads" : "by vkCmdClearAttachments");
+    }
     g_one_pipe = getenv("SR_VK_ONEPIPE") != NULL;
     if (getenv("SR_VK_DRAWS")) {
         sscanf(getenv("SR_VK_DRAWS"), "%u-%u", &g_draw_lo, &g_draw_hi);
         rt_log("[vk] SR_VK_DRAWS: only draws %u-%u of each frame", g_draw_lo, g_draw_hi);
     }
-    if (!SDL_Vulkan_CreateSurface(g_win, g_inst, &g_surf)) rt_fatal("[vk] surface: %s", SDL_GetError());
+    if (!surface_create()) {
+#if defined(__SWITCH2__) || defined(SR_PS5)
+        rt_fatal("[vk] cannot create native presentation surface");
+#else
+        rt_fatal("[vk] surface: %s", SDL_GetError());
+#endif
+    }
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_pd, &nq, NULL);
     VkQueueFamilyProperties qf[16];
@@ -766,60 +1846,99 @@ static void vk_setup(void) {
     }
     if (g_qfi == UINT32_MAX) rt_fatal("[vk] no graphics queue that can present");
     mtx_init(&g_pw_lock, mtx_plain);
+    mtx_init(&g_pass_lock, mtx_plain);
     device_setup();
     prewarm_start();
 }
 
 /* everything that belongs to the VkDevice: made at start-up and again after a device loss (device_recover) */
 static void device_setup(void) {
+#ifdef __SWITCH2__
+    switch2_checkpoint("BEGIN_VULKAN_DEVICE_SETUP");
+#endif
     int core13 = g_core13;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfi, 1, &prio};
-    const char* dext[4];
+    const char* dext[7];
     uint32_t ndx = 0;
     dext[ndx++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+#ifdef __APPLE__
+    if (g_portability) dext[ndx++] = "VK_KHR_portability_subset";
+#endif
     if (g_push_desc) dext[ndx++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
-    if (!core13) {
+    if (g_dynamic && !core13) {
         dext[ndx++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
-        dext[ndx++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;  /* required by it on 1.1 (with create_renderpass2) */
+        if (g_dr_deps) {
+            dext[ndx++] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
+            dext[ndx++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+        }
     }
     VkPhysicalDeviceDynamicRenderingFeaturesKHR drf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, NULL, VK_TRUE};
     VkPhysicalDeviceFeatures want = {0};
     want.dualSrcBlend = g_dual_src;
-    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &drf, 0, 1, &qci, 0, NULL, ndx, dext, &want};
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, g_dynamic ? &drf : NULL, 0, 1, &qci, 0, NULL, ndx, dext, &want};
     VKC(vkCreateDevice(g_pd, &dci, NULL, &g_dev));
+#ifdef __SWITCH2__
+    switch2_checkpoint("VULKAN_DEVICE_CREATED; allocating frame resources and shader modules");
+#endif
     vkGetDeviceQueue(g_dev, g_qfi, 0, &g_q);
-    p_begin_rendering = (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(g_dev, core13 ? "vkCmdBeginRendering" : "vkCmdBeginRenderingKHR");
-    p_end_rendering = (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(g_dev, core13 ? "vkCmdEndRendering" : "vkCmdEndRenderingKHR");
+    p_begin_rendering = g_dynamic ? (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(g_dev, core13 ? "vkCmdBeginRendering" : "vkCmdBeginRenderingKHR") : NULL;
+    p_end_rendering = g_dynamic ? (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(g_dev, core13 ? "vkCmdEndRendering" : "vkCmdEndRenderingKHR") : NULL;
     if (g_push_desc) p_push_desc = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_dev, "vkCmdPushDescriptorSetKHR");
-    if (!p_begin_rendering || !p_end_rendering) rt_fatal("[vk] dynamic rendering entry points missing");
+    if (g_dynamic && (!p_begin_rendering || !p_end_rendering)) rt_fatal("[vk] dynamic rendering entry points missing");
     if (g_push_desc && !p_push_desc) g_push_desc = 0;
     rt_log("[vk] %s, Vulkan %u.%u.%u, driver %08X; dual-source blending %s, push descriptors %s", g_props.deviceName,
            VK_VERSION_MAJOR(g_props.apiVersion), VK_VERSION_MINOR(g_props.apiVersion), VK_VERSION_PATCH(g_props.apiVersion),
-           g_props.driverVersion, g_dual_src ? "yes" : "NO (approximated)", g_push_desc ? "yes" : "no (descriptor pool)");
+           g_props.driverVersion, g_dual_src ? "yes" : "no (separate alpha pass)", g_push_desc ? "yes" : "no (descriptor pool)");
+    { char gpu[300]; snprintf(gpu, sizeof gpu, "%s, Vulkan driver %08X", g_props.deviceName, g_props.driverVersion); drop_report_set_gpu(gpu); }
 
     static const VkFormat depths[3] = {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D32_SFLOAT};
+    efb_size_pick();
     for (int i = 0; i < 3 && g_depth_fmt == VK_FORMAT_UNDEFINED; i++) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_pd, depths[i], &fp);
-        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) g_depth_fmt = depths[i];
+        VkImageFormatProperties ip;
+        if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+            vkGetPhysicalDeviceImageFormatProperties(g_pd, depths[i], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &ip) == VK_SUCCESS &&
+            ip.maxExtent.width >= EFB_W && ip.maxExtent.height >= EFB_H) g_depth_fmt = depths[i];
     }
+    if (g_depth_fmt == VK_FORMAT_UNDEFINED) rt_fatal("[vk] no supported depth attachment/clear format");
+    VkFormatProperties rgba;
+    vkGetPhysicalDeviceFormatProperties(g_pd, VK_FORMAT_R8G8B8A8_UNORM, &rgba);
+    VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((rgba.optimalTilingFeatures & needed) != needed) rt_fatal("[vk] RGBA8 lacks required render/sample/blit support");
 
     /* shaders */
     g_sm_vs = shader(k_gx_vert_spv, sizeof k_gx_vert_spv);
-    g_sm_fs = shader(k_gx_frag_spv, sizeof k_gx_frag_spv);
-    g_sm_fs_ind = shader(k_gx_frag_ind_spv, sizeof k_gx_frag_ind_spv);
+    g_sm_fs = g_dual_src ? shader(k_gx_frag_spv, sizeof k_gx_frag_spv) : shader(k_gx_frag_single_spv, sizeof k_gx_frag_single_spv);
+    g_sm_fs_ind = g_dual_src ? shader(k_gx_frag_ind_spv, sizeof k_gx_frag_ind_spv) : shader(k_gx_frag_ind_single_spv, sizeof k_gx_frag_ind_single_spv);
+    if (!g_dual_src) {
+        g_sm_fs_alpha = shader(k_gx_frag_alpha_spv, sizeof k_gx_frag_alpha_spv);
+        g_sm_fs_ind_alpha = shader(k_gx_frag_ind_alpha_spv, sizeof k_gx_frag_ind_alpha_spv);
+    }
     g_sm_qvs = shader(k_vk_quad_vert_spv, sizeof k_vk_quad_vert_spv);
     g_sm_tex = shader(k_vk_tex_frag_spv, sizeof k_vk_tex_frag_spv);
     g_sm_fill = shader(k_vk_fill_frag_spv, sizeof k_vk_fill_frag_spv);
     g_sm_touch = shader(k_vk_touch_frag_spv, sizeof k_vk_touch_frag_spv);
-    if (getenv("SR_NOSPEC") && atoi(getenv("SR_NOSPEC"))) g_spec_on = 0;
+    g_sm_bright = shader(k_vk_bright_frag_spv, sizeof k_vk_bright_frag_spv);
+    g_sm_blur = shader(k_vk_blur_frag_spv, sizeof k_vk_blur_frag_spv);
+    g_sm_grade = shader(k_vk_grade_frag_spv, sizeof k_vk_grade_frag_spv);
+    g_sm_easu = shader(k_vk_easu_frag_spv, sizeof k_vk_easu_frag_spv);
+    g_sm_rcas = shader(k_vk_rcas_frag_spv, sizeof k_vk_rcas_frag_spv);
+    g_sm_sky = shader(k_vk_sky_frag_spv, sizeof k_vk_sky_frag_spv);
+    if ((getenv("SR_NOSPEC") && atoi(getenv("SR_NOSPEC"))) || (g_safe & SAFE_SPEC)) g_spec_on = 0;
     for (int i = 0; i < GX_SPEC_COUNT; i++) {
         int dup = 0;  /* two keys with the same low 24 bits: the second is left out */
         for (int j = 0; j < i; j++) dup |= (k_spec_keys[j] & 0xFFFFFFu) == (k_spec_keys[i] & 0xFFFFFFu);
-        if (!dup) g_spec_sm[i] = shader(k_spec_spv + k_spec_off[i], (size_t)k_spec_words[i] * 4);
+        if (!dup) g_spec_sm[i] = g_dual_src ? shader(k_spec_spv + k_spec_off[i], (size_t)k_spec_words[i] * 4)
+            : shader(k_spec_single_spv + k_spec_single_off[i], (size_t)k_spec_single_words[i] * 4);
+        if (!dup && !g_dual_src) g_spec_alpha_sm[i] =
+            shader(k_spec_alpha_spv + k_spec_alpha_off[i], (size_t)k_spec_alpha_words[i] * 4);
     }
-    rt_log("[vk] %d specialized fragment shaders%s", GX_SPEC_COUNT, g_spec_on ? "" : " (off: SR_NOSPEC)");
+    rt_log("[vk] %d specialized fragment shaders%s", GX_SPEC_COUNT, g_spec_on ? "" : (g_safe & SAFE_SPEC) ? " (off: safe mode)" : " (off: SR_NOSPEC)");
 
     /* descriptor layouts */
     VkDescriptorSetLayoutBinding ub[2] = {
@@ -838,7 +1957,7 @@ static void device_setup(void) {
     VkDescriptorSetLayout gl[2] = {g_dsl_ubo, g_dsl_tex};
     VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 2, gl, 0, NULL};
     VKC(vkCreatePipelineLayout(g_dev, &pli, NULL, &g_pl_gx));
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80};
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};  /* 80; the sky quad 128 */
     VkPipelineLayoutCreateInfo qli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_dsl_one, 1, &pcr};
     VKC(vkCreatePipelineLayout(g_dev, &qli, NULL, &g_pl_quad));
 
@@ -846,7 +1965,7 @@ static void device_setup(void) {
     {
         void* data = NULL;
         size_t len = 0;
-        FILE* fc = fopen(PIPE_CACHE_FILE, "rb");
+        FILE* fc = (g_safe & SAFE_CACHE) ? NULL : fopen(PIPE_CACHE_FILE, "rb");
         if (fc) {
             fseek(fc, 0, SEEK_END);
             len = (size_t)ftell(fc);
@@ -854,6 +1973,15 @@ static void device_setup(void) {
             data = malloc(len ? len : 1);
             if (fread(data, 1, len, fc) != len) len = 0;
             fclose(fc);
+            /* only a file this chip and driver wrote (the header Vulkan defines): another one is dropped unread */
+            uint32_t hd[4] = {0, 0, 0, 0};
+            if (len >= 32) memcpy(hd, data, sizeof hd);
+            if (len && (len < 32 || hd[0] != 32 || hd[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || hd[2] != g_props.vendorID ||
+                        hd[3] != g_props.deviceID || memcmp((const uint8_t*)data + 16, g_props.pipelineCacheUUID, VK_UUID_SIZE))) {
+                rt_log("[vk] the saved pipeline cache is from another driver or damaged: not used");
+                len = 0;
+            }
+            g_tr_cache_loaded = len != 0;
         }
         VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, len, data};
         if (vkCreatePipelineCache(g_dev, &ci, NULL, &g_pcache) != VK_SUCCESS) {
@@ -863,6 +1991,10 @@ static void device_setup(void) {
             len = 0;
         }
         rt_log("[vk] pipeline cache: %zu KB from the last run", len >> 10);
+        if (len) {  /* what is on the card: a save of the same data is skipped (pcache_save) */
+            g_pcache_disk_len = len;
+            g_pcache_disk_hash = pcache_hash(data, len);
+        }
         free(data);
         g_pcache_saved_ns = platform_now_ns();
     }
@@ -946,23 +2078,39 @@ static void device_setup(void) {
         vkGetImageMemoryRequirements(g_dev, probe.img, &mr);
         vkDestroyImage(g_dev, probe.img, NULL);
         g_pool_type = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, IMAGE_POOL, g_pool_type};
-        VKC(vkAllocateMemory(g_dev, &ai, NULL, &g_pool_mem));
+        VkDeviceSize pool_size = IMAGE_POOL;
+        if (pool_size > g_max_alloc) pool_size = g_max_alloc;
+        VkDeviceSize heap_size = g_mem.memoryHeaps[g_mem.memoryTypes[g_pool_type].heapIndex].size;
+        if (pool_size > heap_size) pool_size = heap_size;
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, pool_size, g_pool_type};
+        VkResult allocated;
+        while ((allocated = vkAllocateMemory(g_dev, &ai, NULL, &g_pool_mem)) != VK_SUCCESS && ai.allocationSize > (32u << 20)) {
+            if (allocated != VK_ERROR_OUT_OF_DEVICE_MEMORY && allocated != VK_ERROR_OUT_OF_HOST_MEMORY) break;
+            ai.allocationSize /= 2;
+        }
+        if (allocated != VK_SUCCESS) rt_fatal("[vk] image pool allocation failed: %d", allocated);
+        rt_log("[vk] image pool %llu MiB (allocation limit %llu MiB); dedicated spill allocations enabled",
+               (unsigned long long)(ai.allocationSize >> 20), (unsigned long long)(g_max_alloc >> 20));
         while (g_free_list) {  /* after a device loss: the old pool's free list */
             Block* b = g_free_list;
             g_free_list = b->next;
             free(b);
         }
         g_free_list = malloc(sizeof *g_free_list);
-        g_free_list->off = 0; g_free_list->size = IMAGE_POOL; g_free_list->next = NULL;
+        g_free_list->off = 0; g_free_list->size = (uint32_t)ai.allocationSize; g_free_list->next = NULL;
     }
+    g_img_plain = g_plain_efb;
     image_make(&g_efb, EFB_W, EFB_H, VK_FORMAT_R8G8B8A8_UNORM,
                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
-    image_make(&g_depth, EFB_W, EFB_H, g_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0);
+    g_img_plain = 0;
+    image_make(&g_depth, EFB_W, EFB_H, g_depth_fmt,
+               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
     image_make(&g_ov, OVERLAY_W, OVERLAY_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
     image_make(&g_dummy, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
     image_make(&g_icons, TOUCH_ATLAS_W, TOUCH_ATLAS_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+#endif
 
     /* first commands: the dummy white, a transparent overlay, the EFB black with depth at the far plane */
     g_cmd = g_cb[0];
@@ -974,11 +2122,15 @@ static void device_setup(void) {
     vkCmdCopyBufferToImage(g_cmd, g_sbuf[0], g_dummy.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
     to_layout(&g_dummy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     /* the touch controls' pictures, once */
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
+    _Static_assert(sizeof k_touch_atlas <= SLOT_STAGE && TOUCH_ATLAS_W <= 4096 && TOUCH_ATLAS_H <= 4096,
+                   "touch icon atlas: 4096 is the most every Vulkan device allows (PowerVR GE8320)");
     memcpy(g_smap[0] + OFF_STAGE, k_touch_atlas, sizeof k_touch_atlas);
     to_layout(&g_icons, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy ir = {OFF_STAGE, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {TOUCH_ATLAS_W, TOUCH_ATLAS_H, 1}};
     vkCmdCopyBufferToImage(g_cmd, g_sbuf[0], g_icons.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ir);
     to_layout(&g_icons, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+#endif
     VkImageSubresourceRange cr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     to_layout(&g_ov, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue clear0 = {{0, 0, 0, 0}};
@@ -1002,7 +2154,7 @@ static void device_setup(void) {
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 4, 0};
         if (vkCreateQueryPool(g_dev, &qi, NULL, &g_qpool) != VK_SUCCESS) g_qpool = VK_NULL_HANDLE;
     }
-    rt_log("[vk] ready: EFB %dx%d, depth format %d, image pool %u MiB", EFB_W, EFB_H, g_depth_fmt, IMAGE_POOL >> 20);
+    rt_log("[vk] ready: EFB %dx%d, depth format %d", EFB_W, EFB_H, g_depth_fmt);
 }
 
 /* ---------------------------------------------------------------- recording state */
@@ -1030,12 +2182,17 @@ static void efb_begin(void) {
     /* only the part the internal resolution uses: a tiled GPU loads and stores the whole render area each
      * time rendering starts again (after every EFB copy) */
     uint32_t aw = XSC(EFB_WIDTH), ah = SC(EFB_HEIGHT);
-    static int full = -1;  /* SR_VK_FULLAREA=1: the whole image (A/B test) */
-    if (full < 0) full = getenv("SR_VK_FULLAREA") != NULL;
-    if (full) aw = EFB_W, ah = EFB_H;
+    if (g_full_area) aw = EFB_W, ah = EFB_H;  /* PowerVR default; SR_VK_FULLAREA=0/1 */
     VkRenderingInfoKHR ri = {VK_STRUCTURE_TYPE_RENDERING_INFO_KHR, NULL, 0, {{0, 0}, {aw < EFB_W ? aw : EFB_W, ah < EFB_H ? ah : EFB_H}},
                              1, 0, 1, &ca, &da, NULL};
-    p_begin_rendering(g_cmd, &ri);
+    VK_STEP("begin EFB rendering (pass count)", g_passes);
+    if (g_dynamic) p_begin_rendering(g_cmd, &ri);
+    else {
+        VkRenderPass pass = legacy_pass(VK_FORMAT_R8G8B8A8_UNORM, g_depth_fmt, 0);
+        VkRenderPassBeginInfo bi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, pass,
+            legacy_framebuffer(pass, g_efb.view, g_depth.view, EFB_W, EFB_H), ri.renderArea, 0, NULL};
+        vkCmdBeginRenderPass(g_cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    }
     g_passes++;
     g_in_efb = 1;
     g_bound = VK_NULL_HANDLE;
@@ -1044,7 +2201,7 @@ static void efb_begin(void) {
 
 static void efb_end(void) {
     if (!g_in_efb) return;
-    p_end_rendering(g_cmd);
+    rendering_end();
     g_in_efb = 0;
 }
 
@@ -1055,13 +2212,26 @@ static void target_begin(VkImageView v, uint32_t w, uint32_t h, int clear) {
                                        clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
                                        {{{0, 0, 0, 1}}}};
     VkRenderingInfoKHR ri = {VK_STRUCTURE_TYPE_RENDERING_INFO_KHR, NULL, 0, {{0, 0}, {w, h}}, 1, 0, 1, &ca, NULL, NULL};
-    p_begin_rendering(g_cmd, &ri);
+    if (g_dynamic) p_begin_rendering(g_cmd, &ri);
+    else {
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        for (uint32_t i = 0; i < g_nimg; i++)
+            if (g_sview[i] == v) { format = g_swap_fmt; break; }
+        VkRenderPass pass = legacy_pass(format, VK_FORMAT_UNDEFINED, clear);
+        VkClearValue black = {{{0, 0, 0, 1}}};
+        VkRenderPassBeginInfo bi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, pass,
+            legacy_framebuffer(pass, v, VK_NULL_HANDLE, w, h), ri.renderArea, clear ? 1u : 0u, clear ? &black : NULL};
+        vkCmdBeginRenderPass(g_cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    }
 }
 
 /* one screen-space quad (vk_quad.vert); rect in pixels of a w x h target */
+static const float* g_quad_extra;  /* 12 more push constants for the next quad (the sky's ax, ay, az), else NULL */
 static void quad(int kind, int target, VkColorComponentFlags mask, VkImageView tex, VkSampler samp, float w, float h,
                  const float px[4], const float uv[4], const float color[4], const float shape[4]) {
-    vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipe(kind, target, mask));
+    VkPipeline qp = quad_pipe(kind, target, mask);
+    VK_STEP("quad: vkCmdBindPipeline (kind << 8 | target)", (unsigned)kind << 8 | (unsigned)target);
+    vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, qp);
     g_bound = VK_NULL_HANDLE;
     int rot = target == TGT_SWAP;  /* the screen: pre-rotated images are g_img_ext */
     float vw = rot ? (float)g_img_ext.width : w, vh = rot ? (float)g_img_ext.height : h;
@@ -1072,6 +2242,7 @@ static void quad(int kind, int target, VkColorComponentFlags mask, VkImageView t
     g_dyn_valid = 0;
     VkImageView v = tex ? tex : g_dummy.view;
     VkDescriptorImageInfo ii = {samp ? samp : g_samp_near, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VK_STEP("quad: texture descriptor (kind)", kind);
     if (g_push_desc) {
         VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, VK_NULL_HANDLE, 0, 0, 1,
                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii, NULL, NULL};
@@ -1084,15 +2255,18 @@ static void quad(int kind, int target, VkColorComponentFlags mask, VkImageView t
         vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
         vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_quad, 0, 1, &s, 0, NULL);
     }
-    float pc[20] = {px[0] / w * 2 - 1, px[1] / h * 2 - 1, px[2] / w * 2 - 1, px[3] / h * 2 - 1};
+    float pc[32] = {px[0] / w * 2 - 1, px[1] / h * 2 - 1, px[2] / w * 2 - 1, px[3] / h * 2 - 1};
     static const float uv01[4] = {0, 0, 1, 1}, white[4] = {1, 1, 1, 1}, zero[4] = {0, 0, 0, 0};
     memcpy(pc + 4, uv ? uv : uv01, 16);
     memcpy(pc + 8, color ? color : white, 16);
     memcpy(pc + 12, shape ? shape : zero, 16);
     static const float ident[4] = {1, 0, 0, 1};
     memcpy(pc + 16, rot ? g_rot : ident, 16);
-    vkCmdPushConstants(g_cmd, g_pl_quad, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80, pc);
+    if (g_quad_extra) memcpy(pc + 20, g_quad_extra, 48);  /* the sky quad's camera basis */
+    vkCmdPushConstants(g_cmd, g_pl_quad, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, g_quad_extra ? 128 : 80, pc);
+    VK_STEP("quad: vkCmdPushConstants + vkCmdDraw (kind)", kind);
     vkCmdDraw(g_cmd, 4, 1, 0, 0);
+    VK_STEP("after quad draw", kind);
 }
 
 /* ---------------------------------------------------------------- per-draw state */
@@ -1141,6 +2315,7 @@ static uint64_t state_key(const GxUniforms* u, int prim) {
     }
     uint64_t mask = ((cm >> 3) & 1 ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT) : 0) |
                     ((cm >> 4) & 1 ? VK_COLOR_COMPONENT_A_BIT : 0);
+    uint64_t alpha_pass = !g_dual_src && const_alpha && (mask & VK_COLOR_COMPONENT_A_BIT) ? CONST_ALPHA_FLAG : 0;
     static const VkCompareOp zf[8] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_LESS_OR_EQUAL,
                                       VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
     uint32_t z = u->bp[0x40];
@@ -1161,9 +2336,10 @@ static uint64_t state_key(const GxUniforms* u, int prim) {
     if (force & 8) zt = 1;
     if (force & 16) zw = 1;
     if ((force & 32) && !zt) zt = 1, zc = VK_COMPARE_OP_ALWAYS;  /* test off = test on, always passing */
+    if (zt && zc == VK_COMPARE_OP_NEVER) zw = 0;  /* nothing passes, so nothing is written; Mali drivers crash on write + NEVER */
     if (force & 4) blend = 1, revsub = 0, s = sa = VK_BLEND_FACTOR_SRC_ALPHA, d = dA = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, mask = 15;
     return ind | blend << 1 | revsub << 2 | s << 3 | d << 8 | sa << 13 | dA << 18 | mask << 23 | zt << 27 | zw << 28 | zc << 29 |
-           cv << 32 | topo << 34;
+           cv << 32 | topo << 34 | alpha_pass;
 }
 
 static void apply_dynamic(const GxUniforms* u) {
@@ -1185,13 +2361,27 @@ static void apply_dynamic(const GxUniforms* u) {
     if (tiny) sc.extent.width = sc.extent.width ? 1 : 0, sc.extent.height = sc.extent.height ? 1 : 0;
     if (!g_dyn_valid || memcmp(&vp, &g_cur_vp, sizeof vp)) {
         vkCmdSetViewport(g_cmd, 0, 1, &vp);
+        g_cnt[2]++;
         g_cur_vp = vp;
     }
     if (!g_dyn_valid || memcmp(&sc, &g_cur_sc, sizeof sc)) {
         vkCmdSetScissor(g_cmd, 0, 1, &sc);
+        g_cnt[3]++;
         g_cur_sc = sc;
     }
     g_dyn_valid = 1;
+}
+
+/* Without push descriptors (most Mali phones): one descriptor set per texture combination of the frame, found
+ * again by its views and samplers, instead of a new set for every change. Emptied with the frame's pool and
+ * whenever an image view is destroyed. SR_VK_NOSETCACHE=1 turns it off (comparison runs). */
+#define SETC_N 2048
+typedef struct { VkImageView v[8]; VkSampler s[8]; VkDescriptorSet set; } SetC;
+static SetC g_setc[SETC_N];
+static uint32_t g_setc_used;
+static void setc_clear(void) {
+    if (g_setc_used) memset(g_setc, 0, sizeof g_setc);
+    g_setc_used = 0;
 }
 
 static void bind_textures(const GxCmd* c, const GxUniforms* u) {
@@ -1200,6 +2390,7 @@ static void bind_textures(const GxCmd* c, const GxUniforms* u) {
     for (int m = 0; m < 8; m++) {
         VkImg* t = c->tex[m] >= 0 && c->tex[m] < g_tex_cap ? &g_tex[c->tex[m]] : NULL;
         v[m] = t && t->live && t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? t->view : g_dummy.view;
+        if (g_shine == 4 && m == 1 && (u->xfr[0x51] & 0x100)) v[m] = g_dummy.view;  /* picture test 4 */
         uint32_t mode0 = u->bp[(m >= 4 ? 0xA0 : 0x80) + (m & 3)];
         uint32_t ws = mode0 & 3, wt = (mode0 >> 2) & 3;
         if (ws > 2) ws = 1;
@@ -1210,16 +2401,49 @@ static void bind_textures(const GxCmd* c, const GxUniforms* u) {
     memcpy(g_cur_tex, v, sizeof v);
     memcpy(g_cur_samp, s, sizeof s);
     g_tex_valid = 1;
+    g_cnt[1]++;
     VkDescriptorImageInfo ii[8];
     for (int m = 0; m < 8; m++) ii[m] = (VkDescriptorImageInfo){s[m], v[m], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VK_STEP("draw: texture descriptors (texture 0 id)", (unsigned)c->tex[0]);
     if (g_push_desc) {
         VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, VK_NULL_HANDLE, 0, 0, 8,
                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ii, NULL, NULL};
         p_push_desc(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_gx, 1, 1, &wd);
     } else {
         VkDescriptorSet set;
+        SetC* e = NULL;
+        if (g_setc_on) {
+            uint64_t h = 1469598103934665603ull;
+            for (int m = 0; m < 8; m++) {
+                h = (h ^ (uint64_t)(uintptr_t)v[m]) * 1099511628211ull;
+                h = (h ^ (uint64_t)(uintptr_t)s[m]) * 1099511628211ull;
+            }
+            uint32_t at = (uint32_t)(h ^ h >> 32) & (SETC_N - 1);
+            for (int probe = 0; probe < 8; probe++, at = (at + 1) & (SETC_N - 1)) {
+                SetC* x = &g_setc[at];
+                if (x->set == VK_NULL_HANDLE) {
+                    if (g_setc_used < SETC_N / 2) e = x;
+                    break;
+                }
+                if (!memcmp(x->v, v, sizeof v) && !memcmp(x->s, s, sizeof s)) {
+                    g_fr_set_hit++;
+                    vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_gx, 1, 1, &x->set, 0, NULL);
+                    return;
+                }
+            }
+        }
+        g_fr_set_new++;
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_dpool_frame[g_slot], 1, &g_dsl_tex};
-        if (vkAllocateDescriptorSets(g_dev, &ai, &set) != VK_SUCCESS) return;
+        if (vkAllocateDescriptorSets(g_dev, &ai, &set) != VK_SUCCESS) {
+            g_tex_valid = 0;
+            return;
+        }
+        if (e) {
+            memcpy(e->v, v, sizeof v);
+            memcpy(e->s, s, sizeof s);
+            e->set = set;
+            g_setc_used++;
+        }
         VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ii, NULL, NULL};
         vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
         vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_gx, 1, 1, &set, 0, NULL);
@@ -1234,6 +2458,7 @@ static int acquire(void) {
     }
     uint32_t idx;
     uint64_t t0 = platform_now_ns();
+    VK_STEP("vkAcquireNextImageKHR (frame slot)", g_slot);
     VkResult r = vkAcquireNextImageKHR(g_dev, g_swap, 1000000000ull, g_acq[g_slot], VK_NULL_HANDLE, &idx);
     g_fr_acq_ns += platform_now_ns() - t0;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
@@ -1260,6 +2485,287 @@ static void picture_rect(float aspect, float out[4]) {
     out[3] = out[1] + dh;
 }
 
+/* ---------------------------------------------------------------- picture options: bloom, colour, FSR 1
+ * As render_gl.c's post_process / fsr_present (docs/notes/picture-options-port.md). Bloom and grading run on
+ * the EFB right after the last 3D draw before each picture (XFB copy), so the HUD and menus stay as the game
+ * drew them; the EFB alpha is kept (RGB write mask). FSR 1 replaces the present's linear stretch (the HUD is
+ * part of the picture, so it is scaled and sharpened too). Images: made on first use, own memory. */
+#define BL_W(l) ((uint32_t)(EFB_WIDTH * WIDE_K_MAX + 0.5f) / (4u << (l)) + 1)
+#define BL_H(l) ((uint32_t)EFB_HEIGHT / (4u << (l)) + 1)
+#define RGB_MASK (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT)
+static VkImg g_scene, g_bl[4], g_fsr;  /* g_bl: two ping-pong images per level (1/4 and 1/8 of 640 x k by 528) */
+static int g_post_logged, g_fsr_logged;
+static void img_destroy(VkImg* t);
+
+static int grade_wanted(void) {
+    return g_settings.grade_bright != 0 || g_settings.grade_contrast != 100 || g_settings.grade_sat != 100 ||
+           g_settings.grade_warm != 0;
+}
+static int post_wanted(void) { return g_settings.bloom > 0 || grade_wanted(); }
+
+/* an image of at least w x h (made again, bigger, when the screen grows: rare, so the GPU is simply waited for) */
+static void post_image(VkImg* t, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
+    if (t->live && t->w >= w && t->h >= h) return;
+    if (t->live) {
+        vkDeviceWaitIdle(g_dev);
+        if (t->w > w) w = t->w;
+        if (t->h > h) h = t->h;
+        img_destroy(t);
+    }
+    image_make(t, w, h, VK_FORMAT_R8G8B8A8_UNORM, usage, 0);
+}
+
+static void post_teardown(void) {
+    img_destroy(&g_scene);
+    img_destroy(&g_fsr);
+    for (int i = 0; i < 4; i++) img_destroy(&g_bl[i]);
+}
+
+/* one blur pass, src's top-left sw x sh into dst's dw x dh; dir in source texels (0: a linear copy) */
+static void blur_pass(VkImg* s, float sw, float sh, VkImg* d, float dw, float dh, float dirx, float diry) {
+    to_layout(s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(d, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    target_begin(d->view, (uint32_t)dw, (uint32_t)dh, 0);
+    float px[4] = {0, 0, dw, dh}, uv[4] = {0, 0, sw / s->w, sh / s->h};
+    float col[4] = {dirx / s->w, diry / s->h, 1, 0}, shape[4] = {0, 0, (sw - 0.5f) / s->w, (sh - 0.5f) / s->h};
+    quad(Q_BLUR, TGT_TEX, 15, s->view, g_samp_lin, dw, dh, px, uv, col, shape);
+    rendering_end();
+}
+
+/* ---------------------------------------------------------------- the optional sky panorama (phones)
+ * As render_gl.c's day sky (Metal City, Splash Canyon, SEGA Carnival with Picture > Custom sky): the 4K HDR panorama
+ * from Graphics/Skies in the app's folder (the .ipa / setup ship it), decoded on a helper thread at half size
+ * (2048 x 1024, RGBA16F: 16 MB), uploaded at the start of a frame, drawn after the last 3D draw before bloom over
+ * the far pixels only (Q_SKY: depth test). The night galaxy (Night Chase) is not ported yet. */
+float* sky_read(const char* path, int* width, int* height);  /* texpack.c */
+static VkImg g_sky;
+static uint16_t* g_sky_px;            /* decoded half floats waiting for the upload */
+static _Atomic int g_sky_state;      /* 0 not tried, 1 decoding, 2 ready to upload, 3 uploaded, -1 no file */
+#define SKY_W 2048
+#define SKY_H 1024
+static uint16_t sky_half(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int e = (int)((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) return (uint16_t)sign;
+    if (e >= 31) return (uint16_t)(sign | 0x7BFFu);
+    return (uint16_t)(sign | (uint32_t)e << 10 | (m + 0x1000u) >> 13);
+}
+static int sky_decode(void* arg) {
+    (void)arg;
+    int w, h;
+#if defined(__SWITCH2__) || defined(SR_PS5)  /* no SDL / image reader there: no custom sky */
+    float* px = NULL; w = h = 0;
+#else
+    /* a full path: SDL reads a relative one from the app package on Android (and the bundle on iOS) */
+    char path[1100], cwd[1024];
+    snprintf(path, sizeof path, "%s/Graphics/Skies/sunflowers_puresky_4k.hdr", getcwd(cwd, sizeof cwd) ? cwd : ".");
+    float* px = sky_read(path, &w, &h);
+#endif
+    if (!px) { rt_log("[sky] no Graphics/Skies/sunflowers_puresky_4k.hdr (4096 x 2048 HDR): no custom sky"); g_sky_state = -1; return 0; }
+    double sum = 0;  /* meter the sky above the horizon, as render_gl.c sky_load (day: 0.68) */
+    unsigned n = 0;
+    for (int y = h / 10; y < h * 48 / 100; y += 8)
+        for (int x = 0; x < w; x += 8) {
+            const float* c = px + 3 * (y * w + x);
+            sum += log(fmax(1e-12, 0.21 * c[0] + 0.72 * c[1] + 0.07 * c[2]));
+            n++;
+        }
+    float scale = (float)(0.68 / exp(sum / n));
+    uint16_t* out = malloc((size_t)SKY_W * SKY_H * 8);
+    if (out) {
+        for (int y = 0; y < SKY_H; y++)
+            for (int x = 0; x < SKY_W; x++)
+                for (int k = 0; k < 3; k++) {  /* 2 x 2 average */
+                    const float* a = px + 3 * ((2 * y) * w + 2 * x) + k;
+                    float v = (a[0] + a[3] + a[3 * w] + a[3 * w + 3]) * 0.25f * scale;
+                    out[(y * SKY_W + x) * 4 + k] = sky_half(fminf(32.0f, fmaxf(0.0f, v)));
+                }
+        for (int i = 0; i < SKY_W * SKY_H; i++) out[i * 4 + 3] = 0x3C00;  /* 1.0 */
+    }
+    free(px);
+    g_sky_px = out;
+    g_sky_state = out ? 2 : -1;
+    if (out) rt_log("[sky] day panorama decoded %dx%d -> %dx%d, scale %.4g", w, h, SKY_W, SKY_H, scale);
+    return 0;
+}
+static int sky_wanted(const GxFrame* f) {
+#if defined(__SWITCH2__) || defined(SR_PS5)  /* no sky panorama there (texpack.c reads them with SDL) */
+    (void)f;
+    return 0;
+#else
+    int st = f->stage;
+    return f->in_race && f->sky_view && g_settings.pc_sky > 0 && g_settings.pc_day_clouds && (st == 1 || st == 2 || st == 8);
+#endif
+}
+/* frame start, outside rendering: start the decode once, upload when it is ready */
+static void sky_frame(const GxFrame* f) {
+    if (!sky_wanted(f)) return;
+    if (g_sky_state == 0) {
+        g_sky_state = 1;
+        thrd_t t;
+        if (thrd_create(&t, sky_decode, NULL) == thrd_success) thrd_detach(t);
+        else g_sky_state = -1;
+    }
+    if (g_sky_state == 2 && g_stage_off == 0 && (size_t)SKY_W * SKY_H * 8 <= SLOT_STAGE) {
+        image_make(&g_sky, SKY_W, SKY_H, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+        uint32_t bytes = SKY_W * SKY_H * 8;
+        memcpy(g_smap[g_slot] + OFF_STAGE, g_sky_px, bytes);
+        to_layout(&g_sky, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy r = {OFF_STAGE, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {SKY_W, SKY_H, 1}};
+        vkCmdCopyBufferToImage(g_cmd, g_sbuf[g_slot], g_sky.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        to_layout(&g_sky, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        g_stage_off = (bytes + 255) & ~255u;
+        free(g_sky_px);
+        g_sky_px = NULL;
+        g_sky_state = 3;
+        rt_log("[sky] day panorama uploaded");
+    }
+}
+/* after the last 3D draw (EFB pass open): the panorama over the far pixels; u = that draw's state */
+static void sky_draw(const GxFrame* f, const GxUniforms* u) {
+    if (g_sky_state != 3 || !u || !sky_wanted(f)) return;
+    float x = f32(u->xfr[0x20]), ox = f32(u->xfr[0x21]), y = f32(u->xfr[0x22]), oy = f32(u->xfr[0x23]);
+    {   /* render_gl.c post_projection: the field-of-view setting and a wider room camera */
+        float ac = f32(u->xfr[0x7C]), fs = f32(u->xfr[0x7D]), py = fabsf(y);
+        float scale = fs > 0 && fs != 1 && py > 0 ? 1.0f / (tanf(fs * atanf(1.0f / py)) * py) : 1.0f;
+        float sx = scale * (ac > 1 ? ac : 1);
+        x *= sx; ox *= sx; y *= scale; oy *= scale;
+    }
+    if (x == 0.0f || y == 0.0f) return;
+    float shape[4] = {(f32(u->xfr[0x1A]) < 0 ? -1.0f : 1.0f) / x, ox / x, (f32(u->xfr[0x1B]) < 0 ? -1.0f : 1.0f) / y, oy / y};
+#if defined(__SWITCH2__) || defined(SR_PS5)
+    static const float m[9];  /* never used: sky_wanted() is 0 on Switch 2 */
+#else
+    const float* m = f->sky_basis;
+#endif
+    float turn = g_settings.pc_cloud_drift ? (float)(f->picture_tick % 100000u) * 0.00001f : 0.0f;
+    float extra[12] = {m[0], m[1], m[2], turn, m[3], m[4], m[5], 0, m[6], m[7], m[8], 0};
+    float blue = f->stage == 8 ? 1.0f : 0.0f;  /* SEGA Carnival a little bluer (render_gl.c u_skyBlue) */
+    float col[4] = {0.60f * (1.0f + (0.80f - 1.0f) * blue), 0.96f * (1.0f + (0.95f - 1.0f) * blue),
+                    1.45f * (1.0f + (1.20f - 1.0f) * blue), fminf(1.0f, (float)g_settings.pc_sky / 100.0f)};
+    uint32_t uw = XSC(EFB_WIDTH), uh = SC(EFB_HEIGHT);
+    if (uw > (uint32_t)EFB_W) uw = EFB_W;
+    if (uh > (uint32_t)EFB_H) uh = EFB_H;
+    float px[4] = {0, 0, (float)uw, (float)uh};
+    g_quad_extra = extra;
+    quad(Q_SKY, TGT_EFB, RGB_MASK, g_sky.view, g_samp[1 * 12 + 0 * 4 + 1 * 2 + 1], EFB_W, EFB_H, px, NULL, col, shape);
+    g_quad_extra = NULL;
+    g_bound = VK_NULL_HANDLE;
+    g_dyn_valid = 0;
+    g_tex_valid = 0;
+    static int logged;
+    if (!logged++) rt_log("[sky] day panorama drawn (stage %u, amount %d%%)", (unsigned)f->stage, g_settings.pc_sky);
+}
+
+static void post_process(int in_race) {
+    float bloom = in_race ? (float)g_settings.bloom / 100.0f : 0.0f;  /* menus with lit models went white (GL) */
+    int grade = grade_wanted();
+    if (bloom <= 0.0f && !grade) return;
+    uint32_t uw = XSC(EFB_WIDTH), uh = SC(EFB_HEIGHT);  /* the EFB's used part */
+    if (uw > (uint32_t)EFB_W) uw = EFB_W;
+    if (uh > (uint32_t)EFB_H) uh = EFB_H;
+    if (!g_post_logged) {
+        g_post_logged = 1;
+        rt_log("[vk] picture options: bloom %d%%, colour %+d/%d/%d/%+d", g_settings.bloom, g_settings.grade_bright,
+               g_settings.grade_contrast, g_settings.grade_sat, g_settings.grade_warm);
+    }
+    efb_end();
+    float px[4] = {0, 0, (float)uw, (float)uh};
+    if (bloom > 0.0f) {
+        for (int i = 0; i < 4; i++)
+            post_image(&g_bl[i], BL_W(i >> 1), BL_H(i >> 1), VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        float bw[2], bh[2];
+        for (int l = 0; l < 2; l++) {  /* the same look at every internal resolution */
+            bw[l] = floorf((float)EFB_WIDTH * g_k / (float)(4 << l));
+            bh[l] = floorf((float)EFB_HEIGHT / (float)(4 << l));
+        }
+        /* bright pass: the EFB's used part into level 0 */
+        to_layout(&g_efb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        to_layout(&g_bl[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        target_begin(g_bl[0].view, (uint32_t)bw[0], (uint32_t)bh[0], 0);
+        float bpx[4] = {0, 0, bw[0], bh[0]}, uv[4] = {0, 0, (float)uw / EFB_W, (float)uh / EFB_H};
+        float step[4] = {(float)uw / bw[0] / EFB_W / 4.0f, (float)uh / bh[0] / EFB_H / 4.0f, 0, 0};
+        float clampuv[4] = {0, 0, ((float)uw - 0.5f) / EFB_W, ((float)uh - 0.5f) / EFB_H};
+        quad(Q_BRIGHT, TGT_TEX, 15, g_efb.view, g_samp_lin, bw[0], bh[0], bpx, uv, step, clampuv);
+        rendering_end();
+        for (int l = 0; l < 2; l++) {
+            VkImg* t = &g_bl[2 * l];
+            if (l) blur_pass(&g_bl[0], bw[0], bh[0], t, bw[1], bh[1], 0, 0);  /* the 1/8 level from the 1/4 */
+            for (int k = 0; k < 2; k++) {  /* two rounds: wider glow */
+                blur_pass(&t[0], bw[l], bh[l], &t[1], bw[l], bh[l], 1, 0);
+                blur_pass(&t[1], bw[l], bh[l], &t[0], bw[l], bh[l], 0, 1);
+            }
+        }
+        /* both levels onto the EFB with a screen blend (render_gl.c: clamp(b0 + b1), then one screen) */
+        for (int l = 0; l < 2; l++) to_layout(&g_bl[2 * l], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        efb_begin();
+        for (int l = 0; l < 2; l++) {
+            VkImg* t = &g_bl[2 * l];
+            float luv[4] = {0, 0, bw[l] / t->w, bh[l] / t->h};
+            float col[4] = {0, 0, bloom * 0.72f, 0}, shape[4] = {0, 0, (bw[l] - 0.5f) / t->w, (bh[l] - 0.5f) / t->h};
+            quad(Q_SCREEN, TGT_EFB, RGB_MASK, t->view, g_samp_lin, EFB_W, EFB_H, px, luv, col, shape);
+        }
+        efb_end();
+    }
+    if (grade) {  /* a copy of the picture, graded back into the EFB */
+        post_image(&g_scene, EFB_W, EFB_H, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        to_layout(&g_efb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        to_layout(&g_scene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {uw, uh, 1}};
+        vkCmdCopyImage(g_cmd, g_efb.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_scene.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        to_layout(&g_scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        efb_begin();
+        float uv[4] = {0, 0, (float)uw / g_scene.w, (float)uh / g_scene.h};
+        float g[4] = {exp2f((float)g_settings.grade_bright / 100.0f), (float)g_settings.grade_contrast / 100.0f,
+                      (float)g_settings.grade_sat / 100.0f, (float)g_settings.grade_warm / 50.0f * 0.16f};
+        quad(Q_GRADE, TGT_EFB, RGB_MASK, g_scene.view, g_samp_near, EFB_W, EFB_H, px, uv, g, NULL);
+        efb_end();
+    }
+    g_bound = VK_NULL_HANDLE;
+    g_dyn_valid = 0;
+    g_tex_valid = 0;
+}
+
+/* FSR 1 present: the EFB's sx,sy,sw,sh onto the screen's picture rect px (rounded here). EASU into g_fsr when
+ * the picture is bigger than the source (else a linear stretch), then RCAS onto the screen. 0 when off. */
+static int fsr_present(uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, float px[4]) {
+    if (g_settings.sharpness <= 0 || !sw || !sh) return 0;
+    for (int i = 0; i < 4; i++) px[i] = floorf(px[i] + 0.5f);
+    uint32_t dw = (uint32_t)(px[2] - px[0]), dh = (uint32_t)(px[3] - px[1]);
+    if (!dw || !dh) return 0;
+    if (!g_fsr_logged) {
+        g_fsr_logged = 1;
+        rt_log("[vk] FSR 1 on the presented picture: %ux%u -> %ux%u, sharpness %d%%", sw, sh, dw, dh, g_settings.sharpness);
+    }
+    post_image(&g_fsr, dw, dh, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    to_layout(&g_efb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(&g_fsr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    target_begin(g_fsr.view, dw, dh, 0);
+    float opx[4] = {0, 0, (float)dw, (float)dh};
+    if (dw > sw || dh > sh) {
+        float kx = (float)sw / (float)dw, ky = (float)sh / (float)dh;
+        float con[4] = {kx, ky, 0.5f * kx - 0.5f, 0.5f * ky - 0.5f};
+        float src[4] = {(float)sx, (float)sy, (float)(sx + sw - 1), (float)(sy + sh - 1)};
+        quad(Q_EASU, TGT_TEX, 15, g_efb.view, g_samp_near, (float)dw, (float)dh, opx, opx, con, src);
+    } else {
+        float uv[4] = {(float)sx / EFB_W, (float)sy / EFB_H, (float)(sx + sw) / EFB_W, (float)(sy + sh) / EFB_H};
+        quad(Q_TEX_OPAQUE, TGT_TEX, 15, g_efb.view, g_samp_lin, (float)dw, (float)dh, opx, uv, NULL, NULL);
+    }
+    rendering_end();
+    to_layout(&g_fsr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    barrier(g_simg[g_swap_idx], VK_IMAGE_ASPECT_COLOR_BIT, &g_slayout[g_swap_idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    target_begin(g_sview[g_swap_idx], g_img_ext.width, g_img_ext.height, 1);
+    /* 100% = AMD's strongest; each 50% less halves it */
+    float sharp[4] = {exp2f(-(float)(100 - g_settings.sharpness) / 50.0f), 0, 0, 0};
+    float last[4] = {0, 0, (float)(dw - 1), (float)(dh - 1)};
+    quad(Q_RCAS, TGT_SWAP, 15, g_fsr.view, g_samp_near, (float)g_ext.width, (float)g_ext.height, px, opx, sharp, last);
+    rendering_end();
+    to_layout(&g_efb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    return 1;
+}
+
 /* the XFB copy: the EFB's picture onto the screen image, letterboxed to the chosen aspect */
 static void present_picture(const GxCmd* c) {
     if (!acquire()) return;
@@ -1271,14 +2777,20 @@ static void present_picture(const GxCmd* c) {
         sh = (float)SC(c->copy[11] & 0xFFFF);
         aspect *= (float)h / (float)(c->copy[11] & 0xFFFF);
     }
+    if (c->copy[12]) {
+        x += c->copy[12] >> 16;
+        aspect *= (float)(c->copy[12] & 0xFFFF) / (float)w;
+        w = c->copy[12] & 0xFFFF;
+    }
     float uv[4] = {(float)XSC(x) / EFB_W, sy / EFB_H, (float)XSC(x + w) / EFB_W, (sy + sh) / EFB_H};
     float px[4];
     picture_rect(aspect, px);
+    if (fsr_present(XSC(x), (uint32_t)sy, XSC(x + w) - XSC(x), (uint32_t)sh, px)) return;
     to_layout(&g_efb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     barrier(g_simg[g_swap_idx], VK_IMAGE_ASPECT_COLOR_BIT, &g_slayout[g_swap_idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     target_begin(g_sview[g_swap_idx], g_img_ext.width, g_img_ext.height, 1);
     quad(Q_TEX_OPAQUE, TGT_SWAP, 15, g_efb.view, g_samp_lin, (float)g_ext.width, (float)g_ext.height, px, uv, NULL, NULL);
-    p_end_rendering(g_cmd);
+    rendering_end();
     to_layout(&g_efb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
@@ -1289,13 +2801,15 @@ static void draw_overlay_and_touch(void) {
     const uint8_t* img = overlay_image(&version, box);
     if (img && version != g_ov_version) {
         int u[4] = {box[0], box[1], box[2], box[3]};
-        if (g_ov_box[0] < g_ov_box[2]) {  /* also what the old content covered */
-            if (u[0] >= u[2]) memcpy(u, g_ov_box, sizeof u);
+        /* also what the texture still holds from older pictures: g_ov_box is forgotten while nothing shows,
+         * the texture is not (the start-up tip stayed on half the screen beside the next small picture) */
+        if (g_ov_tex_box[0] < g_ov_tex_box[2]) {
+            if (u[0] >= u[2]) memcpy(u, g_ov_tex_box, sizeof u);
             else {
-                u[0] = g_ov_box[0] < u[0] ? g_ov_box[0] : u[0];
-                u[1] = g_ov_box[1] < u[1] ? g_ov_box[1] : u[1];
-                u[2] = g_ov_box[2] > u[2] ? g_ov_box[2] : u[2];
-                u[3] = g_ov_box[3] > u[3] ? g_ov_box[3] : u[3];
+                u[0] = g_ov_tex_box[0] < u[0] ? g_ov_tex_box[0] : u[0];
+                u[1] = g_ov_tex_box[1] < u[1] ? g_ov_tex_box[1] : u[1];
+                u[2] = g_ov_tex_box[2] > u[2] ? g_ov_tex_box[2] : u[2];
+                u[3] = g_ov_tex_box[3] > u[3] ? g_ov_tex_box[3] : u[3];
             }
         }
         uint32_t uw = u[2] > u[0] ? (uint32_t)(u[2] - u[0]) : 0, uh = u[3] > u[1] ? (uint32_t)(u[3] - u[1]) : 0;
@@ -1312,33 +2826,62 @@ static void draw_overlay_and_touch(void) {
             g_stage_off = (g_stage_off + bytes + 255) & ~255u;
             g_ov_version = version;
             memcpy(g_ov_box, box, sizeof g_ov_box);
+            memcpy(g_ov_tex_box, box, sizeof g_ov_tex_box);  /* outside box the new upload wrote zeros */
         }
     }
     if (!img) memset(g_ov_box, 0, sizeof g_ov_box);
     float W = (float)g_ext.width, H = (float)g_ext.height;
     float ov[4];
     picture_rect(16.0f / 9.0f, ov);  /* the menu keeps its own 16:9 shape */
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
     touch_set_overlay_rect(ov[0], ov[1], ov[2], ov[3]);
     TouchShape ts[16];
     int nt = touch_shapes(ts, 16, (int)W, (int)H);
+#else
+    int nt = 0;
+#endif
     if (!(img && g_ov_box[0] < g_ov_box[2]) && !nt) return;
     barrier(g_simg[g_swap_idx], VK_IMAGE_ASPECT_COLOR_BIT, &g_slayout[g_swap_idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     target_begin(g_sview[g_swap_idx], g_img_ext.width, g_img_ext.height, 0);
-    if (img && g_ov_box[0] < g_ov_box[2]) quad(Q_TEX_OVER, TGT_SWAP, 15, g_ov.view, g_samp_lin, W, H, ov, NULL, NULL, NULL);
+    int netplay_returning(const char** why);  /* the black "Returning to main menu" screen: the sides too (ultrawide) */
+    if (online_loading() || overlay_covers_screen() || netplay_returning(NULL)) {
+        VkClearAttachment black={VK_IMAGE_ASPECT_COLOR_BIT,0,{.color={{0,0,0,1}}}};
+        VkClearRect rect={{{0,0},g_ext},0,1};
+        vkCmdClearAttachments(g_cmd,1,&black,1,&rect);
+    }
+    if (img && g_ov_box[0] < g_ov_box[2]) {
+        /* the settings panel's strip fills the screen's full height at its left edge; the rest stays in the middle */
+        float left = (float)overlay_left_panel();
+        if (left > 0.0f) {
+            float strip = left * H / (float)OVERLAY_H, lu = left / (float)OVERLAY_W;
+            float a[4] = {0.0f, 0.0f, strip, H}, auv[4] = {0.0f, 0.0f, lu, 1.0f};
+            quad(Q_TEX_OVER, TGT_SWAP, 15, g_ov.view, g_samp_lin, W, H, a, auv, NULL, NULL);
+            float rest = ov[0] + lu * (ov[2] - ov[0]);
+            if (rest < strip) rest = strip;
+            if (left < (float)OVERLAY_W && rest < ov[2]) {
+                float b[4] = {rest, ov[1], ov[2], ov[3]}, buv[4] = {(rest - ov[0]) / (ov[2] - ov[0]), 0.0f, 1.0f, 1.0f};
+                quad(Q_TEX_OVER, TGT_SWAP, 15, g_ov.view, g_samp_lin, W, H, b, buv, NULL, NULL);
+            }
+        } else
+            quad(Q_TEX_OVER, TGT_SWAP, 15, g_ov.view, g_samp_lin, W, H, ov, NULL, NULL, NULL);
+    }
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
     for (int i = 0; i < nt; i++) {
         float px[4] = {ts[i].cx - ts[i].r, ts[i].cy - ts[i].r, ts[i].cx + ts[i].r, ts[i].cy + ts[i].r};
         if (ts[i].image >= 0 && ts[i].image < TOUCH_ICONS) {  /* a picture: premultiplied, faded by its opacity */
             const uint16_t* ic = k_touch_icon[ts[i].image];
-            float uv[4] = {(float)ic[0] / TOUCH_ATLAS_W, 0, (float)(ic[0] + ic[1]) / TOUCH_ATLAS_W, (float)ic[2] / TOUCH_ATLAS_H};
+            float uv[4] = {(float)ic[0] / TOUCH_ATLAS_W, (float)ic[1] / TOUCH_ATLAS_H, (float)(ic[0] + ic[2]) / TOUCH_ATLAS_W,
+                            (float)(ic[1] + ic[3]) / TOUCH_ATLAS_H};  /* x, y, w, h: rows */
             float fade[4] = {ts[i].alpha, ts[i].alpha, ts[i].alpha, ts[i].alpha};
             quad(Q_TEX_OVER, TGT_SWAP, 15, g_icons.view, g_samp_lin, W, H, px, uv, fade, NULL);
             continue;
         }
         float col[4] = {ts[i].tint[0], ts[i].tint[1], ts[i].tint[2], ts[i].alpha};
         float shape[4] = {(float)ts[i].kind, (float)ts[i].icon, (float)ts[i].pressed, 1.0f};
-        quad(Q_TOUCH, TGT_SWAP, 15, NULL, NULL, W, H, px, NULL, col, shape);
+        quad(Q_TOUCH, TGT_SWAP, 15, VK_NULL_HANDLE, VK_NULL_HANDLE, W, H, px, NULL, col, shape);
     }
-    p_end_rendering(g_cmd);
+#endif
+    rendering_end();
 }
 
 /* ---------------------------------------------------------------- screenshots (SR_SCREENSHOT / SR_SHOTS / the menu) */
@@ -1400,14 +2943,14 @@ static int shot_thread(void* arg) {
     snprintf(path, sizeof path, "shot_%u.bmp", sh->frame);
     FILE* f = fopen(path, "wb");
     if (f) {
-        uint32_t row = sh->w * 3, size = 54 + row * sh->h;
+        uint32_t row = (sh->w * 3 + 3) & ~3u, size = 54 + row * sh->h;  /* BMP rows are padded to 4 bytes */
         uint8_t hd[54] = {'B', 'M'};
         memcpy(hd + 2, &size, 4);
         hd[10] = 54; hd[14] = 40;
         int32_t w = (int32_t)sh->w, hh = (int32_t)sh->h;
         memcpy(hd + 18, &w, 4); memcpy(hd + 22, &hh, 4);
         hd[26] = 1; hd[28] = 24;
-        uint8_t* img = malloc((size_t)size);
+        uint8_t* img = calloc(1, (size_t)size);
         memcpy(img, hd, 54);
         for (int y = (int)sh->h - 1, oy = 0; y >= 0; y--, oy++) {
             const uint8_t* s = sh->px + (size_t)y * sh->w * 4;
@@ -1432,8 +2975,10 @@ static int shot_thread(void* arg) {
 static void slot_reclaim(unsigned slot) {
     if (g_fenced[slot]) {
         uint64_t t0 = platform_now_ns();
+        VK_STEP("vkWaitForFences (frame slot)", slot);
         VkResult wr = vkWaitForFences(g_dev, 1, &g_fence[slot], VK_TRUE, UINT64_MAX);
         g_fr_wait_ns += platform_now_ns() - t0;
+        tl_mark('W', slot, (uint32_t)((platform_now_ns() - t0) / 1000), wr == VK_SUCCESS);
         if (wr != VK_SUCCESS) {
             vk_ok(wr, "vkWaitForFences");
             g_ts_written[slot] = 0;
@@ -1463,7 +3008,9 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
     uint32_t x = c->copy[0], y = c->copy[1], w = c->copy[2], h = c->copy[3];
     efb_end();
     if (c->copy[4]) {
-        present_picture(c);
+        int limit = gx_online_picture_limit(0);
+        g_render_counts_fps = limit != 0;
+        if (gx_take_display_copy(limit)) present_picture(c);
     } else if ((int)c->copy[8] >= 0) {
         VkImg* t = tex_prepare((int)c->copy[8]);
         if (t && t->live) {
@@ -1478,8 +3025,8 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
                 to_layout(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 target_begin(t->view, t->w, t->h, 0);
                 float px[4] = {0, 0, (float)t->w, (float)t->h}, one[4] = {0, 0, 0, 1};
-                quad(Q_FILL, TGT_TEX, VK_COLOR_COMPONENT_A_BIT, NULL, NULL, (float)t->w, (float)t->h, px, NULL, one, NULL);
-                p_end_rendering(g_cmd);
+                quad(Q_FILL, TGT_TEX, VK_COLOR_COMPONENT_A_BIT, VK_NULL_HANDLE, VK_NULL_HANDLE, (float)t->w, (float)t->h, px, NULL, one, NULL);
+                rendering_end();
             }
             to_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             g_tex_valid = 0;
@@ -1492,14 +3039,14 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
         VkColorComponentFlags mask = ((cm >> 3) & 1 ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT) : 0) |
                                      ((cm >> 4) & 1 ? VK_COLOR_COMPONENT_A_BIT : 0);
         VkClearRect rect = {{{(int32_t)XSC(x), (int32_t)SC(y)}, {XSC(x + w) - XSC(x), SC(h)}}, 0, 1};
-        if (mask == 15) {
+        if (mask == 15 && !g_quad_clear) {
             VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {{{col[0], col[1], col[2], col[3]}}}};
             vkCmdClearAttachments(g_cmd, 1, &ca, 1, &rect);
         } else if (mask) {  /* only some channels: a quad with that write mask */
             VkPipeline p = quad_pipe(Q_FILL, TGT_EFB, mask);
             (void)p;
             float px[4] = {(float)XSC(x), (float)SC(y), (float)XSC(x + w), (float)(SC(y) + SC(h))};
-            quad(Q_FILL, TGT_EFB, mask, NULL, NULL, EFB_W, EFB_H, px, NULL, col, NULL);
+            quad(Q_FILL, TGT_EFB, mask, VK_NULL_HANDLE, VK_NULL_HANDLE, EFB_W, EFB_H, px, NULL, col, NULL);
         }
         if ((u->bp[0x40] >> 4) & 1) {
             VkClearAttachment da = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {.depthStencil = {(float)c->copy[7] / 16777215.0f, 0}}};
@@ -1537,6 +3084,7 @@ static int fake_lost_due(void) {
 
 static void img_destroy(VkImg* t) {  /* an image outside the pool, or (pool gone) one inside it */
     if (!t->live) return;
+    legacy_forget_view(t->view);
     vkDestroyImageView(g_dev, t->view, NULL);
     vkDestroyImage(g_dev, t->img, NULL);
     if (t->mem) vkFreeMemory(g_dev, t->mem, NULL);
@@ -1550,6 +3098,7 @@ static void device_teardown(void) {
         if (g_pipes[i].p) vkDestroyPipeline(g_dev, g_pipes[i].p, NULL);
     if (g_pipes) memset(g_pipes, 0, g_pipes_cap * sizeof *g_pipes);
     g_pipes_total = 0;
+    legacy_teardown();
     for (int i = 0; i < g_tex_cap; i++) img_destroy(&g_tex[i]);
     for (int s = 0; s < 2; s++) {  /* textures waiting for their slot's fence: nothing on the GPU any more */
         for (uint32_t i = 0; i < g_nretired[s]; i++) gx_texture_free(g_retired[s][i]);
@@ -1560,6 +3109,7 @@ static void device_teardown(void) {
     img_destroy(&g_ov);
     img_destroy(&g_dummy);
     img_destroy(&g_icons);
+    post_teardown();
     vkFreeMemory(g_dev, g_pool_mem, NULL);
     g_pool_mem = VK_NULL_HANDLE;
     swap_destroy();
@@ -1595,9 +3145,14 @@ static void device_teardown(void) {
     vkDestroyDescriptorSetLayout(g_dev, g_dsl_one, NULL);
     for (int i = 0; i < GX_SPEC_COUNT; i++)
         if (g_spec_sm[i]) vkDestroyShaderModule(g_dev, g_spec_sm[i], NULL);
+    for (int i = 0; i < GX_SPEC_COUNT; i++)
+        if (g_spec_alpha_sm[i]) vkDestroyShaderModule(g_dev, g_spec_alpha_sm[i], NULL);
     memset(g_spec_sm, 0, sizeof g_spec_sm);
-    VkShaderModule sm[7] = {g_sm_vs, g_sm_fs, g_sm_fs_ind, g_sm_qvs, g_sm_tex, g_sm_fill, g_sm_touch};
-    for (int i = 0; i < 7; i++) vkDestroyShaderModule(g_dev, sm[i], NULL);
+    memset(g_spec_alpha_sm, 0, sizeof g_spec_alpha_sm);
+    VkShaderModule sm[14] = {g_sm_vs, g_sm_fs, g_sm_fs_ind, g_sm_qvs, g_sm_tex, g_sm_fill, g_sm_touch,
+                             g_sm_bright, g_sm_blur, g_sm_grade, g_sm_easu, g_sm_rcas, g_sm_fs_alpha, g_sm_fs_ind_alpha};
+    for (int i = 0; i < 14; i++) vkDestroyShaderModule(g_dev, sm[i], NULL);
+    g_sm_fs_alpha = g_sm_fs_ind_alpha = VK_NULL_HANDLE;
     vkDestroyDevice(g_dev, NULL);
     g_dev = VK_NULL_HANDLE;
     /* per-frame state that pointed at the old objects */
@@ -1609,6 +3164,10 @@ static void device_teardown(void) {
     g_swap_bad = 0;
     g_shot_pending = 0;
     g_ov_version = ~0u;
+    {   /* a new overlay texture holds undefined pixels: the first upload writes all of it */
+        const int full[4] = {0, 0, OVERLAY_W, OVERLAY_H};
+        memcpy(g_ov_tex_box, full, sizeof g_ov_tex_box);
+    }
     g_in_efb = 0;
     g_bound = VK_NULL_HANDLE;
     g_dyn_valid = 0;
@@ -1629,21 +3188,14 @@ static void device_recover(void) {
     nlost++;
     rt_log("[vk] device lost after frame %u: rebuilding the renderer", g_frames_done);
     keys_save();
-    while (g_pw_running) {
-        struct timespec ts = {0, 2000000};
-        thrd_sleep(&ts, NULL);
-    }
-    pipe_drain();
+    prewarm_stop();
     device_teardown();
     g_lost = 0;
     device_setup();
     uint64_t t_dev = platform_now_ns();
     if (g_nkeys) {  /* the pipelines this run used, before the game goes on (the "short pause") */
-        g_pw_nkeys = g_nkeys;
-        g_pw_keys = malloc(g_nkeys * sizeof *g_pw_keys);
-        memcpy(g_pw_keys, g_keys, g_nkeys * sizeof *g_pw_keys);
-        g_pw_running = 1;
-        rt_thread_start(prewarm_thread, NULL);
+        prewarm_list();
+        prewarm_launch();
         while (g_pw_running && platform_now_ns() - t_dev < 5000000000ull) {
             pump();
             pipe_drain();
@@ -1656,20 +3208,30 @@ static void device_recover(void) {
            (platform_now_ns() - t_dev) / 1e6, g_pw_running ? " (prewarm still running)" : "");
 }
 
+#ifdef __SWITCH2__
+#include "platform/switch2/frame_interpolation.h"
+#endif
+
 static void execute(GxFrame* f) {
     uint64_t t_start = platform_now_ns();
     g_fr_pipe_ns = g_fr_wait_ns = g_fr_img_ns = g_fr_acq_ns = 0;
     g_fr_pipe_n = g_fr_img_n = 0;
+    g_skip_sum += g_fr_skip;
+    g_fr_skip = 0;
     if (g_lost) device_recover();
     pipe_drain();
     slot_reclaim(g_slot);
     if (g_lost) device_recover();  /* found by the fence wait */
-    g_s = settings_internal_scale();
+    g_s = vk_scale();
+    if (g_s > g_s_cap) g_s = g_s_cap;
     settings_set_window_aspect((float)g_ext.width / (float)g_ext.height);  /* the fit mode: the screen's */
-    g_k = f->wide_k > 1.0f ? (f->wide_k < WIDE_K_MAX ? f->wide_k : WIDE_K_MAX) : 1.0f;
+    g_k = f->wide_k > 1.0f ? (f->wide_k < g_k_cap ? f->wide_k : g_k_cap) : 1.0f;
     g_cmd = g_cb[g_slot];
     vkResetCommandBuffer(g_cmd, 0);
-    if (!g_push_desc) vkResetDescriptorPool(g_dev, g_dpool_frame[g_slot], 0);
+    if (!g_push_desc) {
+        vkResetDescriptorPool(g_dev, g_dpool_frame[g_slot], 0);
+        setc_clear();
+    }
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VKC(vkBeginCommandBuffer(g_cmd, &bi));
     if (g_qpool) {
@@ -1678,28 +3240,33 @@ static void execute(GxFrame* f) {
     }
     g_passes = 0;
     g_stage_off = 0;
+    sky_frame(f);
     g_in_efb = 0;
     g_tex_valid = 0;
     g_swap_idx = -1;
     uint8_t* cpu = g_smap[g_slot];
 
     /* vertices, then the index lists (draws past what fits are dropped) */
-    uint32_t vbytes = f->nverts * (uint32_t)sizeof(GxVertex);
-    if (vbytes > SLOT_VTX / 2) {
-        rt_log("[vk] frame has %u vertices, more than the buffer holds; truncated", f->nverts);
-        vbytes = SLOT_VTX / 2 / sizeof(GxVertex) * sizeof(GxVertex);
-    }
+    const uint32_t npoints = gx_points_fit(f, SLOT_VTX);
+    uint32_t vbytes = npoints * (uint32_t)sizeof(GxVertex);
     memcpy(cpu + OFF_VTX, f->verts, vbytes);
+#ifdef __SWITCH2__
+    if (g_ip_on && g_ip_a) ip_verts((GxVertex*)(cpu + OFF_VTX), vbytes / (uint32_t)sizeof(GxVertex));
+#endif
     uint32_t ioff = (OFF_VTX + vbytes + 255) & ~255u;
     uint32_t icap = (SLOT_VTX - ioff) / 4, ncopy = f->nidx < icap ? f->nidx : icap;
     memcpy(cpu + ioff, f->idx, (size_t)ncopy * 4);
     /* XF memory images, one per chunk table (as render_deko.c) */
     uint32_t nximg = f->nxtabs < SLOT_XFI / XF_IMAGE_BYTES ? f->nxtabs : SLOT_XFI / XF_IMAGE_BYTES;
+    const uint32_t* chunks = f->xchunks;
+#ifdef __SWITCH2__
+    if (g_ip_on) chunks = ip_chunks(f);
+#endif
     for (uint32_t t = 0; t < nximg; t++) {
         uint8_t* dst = cpu + OFF_XFI + (size_t)t * XF_IMAGE_BYTES;
         for (int k = 0; k < XF_IMAGE_CHUNKS; k++) {
             uint32_t pc = f->xtabs[t].xtab[k_xf_image_chunks[k]];
-            if (pc < f->nxchunks) memcpy(dst + k * GX_XFM_CHUNK * 4, f->xchunks + (size_t)pc * GX_XFM_CHUNK, GX_XFM_CHUNK * 4);
+            if (pc < f->nxchunks) memcpy(dst + k * GX_XFM_CHUNK * 4, chunks + (size_t)pc * GX_XFM_CHUNK, GX_XFM_CHUNK * 4);
             else memset(dst + k * GX_XFM_CHUNK * 4, 0, GX_XFM_CHUNK * 4);
         }
     }
@@ -1710,6 +3277,10 @@ static void execute(GxFrame* f) {
     int ubo_ok = f->nunis * ustride <= SLOT_UBO;
     if (ubo_ok)
         for (uint32_t i = 0; i < f->nunis; i++) memcpy(cpu + OFF_UBO + i * ustride, &f->unis[i], sizeof(GxUniforms));
+
+#ifdef __SWITCH2__
+    if (ubo_ok && g_ip_on) ip_states(cpu + OFF_UBO, ustride);
+#endif
 
     /* textures this frame uses, before any rendering */
     for (uint32_t i = 0; i < f->ncmds; i++)
@@ -1725,7 +3296,39 @@ static void execute(GxFrame* f) {
     int sets_bound = 0;
     unsigned draws = 0;
     g_fr_binds = 0;
+    /* bloom / grading (post_process): after the last 3D draw before each picture (XFB copy), as render_gl.c */
+    static uint32_t* post_at;
+    static uint32_t* post_u;  /* the last 3D draw's state (the sky's camera) */
+    static uint32_t post_cap;
+    uint32_t npost = 0, ipost = 0;
+    if ((post_wanted() || g_sky_state == 3) && ubo_ok) {
+        int64_t last3d = -1;
+        uint32_t ureg = ~0u, last3d_u = 0;
+        for (uint32_t i = 0; i < f->ncmds; i++) {
+            const GxCmd* c = &f->cmds[i];
+            if (c->type == GXC_STATE) ureg = c->a;
+            else if (c->type == GXC_DRAW && ureg < f->nunis && f->unis[ureg].xfr[0x26] == 0) last3d = i, last3d_u = ureg;
+            else if (c->type == GXC_COPY && c->copy[4]) {
+                if (last3d >= 0) {
+                    if (npost == post_cap) {
+                        post_cap = post_cap ? post_cap * 2 : 8;
+                        post_at = realloc(post_at, post_cap * sizeof *post_at);
+                        post_u = realloc(post_u, post_cap * sizeof *post_u);
+                    }
+                    post_u[npost] = last3d_u;
+                    post_at[npost++] = (uint32_t)last3d;
+                }
+                last3d = -1;
+            }
+        }
+    }
     for (uint32_t i = 0; i < f->ncmds; i++) {
+        if (ipost < npost && i > post_at[ipost]) {
+            sky_draw(f, &f->unis[post_u[ipost]]);
+            ipost++;
+            post_process(f->in_race);
+            sets_bound = 0;
+        }
         const GxCmd* c = &f->cmds[i];
         switch (c->type) {
         case GXC_STATE:
@@ -1745,7 +3348,7 @@ static void execute(GxFrame* f) {
             }
             break;
         case GXC_DRAW: {
-            if (!cur || c->a + c->b > ncopy || vbytes < f->nverts * (uint32_t)sizeof(GxVertex)) break;
+            if (!cur || c->a + c->b > ncopy || !gx_draw_fits(f, c, npoints)) break;
             int fresh = !g_in_efb;
             efb_begin();
             if (fresh) {
@@ -1757,24 +3360,78 @@ static void execute(GxFrame* f) {
             }
             uint64_t key = state_key(cur, c->prim) | cur_spec;
             if (!g_bound || key != g_cur_key) {
-                VkPipeline p = gx_pipe(key);
+                VkPipeline p = g_async_pipes ? gx_pipe_async(key) : gx_pipe(key);
+                if (!p) {  /* being built in the background: this draw is left out (PowerVR, #45) */
+                    g_fr_skip++;
+                    draws++;
+                    break;
+                }
                 if (p != g_bound && !(g_bound && g_one_pipe)) {  /* SR_VK_ONEPIPE (test) */
                     g_fr_binds++;
+                    VK_STEP("draw: vkCmdBindPipeline (key)", key);
                     vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
                     g_bound = p;
+                    if (g_redyn) g_dyn_valid = 0;  /* apply_dynamic below sends both again */
                 }
                 g_cur_key = key;
             }
             if (!sets_bound) {
+                VK_STEP("draw: vkCmdBindDescriptorSets uniforms (frame slot)", g_slot);
                 vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_gx, 0, 1, &g_ubo_set[g_slot], 2, dyn);
+                g_cnt[0]++;
                 sets_bound = 1;
             }
+            VK_STEP("draw: viewport + scissor (draw number)", draws);
             apply_dynamic(cur);
             bind_textures(c, cur);
-            if (draws >= g_draw_lo && draws < g_draw_hi) vkCmdDrawIndexed(g_cmd, c->b, 1, c->a, 0, 0);
-            draws++;
+            /* the game draws one strip or fan at a time; the ones that follow with the same state and textures
+             * go out as one draw (their indices follow each other in the frame's index buffer) */
+            uint32_t first = c->a, count = c->b, merged = 0;
+            if (g_merge) {
+                uint32_t stop = ipost < npost ? post_at[ipost] : ~0u;  /* post_process comes after that command */
+                while (i + 1 < f->ncmds && i + 1 <= stop) {
+                    const GxCmd* n = &f->cmds[i + 1];
+                    if (n->type == GXC_STATE && n->a == cur_regs && n->b == cur_xtab) { i++; continue; }
+                    if (n->type != GXC_DRAW || n->prim != c->prim || n->a != first + count || n->a + n->b > ncopy ||
+                        memcmp(n->tex, c->tex, sizeof c->tex))
+                        break;
+                    count += n->b;
+                    merged++;
+                    i++;
+                }
+                g_fr_merged += merged;
+            }
+            if (draws >= g_draw_lo && draws < g_draw_hi) {
+                VK_STEP("draw: vkCmdDrawIndexed (draw number)", draws);
+                static int tiny_draw = -1;  /* SR_VK_TINYDRAW=1 (GPU cost test): one triangle per draw, so only per-draw work remains */
+                if (tiny_draw < 0) tiny_draw = getenv("SR_VK_TINYDRAW") != NULL;
+                vkCmdDrawIndexed(g_cmd, tiny_draw && count > 3 ? 3 : count, 1, first, 0, 0);
+                if (key & CONST_ALPHA_FLAG) {
+                    /* Blend colour with TEV alpha, then store BP42's alpha separately:
+                     * preserve the floor-opacity fix without dual-source blend hardware. */
+                    g_cnt[4]++;
+                    VkPipeline ap = g_async_pipes ? gx_pipe_async(key | ALPHA_PASS_FLAG) : gx_pipe(key | ALPHA_PASS_FLAG);
+                    if (ap) {
+                    VK_STEP("draw: alpha pass vkCmdBindPipeline (key)", key | ALPHA_PASS_FLAG);
+                    vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ap);
+                    if (g_redyn) {
+                        vkCmdSetViewport(g_cmd, 0, 1, &g_cur_vp);
+                        vkCmdSetScissor(g_cmd, 0, 1, &g_cur_sc);
+                    }
+                    g_fr_binds++;
+                    vkCmdDrawIndexed(g_cmd, count, 1, first, 0, 0);
+                    g_bound = VK_NULL_HANDLE;
+                    } else
+                        g_fr_skip++;
+                }
+            }
+            draws += 1 + merged;
             break;
         }
+        case GXC_PRESENT:  /* the end of every frame; a picture only for the pre-boot Online screen (copy[4]). The */
+            /* others have no copy target: as an EFB copy they wrote into texture 0 each frame (#42) */
+            if (c->copy[4]) efb_copy(c, NULL);
+            break;
         case GXC_COPY:
             if (cur) {
                 efb_copy(c, cur);
@@ -1815,6 +3472,9 @@ static void execute(GxFrame* f) {
     int presenting = g_swap_idx >= 0;
     if (presenting) {
         g_presented++;
+#if PICTEST_UI
+        if (g_presented == 900) remove(PTEST_FILE);
+#endif
         g_menu_shot |= overlay_take_screenshot_request();  /* before the overlay: the next frame, menu closed */
         draw_overlay_and_touch();
         shot_request();
@@ -1824,6 +3484,7 @@ static void execute(GxFrame* f) {
         vkCmdWriteTimestamp(g_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qpool, g_slot * 2 + 1);
         g_ts_written[g_slot] = 1;
     }
+    VK_STEP("vkEndCommandBuffer + vkQueueSubmit (frame slot)", g_slot);
     int ended = vk_ok(vkEndCommandBuffer(g_cmd), "vkEndCommandBuffer");
     uint64_t t_sub = platform_now_ns();
     VkPipelineStageFlags wst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -1832,15 +3493,24 @@ static void execute(GxFrame* f) {
     if (ended && vk_ok(vkQueueSubmit(g_q, 1, &si, g_fence[g_slot]), "vkQueueSubmit")) g_fenced[g_slot] = 1;
     else presenting = 0;  /* lost: the frame is dropped */
     uint64_t t_pres = platform_now_ns();
+    tl_mark('S', g_frames_done, (uint32_t)((t_pres - t_sub) / 1000), g_fr_binds);
     if (presenting) {
         uint32_t idx = (uint32_t)g_swap_idx;
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &g_sdone[idx], 1, &g_swap, &idx, NULL};
+        VK_STEP("vkQueuePresentKHR (frame slot)", g_slot);
         VkResult r = vkQueuePresentKHR(g_q, &pi);
+        VK_STEP("after vkQueuePresentKHR", 0);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) g_swap_bad = 1;
         if (r == VK_ERROR_DEVICE_LOST) vk_ok(r, "vkQueuePresentKHR");
         g_slayout[idx] = VK_IMAGE_LAYOUT_UNDEFINED;  /* contents not kept between frames */
         g_swap_idx = -1;
     }
+#ifdef __SWITCH2__
+    uint64_t native_present_end = platform_now_ns();
+#endif
+    safe_trial_frame(f->in_race, draws);
+    g_merged_total += g_fr_merged;
+    g_fr_merged = 0;
     if (fake_lost_due()) vk_ok(VK_ERROR_DEVICE_LOST, "SR_VK_FAKELOST");  /* test: everything below as after a real loss */
     if (g_shot_pending && (g_lost || !g_fenced[g_slot] ||
                            vkWaitForFences(g_dev, 1, &g_fence[g_slot], VK_TRUE, UINT64_MAX) != VK_SUCCESS))
@@ -1856,11 +3526,23 @@ static void execute(GxFrame* f) {
         g_shot_pending = 0;
         rt_thread_start(shot_thread, sh);
     }
+#ifndef __SWITCH2__
     g_retired[g_slot] = realloc(g_retired[g_slot], (f->nretired ? f->nretired : 1) * sizeof(int));
     memcpy(g_retired[g_slot], f->retired, f->nretired * sizeof(int));
     g_nretired[g_slot] = f->nretired;
+#endif
     g_slot ^= 1;
+#ifdef __SWITCH2__
+    uint64_t native_cache_start = platform_now_ns();
+#endif
     pcache_save(0);
+#ifdef __SWITCH2__
+    uint64_t native_cache_end = platform_now_ns();
+    if (native_cache_end - t_start > 50000000ULL)
+        rt_log("[vk2] frame=%u pipelines=%u pipeline_ms=%.2f present_call_ms=%.2f post_present_ms=%.2f cache_save_ms=%.2f",
+               g_frames_done, g_fr_pipe_n, g_fr_pipe_ns / 1e6, (native_present_end - t_pres) / 1e6,
+               (native_cache_start - native_present_end) / 1e6, (native_cache_end - native_cache_start) / 1e6);
+#endif
     uint64_t t_end = platform_now_ns(), busy = t_end - t_start;
     g_ph_in += t_rec - t_start;
     g_ph_rec += t_sub - t_rec - g_fr_acq_ns;
@@ -1888,6 +3570,18 @@ static void execute(GxFrame* f) {
         if (g_gpu_frames)
             rt_log("[vk]   GPU %.2f ms/frame (max %.2f), %.1f EFB passes/frame", g_gpu_ns_sum / g_gpu_frames / 1e6, g_gpu_ns_max / 1e6,
                    g_passes_sum / 300.0);
+        rt_log("[vk]   per frame: uniform rebinds %u, texture changes %u, viewports %u, scissors %u, alpha passes %u, "
+               "draws merged into the one before %u", g_cnt[0] / 300, g_cnt[1] / 300, g_cnt[2] / 300, g_cnt[3] / 300,
+               g_cnt[4] / 300, g_merged_total / 300);
+        if (g_async_pipes) {
+            rt_log("[vk]   draws left out while their pipeline was built: %u in 300 frames", g_skip_sum);
+            g_skip_sum = 0;
+        }
+        g_merged_total = 0;
+        if (!g_push_desc)
+            rt_log("[vk]   per frame: texture descriptor sets made %u, found again %u", g_fr_set_new / 300, g_fr_set_hit / 300);
+        g_fr_set_new = g_fr_set_hit = 0;
+        memset(g_cnt, 0, sizeof g_cnt);
         g_gpu_ns_sum = g_gpu_ns_max = 0;
         g_gpu_frames = g_passes_sum = 0;
         g_busy_ns = 0;
@@ -1901,17 +3595,32 @@ static void execute(GxFrame* f) {
 /* ---------------------------------------------------------------- frame queue, events, thread */
 static mtx_t g_lock;
 static cnd_t g_cv;
-static GxFrame g_frames[2];
-static GxFrame* g_free[2];
+#ifdef __SWITCH2__
+#define CPU_FRAMES 4
+#else
+#define CPU_FRAMES 2
+#endif
+static GxFrame g_frames[CPU_FRAMES];
+static GxFrame* g_free[CPU_FRAMES];
 static int g_nfree;
 static GxFrame* g_pending;
 static volatile int g_quit;
+static int g_stopping;  /* protected by g_lock; producers park before GPU/SDL teardown */
 
-void render_dump(void) {}
+void render_dump(void) {
+#ifdef __SWITCH2__
+    /* Try only: dumping must not wait on a lock implicated in the stall. */
+    if (mtx_trylock(&g_lock) == thrd_success) {
+        rt_log("[stall2-render] pending=%p free=%d quit=%d done=%u presented=%u slot=%u lost=%d swap_bad=%d",
+               (void*)g_pending, g_nfree, g_quit, g_frames_done, g_presented, g_slot, g_lost, g_swap_bad);
+        mtx_unlock(&g_lock);
+    } else rt_log("[stall2-render] frame queue lock busy");
+#endif
+}
 
 GxFrame* render_take_free_frame(void) {
     mtx_lock(&g_lock);
-    while (!g_nfree) cnd_wait(&g_cv, &g_lock);
+    while (!g_nfree || g_stopping) cnd_wait(&g_cv, &g_lock);
     GxFrame* f = g_free[--g_nfree];
     mtx_unlock(&g_lock);
     return f;
@@ -1919,7 +3628,7 @@ GxFrame* render_take_free_frame(void) {
 
 void render_submit(GxFrame* f) {
     mtx_lock(&g_lock);
-    while (g_pending) cnd_wait(&g_cv, &g_lock);
+    while (g_pending || g_stopping) cnd_wait(&g_cv, &g_lock);
     g_pending = f;
     cnd_broadcast(&g_cv);
     mtx_unlock(&g_lock);
@@ -1927,16 +3636,107 @@ void render_submit(GxFrame* f) {
 
 int render_poll_quit(void) { return g_quit; }
 
+static void shutdown_note(const char* phase) {
+    rt_log("[shutdown] %s", phase);
+    fflush(stderr);  /* keep the last completed phase if a driver hangs or faults */
+}
+
+/* The render thread owns Vulkan object lifetimes and the SDL window. Stop its producers before
+ * releasing anything; guest workers remain parked through the application save/network handlers.
+ * Never return SDL_main while detached guest threads still execute libmain. */
+#ifndef __SWITCH2__  /* Switch 2 shuts down at the end of render_thread */
+static void renderer_shutdown(void) {
+    mtx_lock(&g_lock);
+    if (g_stopping) { mtx_unlock(&g_lock); return; }
+    g_stopping = 1;
+    cnd_broadcast(&g_cv);
+    mtx_unlock(&g_lock);
+    shutdown_note("frame producers parked");
+    prewarm_stop();
+    shutdown_note("pipeline compiler joined");
+    overlay_shutdown();
+    shutdown_note("overlay helper joined");
+    platform_audio_shutdown();
+    shutdown_note("audio output closed");
+    if (g_dev) {
+        pcache_save(1);
+        shutdown_note("pipeline cache saved; waiting for GPU and destroying device objects");
+        device_teardown();  /* GPU idle, then framebuffers before views, then device */
+    }
+    shutdown_note("Vulkan device destroyed");
+    if (g_surf) vkDestroySurfaceKHR(g_inst, g_surf, NULL);
+    g_surf = VK_NULL_HANDLE;
+    if (g_inst) vkDestroyInstance(g_inst, NULL);
+    g_inst = VK_NULL_HANDLE;
+    shutdown_note("Vulkan surface and instance destroyed");
+#ifndef SR_PS5
+    if (g_win) SDL_DestroyWindow(g_win);
+    g_win = NULL;
+    SDL_Quit();
+#endif
+    shutdown_note("SDL stopped; shutdown complete");
+}
+#endif
+
+#ifdef SR_IOS
+/* iOS refuses GPU work from an app in the background: MoltenVK then reports a lost device, and rebuilding it
+ * in the background crashed (vkCreateDevice -> ~MVKDevice). Android's SDL blocks the event pump while the app is
+ * paused; on iOS we do it here: finish the GPU work, then wait (main thread, UIKit keeps running) until the app
+ * is active again. The game thread stops by itself when no frame slot comes free. */
+static void ios_wait_in_background(int w, int h) {
+    rt_host_pause(1);  /* the game itself stops too (it ran on unseen, with sound, under Control Center) */
+    platform_audio_pause(1);
+    if (g_dev) vkDeviceWaitIdle(g_dev);
+    rt_log("[ios] paused (in the background)");
+    SDL_Event e;
+    for (;;) {
+        if (!SDL_WaitEventTimeout(&e, 250)) continue;
+        touch_event(&e, w, h);  /* fingers lifted meanwhile */
+        if (e.type == SDL_QUIT || e.type == SDL_APP_TERMINATING) { g_quit = 1; break; }
+        if (e.type == SDL_APP_DIDENTERFOREGROUND) break;
+    }
+    rt_log("[ios] active again");
+    g_swap_bad = 1;
+    platform_audio_pause(0);
+    rt_host_pause(0);
+}
+#endif
+
 static void pump(void) {
+#ifdef __SWITCH2__
+    uint64_t pump_t0 = platform_now_ns();
+    if (!appletMainLoop()) g_quit = 1;
+    uint64_t applet_end = platform_now_ns();
+    int w = 0, h = 0;
+    drawable_size(&w, &h);
+    if (g_ext.width && ((uint32_t)w != g_ext.width || (uint32_t)h != g_ext.height)) g_swap_bad = 1;
+    uint64_t input_start = platform_now_ns();
+    input_pump();
+    uint64_t input_end = platform_now_ns();
+    if (input_end - pump_t0 > 50000000ULL)
+        rt_log("[pump2] ns=%llu applet_ms=%.2f drawable_ms=%.2f input_ms=%.2f",
+               (unsigned long long)input_end, (applet_end-pump_t0)/1e6,
+               (input_start-applet_end)/1e6, (input_end-input_start)/1e6);
+    const char* limit = getenv("SR_SWITCH2_FRAMES");
+    if (limit && (unsigned)strtoul(limit, NULL, 10) > 0 && g_frames_done >= (unsigned)strtoul(limit, NULL, 10)) g_quit = 1;
+    if (overlay_take_quit_request()) g_quit = 1;
+    if (platform_now_ns()-pump_t0 > 50000000ULL)
+        rt_log("[vk2-loop] input/event pump %.2f ms", (platform_now_ns()-pump_t0)/1e6);
+#elif defined(SR_PS5)
+    input_pump();  /* the DualSense and the menu (ps5/src/input_ps5.c); the system closes a title itself */
+#else
     SDL_Event e;
     int w = (int)g_ext.width, h = (int)g_ext.height;
-    if (!w) SDL_Vulkan_GetDrawableSize(g_win, &w, &h);
+    if (!w) drawable_size(&w, &h);
     while (SDL_PollEvent(&e)) {
         switch (e.type) {
         case SDL_QUIT: g_quit = 1; break;
         case SDL_APP_WILLENTERBACKGROUND:
             rt_log("[android] going to the background");
             if (g_dev) pcache_save(1);
+#ifdef SR_IOS
+            ios_wait_in_background(w, h);
+#endif
             break;
         case SDL_APP_DIDENTERFOREGROUND:
             rt_log("[android] back in the foreground");
@@ -1946,7 +3746,12 @@ static void pump(void) {
         case SDL_WINDOWEVENT:
             if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) g_swap_bad = 1;
             break;
+        case SDL_TEXTINPUT: overlay_text(e.text.text); break;
+        case SDL_KEYUP:
+            overlay_edit_key(e.key.keysym.scancode == SDL_SCANCODE_BACKSPACE, e.key.keysym.scancode == SDL_SCANCODE_RETURN, 0);
+            break;
         case SDL_KEYDOWN:
+            overlay_edit_key(e.key.keysym.scancode == SDL_SCANCODE_BACKSPACE, e.key.keysym.scancode == SDL_SCANCODE_RETURN, 1);
             /* the phone's Back (button or gesture): the settings menu instead of leaving the game */
             if (e.key.keysym.scancode == SDL_SCANCODE_AC_BACK && !e.key.repeat) overlay_menu_toggle();
             break;
@@ -1955,25 +3760,59 @@ static void pump(void) {
         touch_event(&e, w, h);
     }
     input_pump();
+#endif
 }
+
+#ifdef SR_IOS
+void ios_attach_window(SDL_Window* win);
+#endif
+
+#ifdef __SWITCH2__
+#include "platform/switch2/render_rate.h"
+#endif
 
 static int render_thread(void* arg) {
     (void)arg;
     rt_thread_pin(1);
+#ifdef __SWITCH2__
+    switch2_checkpoint("BEGIN_NATIVE_VULKAN_RENDERER");
+#elif defined(SR_PS5)
+    rt_log("[vk] PS5: RADV, presenting through VK_KHR_display on VideoOut");
+#else
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#ifdef SR_IOS
+    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");  /* edge swipes need a second swipe to leave the game */
+#endif
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) rt_fatal("SDL video: %s", SDL_GetError());
+#ifdef SR_IOS
+    /* full pixel size (e.g. 2622 x 1206 on an iPhone 17 Pro); without the flag the screen image is in points
+     * (874 x 402) and iOS stretches it 3x: jagged touch controls and a soft picture */
+    g_win = SDL_CreateWindow("Sonic Riders", 0, 0, 0, 0, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI);
+#else
     g_win = SDL_CreateWindow("Sonic Riders", 0, 0, 0, 0, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
+#endif
     if (!g_win) rt_fatal("SDL_CreateWindow: %s", SDL_GetError());
+#ifdef SR_IOS
+    ios_attach_window(g_win);  /* platform/ios/ios_scene.m: iOS 27 needs the window on a scene */
+#endif
     SDL_DisableScreenSaver();  /* the screen stays on while the game runs */
+#endif
     vk_setup();
+#ifdef __SWITCH2__
+    switch2_checkpoint("VULKAN_RENDERER_READY; waiting for recompiled-core frames");
+#endif
+#ifdef __SWITCH2__
+    while (!g_quit) ip_round(ip_target());
+    ip_release();
+#else
     for (;;) {
         mtx_lock(&g_lock);
-        while (!g_pending) {
+        while (!g_pending && !g_quit) {
             mtx_unlock(&g_lock);
             pump();
             mtx_lock(&g_lock);
-            if (!g_pending) {
+            if (!g_pending && !g_quit) {
                 struct timespec ts;
                 timespec_get(&ts, TIME_UTC);
                 ts.tv_nsec += 4000000;
@@ -1981,6 +3820,7 @@ static int render_thread(void* arg) {
                 cnd_timedwait(&g_cv, &g_lock, &ts);
             }
         }
+        if (g_quit) { mtx_unlock(&g_lock); break; }
         GxFrame* f = g_pending;
         mtx_unlock(&g_lock);
         pump();
@@ -1991,23 +3831,53 @@ static int render_thread(void* arg) {
         cnd_broadcast(&g_cv);
         mtx_unlock(&g_lock);
         if (overlay_take_quit_request()) g_quit = 1;
-        if (g_quit) {
-            pcache_save(1);
-            rt_log("[android] quit");
-            fflush(stderr);
-            exit(0);
-        }
+        if (g_quit) break;
     }
+    rt_log("[android] quit");
+    renderer_shutdown();
+    fflush(stderr);
+    rt_exit(0);  /* flush our save/netplay handlers; avoid Android-wide finalizers racing RenderThread */
+#endif
+#ifdef __SWITCH2__
+    /* Stop producers and pipeline helpers before destroying their GPU/memory. */
+    switch2_stop_workers();
+    pipe_drain();
+    keys_save();
+    pcache_save(1);
+    switch2_checkpoint("BEGIN_VULKAN_SHUTDOWN");
+    device_teardown();
+    if (g_surf) { vkDestroySurfaceKHR(g_inst, g_surf, NULL); g_surf = VK_NULL_HANDLE; }
+    if (g_inst) { vkDestroyInstance(g_inst, NULL); g_inst = VK_NULL_HANDLE; }
+    switch2_checkpoint("VULKAN_SHUTDOWN_COMPLETE");
+#endif
     return 0;
 }
 
 void render_start(void) {
     mtx_init(&g_lock, mtx_plain);
     cnd_init(&g_cv);
-    g_free[0] = &g_frames[0];
-    g_free[1] = &g_frames[1];
-    g_nfree = 2;
+    for (int i = 0; i < CPU_FRAMES; i++) g_free[i] = &g_frames[i];
+    g_nfree = CPU_FRAMES;
+#if !defined(__SWITCH2__) && !defined(SR_PS5)
     if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) rt_fatal("SDL_Init: %s", SDL_GetError());
+#endif
     input_init();
+#if defined(SR_IOS) || defined(__SWITCH2__)
+    /* iOS: UIKit wants the window and the event pump on the main thread; main() runs render_main_loop()
+     * there after starting the game thread */
+#else
     rt_thread_start(render_thread, NULL);
+#endif
 }
+
+#if defined(SR_IOS) || defined(__SWITCH2__)
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
+void render_main_loop(void) {
+#ifdef __APPLE__
+    pthread_setname_np("render");  /* the [cpu] report */
+#endif
+    render_thread(NULL);
+}
+#endif

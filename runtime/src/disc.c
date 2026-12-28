@@ -1,4 +1,5 @@
 /* Read files straight from the user's GameCube disc image (GCM/ISO, 1,459,978,240 bytes). */
+#include <threads.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,14 +25,25 @@ static int name_eq(const char* a, const char* b, size_t n) {
 
 uint64_t mods_base(void);
 size_t mods_read(uint64_t off, void* dst, size_t n);
+/* The disc image is one FILE: a seek and a read must not be split by another thread's. The game's own reads land on
+ * the DI timer thread (di.c) while the port reads files itself on the game thread (Shadow's skate skeleton and
+ * motions, the Shoes card): unguarded, one of the two got the other's position. Seen on a Switch (2026-12-11):
+ * "[skates] Could not load PD70 skeleton", and Shadow's Shoes then had no custom animations for the session. */
+static mtx_t g_disc_lock;
+static once_flag g_disc_once = ONCE_FLAG_INIT;
+static void disc_lock_init(void) { mtx_init(&g_disc_lock, mtx_plain); }
 size_t disc_read(uint64_t offset, void* dst, size_t n) {
     if (offset >= mods_base()) return mods_read(offset, dst, n);  /* a file from the mods folder */
+    call_once(&g_disc_once, disc_lock_init);
+    mtx_lock(&g_disc_lock);
 #ifdef _WIN32
     _fseeki64(g_disc, (long long)offset, SEEK_SET);
 #else
     fseeko(g_disc, (off_t)offset, SEEK_SET);
 #endif
-    return fread(dst, 1, n, g_disc);
+    size_t got = fread(dst, 1, n, g_disc);
+    mtx_unlock(&g_disc_lock);
+    return got;
 }
 
 int disc_open(const char* path) {
@@ -48,6 +60,7 @@ int disc_open(const char* path) {
     disc_read(fst_off, g_fst, g_fst_size);
     void mods_build_fst(uint8_t** fst, uint32_t* size);
     mods_build_fst(&g_fst, &g_fst_size);  /* the mods folder (mods.c): a virtual disc */
+    { void disc_cache_path(const char*); disc_cache_path(path); }
     rt_log("[disc] %s: %.6s \"%s\", FST %u bytes", path, (const char*)g_header, (const char*)g_header + 0x20, g_fst_size);
     return 1;
 }

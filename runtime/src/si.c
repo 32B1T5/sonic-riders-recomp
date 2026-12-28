@@ -14,17 +14,42 @@
 /* SR_DETCLOCK (online play groundwork): the controllers are read once per game frame (si_det_latch, at
  * the frame end) and every poll in the next frame sees that state, so the game sees the same input
  * on the same frame in every run, whenever its own polls happen */
-static GcPad g_det_latch[4] = {{0, 0x80, 0x80, 0x80, 0x80, 0, 0}, {0, 0x80, 0x80, 0x80, 0x80, 0, 0},
-                               {0, 0x80, 0x80, 0x80, 0x80, 0, 0}, {0, 0x80, 0x80, 0x80, 0x80, 0, 0}};
+/* 0-3: the 4 SI ports; 4-7: logical seats 5-8 (seats.c), which have no SI port */
+#define PAD_NEUTRAL {0, 0x80, 0x80, 0x80, 0x80, 0, 0}
+static GcPad g_det_latch[8] = {PAD_NEUTRAL, PAD_NEUTRAL, PAD_NEUTRAL, PAD_NEUTRAL,
+                               PAD_NEUTRAL, PAD_NEUTRAL, PAD_NEUTRAL, PAD_NEUTRAL};
 void si_det_latch(void) {
     void netplay_latch(GcPad* pads);
+    int seats_extra(void), netplay_extra_seats(void);
+    void seats_frame(void);
+    int seats_camera_frame(void);
     netplay_latch(g_det_latch);  /* live, recorded, replayed or exchanged with another machine (netplay.c) */
+    if (!netplay_extra_seats())  /* SR_SEATS (tests): seats 5-8 from the input script */
+        for (int i = 0; i < seats_extra(); i++) {
+            GcPad p = PAD_NEUTRAL;
+            input_script_apply(4 + i, &p);
+            g_det_latch[4 + i] = p;
+        }
+    { void seats_draw_end(void); seats_draw_end(); }
+    seats_frame();
+    seats_camera_frame();
+}
+void si_extra_pad(int seat, GcPad* p) { *p = g_det_latch[4 + (seat & 3)]; }
+/* the pad a viewport's right-stick look reads (cam_presets.c): the step's latched pad under the deterministic clock
+ * (online, recordings: the same on every machine), else the live pad */
+void si_camera_pad(int ch, GcPad* p) {
+    int ppc_detclock(void);
+    if (ppc_detclock()) *p = g_det_latch[ch & 3];
+    else input_get_pad(ch, p);
 }
 static void get_pad(int ch, GcPad* p) {
     int ppc_detclock(void); int perftest_on(void); void perftest_pad(GcPad* p);
     if (perftest_on()) perftest_pad(p);  /* SR_PERFTEST: no controllers (perftest.c) */
     else if (ppc_detclock()) *p = g_det_latch[ch & 3];
-    else input_get_pad(ch, p);
+    else {
+        input_get_pad(ch, p);
+        auto_spin_pad(ch, p, -1);  /* read live: timed by the video fields */
+    }
 }
 
 static uint32_t g_out[4];        /* SICnOUTBUF: the poll command (0x40 0x03 motor) */
@@ -41,8 +66,16 @@ static uint32_t g_inl_latched[4];
  * live hot-plugging: a gamepad the host finds a moment later would change what the game's controller
  * detection sees from one run to the next (online, the session decides the ports) */
 static int connected(int ch) {
+    int netplay_ports(void);
+    if (netplay_in_session()) return ch < netplay_ports();
     int ppc_detclock(void);
-    if (ppc_detclock()) {
+    /* fixed ports only for online play, recordings, replays and tests (SR_PADS). Time Attack uploads also turn the
+     * fixed clock on for the whole session; there a controller switched on later was never seen, so player 2 could
+     * not join at Player Entry (user, 2026-12-14): plugging in stays live offline */
+    static int fixed_env = -1;
+    if (fixed_env < 0)
+        fixed_env = getenv("SR_PADS") || getenv("SR_RECORD") || getenv("SR_REPLAY") || getenv("SR_NET");
+    if (ppc_detclock() && (fixed_env || netplay_in_session())) {
         static int ports = -1;
         int netplay_ports(void);
         if (ports < 0) {
@@ -107,6 +140,28 @@ static void transfer(void) {
 static void poll_response(int ch, uint32_t* hi, uint32_t* lo) {
     GcPad p;
     get_pad(ch, &p);
+#ifdef __SWITCH2__
+    if (ch == 0) {
+        static unsigned last;
+        static uint64_t reported;
+        uint64_t now = platform_now_ns();
+        if (last != p.buttons || now - reported > 2000000000ULL) {
+            rt_log("[si2] INBUF guest delivery buttons=%04X stick=%u,%u", p.buttons, p.stick_x, p.stick_y);
+            last = p.buttons; reported = now;
+        }
+    }
+#endif
+#ifdef __SWITCH2__
+    if (ch == 0) {
+        static unsigned last_buttons;
+        static uint64_t last_log;
+        uint64_t now = platform_now_ns();
+        if (p.buttons != last_buttons || now - last_log > 2000000000ULL) {
+            rt_log("[si2] guest poll buttons=%04X stick=%u,%u triggers=%u,%u", p.buttons, p.stick_x, p.stick_y, p.trig_l, p.trig_r);
+            last_buttons = p.buttons; last_log = now;
+        }
+    }
+#endif
     uint16_t b = p.buttons | 0x0080;
     *hi = (uint32_t)b << 16 | (uint32_t)p.stick_x << 8 | p.stick_y;
     *lo = (uint32_t)p.c_x << 24 | (uint32_t)p.c_y << 16 | (uint32_t)p.trig_l << 8 | p.trig_r;
@@ -180,3 +235,7 @@ void si_write(uint32_t ea, uint32_t v, int size) {
     default: break;
     }
 }
+
+/* SR_RBTEST (rbtest.c): this device's host-side state, saved and put back */
+#include "rb_io.h"
+size_t si_rb_io(uint8_t* p, int put) { RB_BEGIN; RB_IO(g_out); RB_IO(g_poll); RB_IO(g_comcsr); RB_IO(g_status); RB_IO(g_exilk); RB_IO(g_buf); RB_IO(g_inl_latched); RB_END; }

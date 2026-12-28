@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <switch.h>
 
 #include "runtime.h"
@@ -85,10 +86,52 @@ void platform_set_handheld_gpu(int on) {
     rt_log("[switch] handheld performance configuration -> 0x%08X (%s): rc 0x%X", want, on ? "GPU 384 MHz" : "system default", rc);
 }
 
+void platform_log_clocks(void) {
+    u32 hz[3]={0};
+    Result rc=clkrstInitialize();
+    if (R_SUCCEEDED(rc)) {
+        const PcvModuleId ids[]={PcvModuleId_CpuBus,PcvModuleId_GPU,PcvModuleId_EMC};
+        for (int i=0;i<3;i++) {
+            ClkrstSession s;
+            if (R_SUCCEEDED(clkrstOpenSession(&s,ids[i],3))) {
+                clkrstGetClockRate(&s,&hz[i]);
+                clkrstCloseSession(&s);
+            }
+        }
+        clkrstExit();
+    }
+    rt_log("[hardware] %s, CPU %.1f / GPU %.1f / MEM %.1f MHz (0 = unavailable; clock service rc 0x%X)",
+           appletGetOperationMode()==AppletOperationMode_Console?"docked":"handheld",
+           hz[0]/1000000.0,hz[1]/1000000.0,hz[2]/1000000.0,rc);
+}
+
+/* The installed Online forwarder can be restarted by Horizon as a fresh application.
+ * Under Homebrew Menu or title override, restarting that title would open something
+ * else. Never chain-load an NRO into the living process. */
+int platform_restart_online(void) {
+    u64 program = 0;
+    if (R_FAILED(svcGetInfo(&program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) ||
+        appletGetAppletType() != AppletType_Application) return 0;
+    if (program == 0x010053520D9B0000ull) return R_SUCCEEDED(appletRestartProgram(NULL, 0));
+    if (program != 0x010053520D9A0000ull) return 0;
+    /* Only the regular Riders forwarder needs a one-shot boot request. */
+    FILE* flag=fopen(BASE_DIR "/online.once","wb");
+    if (!flag) return 0;
+    fclose(flag);
+    if (R_SUCCEEDED(appletRestartProgram(NULL,0))) return 1;
+    remove(BASE_DIR "/online.once");
+    return 0;
+}
+
 void platform_init(void) {
     appletHook(&g_hook, applet_hook, NULL);  /* before the render thread runs appletMainLoop */
     mkdir(BASE_DIR, 0777);
     mkdir(BASE_DIR "/saves", 0777);
+    if (remove(BASE_DIR "/online.once")==0) setenv("SR_ONLINE","1",1);
+    /* Files beside the game (the Shoes and Shadow animations, auras, card poses, ...) are opened by their short
+     * name. The working folder is the started program's own folder, so the online app in sonicriders-online/ (or a
+     * forwarder) found none of them: no custom animations, no start stance, a wrong Shadow's Shoes model. */
+    if (chdir(BASE_DIR) != 0) rt_log("[switch] could not enter %s", BASE_DIR);
     /* the previous session's log is kept (a relaunch would otherwise erase it) */
     remove(BASE_DIR "/sonicriders.prev.log");
     rename(BASE_DIR "/sonicriders.log", BASE_DIR "/sonicriders.prev.log");
@@ -96,6 +139,7 @@ void platform_init(void) {
     static char logbuf[64 * 1024];
     setvbuf(stderr, logbuf, _IOFBF, sizeof logbuf);  /* flushed by rt_log at most once a second */
     rt_log("[switch] Sonic Riders native port; log started");
+    platform_log_clocks();
     /* debugging switches (SR_WATCHDOG, ...) as KEY=VALUE lines in env.txt, there being no environment */
     FILE* f = fopen(BASE_DIR "/env.txt", "r");
     if (f) {

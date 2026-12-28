@@ -10,15 +10,17 @@ faster it gets fixed:
 2. **Your platform:** Switch (clocks: overclocked or stock, console model) or PC (graphics card).
 3. **The logs:** `sonicriders.log` (this run) and `sonicriders.prev.log` (the run before).
    - **PC (Windows), Linux and Steam Deck: the easy way.** Open the settings menu (F1, or hold the controller's
-     Back/View button), tab **About**, press **Save a bug report**. It puts both logs, `setup.log`, your
+     Back/View button), tab **About**, press **Save a bug report**. It puts the logs (the last five runs), `setup.log`, your
      settings and system information into one `bug-report-<date>.zip` in the game's folder and opens that
      folder: attach the zip. (Steam Deck in Game Mode: the zip is in the game's folder, reachable from Desktop
      Mode.) The logs hold folder names from your PC; look through it first if that matters to you.
    - Switch: in `switch/sonicriders/` on the SD card.
+   - Switch 2 Alpha: in `switch/sonicriders-switch2/`; include runtime/previous and `lifecycle-NNNNNN.log`. State firmware, kaiHEN/loader version, handheld/docked mode, known clocks, stage/character/gear and approximate audio/stutter event times. Review logs for private paths; never attach your NRO or disc. [Known issues](SWITCH2-ALPHA.md).
    - PC by hand: in the install folder. Android: the app shows a crash report after a crash.
 
    If the game crashed or froze, copy them soon: each start moves the last log to
-   `sonicriders.prev.log` and deletes the older one. They contain no game data.
+   `sonicriders.prev.log`. The Switch keeps only that one; PC and Linux keep four (`.prev2.log` to
+   `.prev4.log` are older runs). They contain no game data.
 4. **A screenshot** for anything visual (wrong colours, missing or see-through objects, garbled text).
 
 It helps to say what it *should* look like: a photo or video of the same spot on a GameCube, or a
@@ -33,9 +35,8 @@ Dolphin screenshot.
 2. Choose **Save screenshot (A)** and press **A**. The menu closes and the next game frame is saved,
    without the menu in it. (The Switch's own screenshot button often doesn't work for homebrew.)
 3. Take as many as you need; each one is a new file.
-   - Switch: `switch/sonicriders/shot_<number>.bmp` on the SD card.
+   - Switch: `switch/sonicriders/shot_<number>.png` on the SD card.
    - PC: `build\shot_<number>.png` in the install folder.
 
    The number is the frame, which also helps match the picture to the log.
-4. GitHub doesn't accept `.bmp` files: open the picture in Paint and *Save as* PNG, or put the files
-   in a zip. Then drag them into the bug report.
+4. Drag them into the bug report.

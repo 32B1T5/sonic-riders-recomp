@@ -22,3 +22,11 @@
 # --- Frame rate modes (runtime/src/frame_pacing.c): the frame end drives the game's own 30 fps mode
 8000610C frame_end          # end of a game loop iteration: retrace wait, EFB -> XFB copy, present
 80017038 vi_wait_retrace    # VIWaitForRetrace: skipped when a late frame presents at once (Auto)
+
+# --- rr-anim (runtime/src/rr_anim.c): CPU skinning of multi-bone meshes, rerun with the override's pose ---
+8004EBCC rr_skin
+
+# --- Logical controllers 5-8 (runtime/src/seats.c): the game's controller update runs a second pass for them ---
+80006778 pad_update         # the game's per-frame controller update (PADRead -> controller structs 0-3)
+80019170 pad_read           # PADRead: the second pass answers from seats 5-8
+80019470 pad_motor          # PADControlMotor: dropped in the second pass

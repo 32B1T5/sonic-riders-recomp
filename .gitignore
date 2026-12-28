@@ -64,6 +64,9 @@ fst_listing.txt
 *.aab
 *.apks
 *.idsig
+# iOS app packages (recompiled game code; built locally for sideloading, never distributed)
+*.ipa
+*.xcarchive/
 *.so
 *.dex
 *.spv
@@ -122,6 +125,27 @@ VERSION
 Sonic Riders.lnk
 sonicriders.log
 sonicriders.prev.log
+sonicriders.prev[2-4].log
 
 # local mods (contain files derived from the game)
 /mods/
+# added characters and gear built on the player's PC (launcher: Add Silver and Blaze): never committed
+/characters/
+/gear/
+
+# third-party reference texts kept locally only (not ours to redistribute)
+docs/local/
+fps-drop-reports/
+# local Worker settings (secrets)
+.dev.vars
+
+# Locally converted shoe presentation media
+*.rrsnd
+*.rrjetfx
+*.rrjets
+# a PS5 icon of your own (setup.ps1 -Target ps5 uses it by default): yours, not the repository's
+setup/ps5-icon.png
+# the PS5 title folder setup.ps1 -Target ps5 builds (game code made from your disc: never commit)
+dist/
+
+add-characters.log

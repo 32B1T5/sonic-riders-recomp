@@ -16,6 +16,8 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- online play (netplay.c: UDP lockstep with another copy of the game); nothing else uses the network -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application android:label="@LABEL@" @ICON@
         android:allowBackup="false"
@@ -27,6 +29,24 @@
         android:hardwareAccelerated="true">
         <!-- simpleperf and the Android profilers can attach to this build (no debuggable flag) -->
         <profileable android:shell="true" />
+        <activity android:name="net.srnative.sonicriders.OnlineRestartActivity"
+            android:process=":online_restart"
+            android:taskAffinity="@PACKAGE@.online_restart"
+            android:excludeFromRecents="true"
+            android:screenOrientation="sensorLandscape"
+            android:exported="false" />
+        <!-- Import save: a downloaded save into saves/import (SaveImportActivity.java, runtime/src/save_import.c) -->
+        <activity android:name="net.srnative.sonicriders.SaveImportActivity"
+            android:label="Import save"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false" />
+        <!-- Custom Music: add your own songs with the system file picker (MusicActivity.java) -->
+        <activity android:name="net.srnative.sonicriders.MusicActivity"
+            android:label="Custom Music"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false" />
         <activity android:name="net.srnative.sonicriders.SonicRidersActivity"
             android:label="@LABEL@"
             android:alwaysRetainTaskState="true"

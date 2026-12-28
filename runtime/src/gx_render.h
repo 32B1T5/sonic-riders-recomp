@@ -9,6 +9,22 @@
 extern "C" {
 #endif
 
+#define GX_XR_GRADE 0x73     /* a track's colour lift in races, 0 = none (gx.frag; bytes: saturation, contrast, brightness %, warmth %) */
+#define GX_XR_MODE_ROW 0x74 /* Mode Select: normal, online, later row, cursor */
+#define GX_XR_ENTRY_CARD 0x75  /* 1..8 card or 17..24 cursor */
+#define GX_XR_RACER 0x76     /* 1 while a racer's model is drawn (rr_anim_draw .. _end): PC Modern lighting */
+#define GX_XR_SHADOW_COLORS 0x77 /* guest object address for the generated Super Shadow variant */
+#define GX_XR_VOTE 0x78     /* native Track Select vote: 0 off, else 0x80000000 | view generation (netplay.c) */
+#define GX_XR_STANDINGS 0x79 /* native shared final results table */
+#define GX_XR_ENTRY_PREVIEW 0x7A /* Player Entry character or board in a menu card */
+#define GX_ENTRY_PREVIEW_PLACED 2u /* the authored Shoes preview uses its own card framing */
+#define GX_ENTRY_PREVIEW_ORTHO 3u /* card-local orthographic Shoes preview */
+#define GX_ENTRY_PREVIEW_AIR_SHOES 0x100u /* share the native card panel projection */
+#define GX_ENTRY_PREVIEW_SEAT_SHIFT 2 /* one-based local seat in the upper bits */
+#define GX_XR_HUD_SEAT 0x7B   /* host FIFO marker: 0 outside the personal solo HUD, else seat + 1 */
+#define GX_HUD_SEAT_QUARTER 0x10u /* + this: placed from the racer's split view (netplay.c online_racer_tag) */
+#define GX_HUDTASK_MAP 2u         /* XF 0x1078: drawn by the course map's task (gx_fifo.c gx_hudtask_check, rooms of two) */
+#define GX_HUD_REAR_ICON 0x20u    /* + this: a rear-view icon, laid out on its view's ruler (netplay.c hud_rear_icon) */
 #define EFB_WIDTH 640
 #define EFB_HEIGHT 528
 
@@ -16,6 +32,8 @@ extern "C" {
  * width factor k (float bits; 0 or 1 = the original 640) and flags, for the backends (viewport,
  * scissor and copy X times k) and the vertex shader (gx.vert: 2D kept at 4:3 in the middle). A third
  * carries the field of view setting. The game's writes to them are ignored (gx_fifo.c). */
+#define GX_XR_ASPECT 0x7C     /* game camera k / this screen's k (float bits; 0 or 1 = none): gx.vert narrows the
+                               * perspective views when the room's camera is wider than this screen (online) */
 #define GX_XR_FOV 0x7D        /* field of view scale (float bits; 0 or 1 = the game's): gx.vert */
 #define GX_XR_WIDE_K 0x7E
 #define GX_XR_WIDE_FLAGS 0x7F
@@ -66,7 +84,7 @@ typedef struct GxCmd {
     uint16_t pad;
     uint32_t a, b;            /* DRAW: first index, index count. STATE: uniforms index, chunk table index */
     int32_t tex[8];           /* DRAW: texture ids per texmap (-1: none) */
-    uint32_t copy[12];        /* COPY: see gx_render.c efb_copy */
+    uint32_t copy[13];        /* COPY: see gx_render.c efb_copy */
 } GxCmd;
 
 #ifdef VITA_PORT
@@ -88,15 +106,24 @@ extern GxLayout g_gx_layouts[];
 
 #endif
 /* a decoded texture, created on the guest side, uploaded by the backend */
+/* Swatches in the generated Shadow atlas, in texels. */
+enum { SHADOW_ATLAS_SIZE = 128, SHADOW_FUR_Y = 96, SHADOW_SWATCH_SIZE = 8,
+       SHADOW_SKIN_Y = 112, SHADOW_PATCH_X = 44, SHADOW_CHARCOAL_Y = 64,
+       SHADOW_APRICOT_Y = 72 };
+
 typedef struct GxTexture {
     int id;
     uint32_t width, height;
+    uint32_t game_w, game_h;  /* the size the game gave it: a texture pack's picture is larger. What recognises a sheet asks this */
     uint8_t* rgba;            /* width*height*4, owned by the cache; NULL for EFB-copy targets */
 #ifdef VITA_PORT
     int bc1;                  /* rgba holds BC1 (DXT1) blocks instead, row by row (g_gx_tex_bc1) */
 #endif
     int is_copy;              /* render target filled by an EFB copy */
+    int is_replacement;       /* texture pack replacement */
+    int shadow_atlas;         /* carries the generated Super Shadow swatches */
     uint32_t gen;             /* bumped when the pixels change (backend re-uploads) */
+    unsigned bc7_levels;      /* nonzero: rgba owns BC7 blocks, largest mip first (Windows GL) */
 } GxTexture;
 
 typedef struct GxFrame {
@@ -111,9 +138,24 @@ typedef struct GxFrame {
     uint8_t* cverts; uint32_t ncverts, cap_cverts; /* bytes: compact vertices of this frame only (GXV_FRAME) */
 #endif
     float wide_k;                                  /* EFB width factor of this frame (settings_wide_k) */
+    unsigned picture_tick;                         /* PC effect time before interpolation */
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)  /* the optional sky panoramas: SDL platforms (2026-12-18) */
+    float sky_basis[9];                              /* view rotation for the optional panorama */
+    int sky_view;
+#endif
+    unsigned char stage;                           /* per-track PC picture adjustment */
+    int in_race;                                   /* the game is in a race (PC bloom: races only) */
+    float shock;                                   /* a rail boost's shockwave across the picture: 0..1, below 0 = none */
+    float speed_blur;                              /* PC speed blur amount 0..~1.4 this frame (0 = none) */
+    int has_sun; float sun[4], sun_l2;
+    float ambient;                                 /* PC night test: brightness of the lit draws' ambient (0 = none) */                     /* PC sun rays: a far light of a lit 3D draw (eye space, unit) +
+                                                    * its colour's brightness 0..1 */
 } GxFrame;
 
 /* backend (render_gl.c / render_deko.c) */
+extern volatile int g_render_counts_fps;      /* the backend reports the presented rate */
+int gx_online_picture_limit(int pc_cap);      /* local cap while the online game keeps its simulation clock */
+int gx_take_display_copy(int limit);          /* the render thread only; EFB work is never skipped */
 void render_start(void);                      /* creates the window and the render thread */
 void render_submit(GxFrame* f);               /* hands a finished frame over; blocks while the
                                                  previous one is still being drawn */
@@ -122,6 +164,13 @@ GxFrame* render_take_free_frame(void);        /* an empty frame to fill */
 extern int g_gx_tex_bc1;                      /* a backend that reads BC1 sets it before the first frame: CMPR textures
                                                  with sizes that are powers of two are handed over as BC1 */
 #endif
+/* A backend with a fixed room per picture (Vulkan, deko3d) keeps points and index lists in one buffer of `room` bytes:
+ * how many of the picture's points go in (all of them, beside the lists, when they fit), and whether a draw has all of
+ * its points there. A picture over the limit loses the draws at its end, not everything: Blaze's burning flight figure
+ * took a phone's pictures just over it, nothing was drawn at all and the screen was the sky's blue (players, 2026-12-27).
+ * SR_VERTROOM=<points> (tests): a smaller room. */
+uint32_t gx_points_fit(const GxFrame* f, uint32_t room);
+int gx_draw_fits(const GxFrame* f, const GxCmd* c, uint32_t npoints);
 GxTexture* gx_texture_get(int id);            /* backend side lookup */
 void gx_texture_free(int id);                 /* backend: a retired texture is no longer in use */
 #ifdef VITA_PORT
