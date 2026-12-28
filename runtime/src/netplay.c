@@ -541,13 +541,17 @@ void netplay_connect(void) {  /* main(), after the memory card is loaded, before
 int netplay_ports(void) { return g_ports; }
 int netplay_online_save(void) { return g_online_save; }  /* main(): a fresh card in memory */
 /* an online session is under way (not ended): the host-clock backstops (sched.c alarm, vi.c retrace)
- * must not decide anything then, since the other machine's clock differs; a stall only slows the game.
- * SR_DETSTRICT=1: the same offline, to compare a slow machine (Vita) with SR_RAMHASH */
+ * must not decide anything then, since the other machine's clock differs; a stall only slows the game */
+#ifdef VITA_PORT
 int netplay_in_session(void) {
+    /* SR_DETSTRICT=1: the same offline, to compare a slow machine (Vita) with SR_RAMHASH */
     static int strict = -1;
     if (strict < 0) strict = getenv("SR_DETSTRICT") && atoi(getenv("SR_DETSTRICT"));
     return strict || (g_net && !g_net_ended);
 }
+#else
+int netplay_in_session(void) { return g_net && !g_net_ended; }
+#endif
 
 /* gx_render.c: whose view to show full screen in a split-screen race (0-based), or -1 for the whole
  * picture. Online: this machine's player. SR_VIEW=<1-2> forces one (testing, also offline). Presentation

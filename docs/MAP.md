@@ -15,7 +15,7 @@ functions or macros (line numbers drift). Sizes are approximate line counts.
 | Frame pacing, 30/60/Auto, RAM hash/dump tools | frame_pacing.c (490) | `ram_hash`, `set_steps`, `SR_RAMDUMPAT` |
 | Thread scheduler (guest threads) | sched.c (620) | |
 | GX FIFO parse, draw decode | gx_fifo.c (760), gx_render.c (870) | `decode_vertex`, `gx_draw` |
-| Kept vertices, changed-memory notices | gx_vcache.c, memnote.h, ppc.h | `gx_vc_draw`, `mem_notes_publish`, `ppc_dcnote` |
+| Vita: kept vertices, changed-memory notices | src/vita/gx_vcache.c, src/vita/memnote.h, ppc_vita.h | `gx_vc_draw`, `mem_notes_publish`, `ppc_dcnote` |
 | Textures | gx_texture.c (410) | `gx_texture_get` |
 | Shader keys | gx_shader_key.c | |
 | Audio (AX / DSP) | ax.c (470), dsp.c (440), audio_out.c | |
@@ -34,10 +34,13 @@ functions or macros (line numbers drift). Sizes are approximate line counts.
 | Topic | File | Look for |
 |---|---|---|
 | PC + Android input (SDL pads, keyboard, triggers) | host/input_sdl.c (260) | `stick8`, `trigger`, `read_gamepad`, `input_pump` |
-| Vita: cost of the recompiled code, cheaper memory/CR code | tools/vita/codecost.py, recomp/leaflocal.py, gcrecomp.py, ppc.h | `report`, `private_cr`, `const_gqrs`, `ld32k` |
+| Vita: cost of the recompiled code, cheaper memory/CR code | tools/vita/codecost.py, recomp/leaflocal.py, gcrecomp.py, ppc_vita.h | `report`, `private_cr`, `const_gqrs`, `ld32k` |
 | Vita: unchecked accesses that hit a device | vita/fault_vita.c, tools/vita/fault_test.py | `fault_handler`, `check_unmapped` |
+| Vita: its own copies of the FIFO, draw and texture code | src/vita/gx_fifo.c, gx_render.c, gx_texture.c | as in the shared files |
+| Vita: check that the other versions are unchanged | tools/vita/check_separate.py | `without_vita` |
+| Vita: icon and LiveArea from the disc | tools/vita/livearea.py | `textures`, `png8` |
 | Vita renderer (GXM), frame queue | vita/gxm_vita.c, vita/null_vita.c | `gxm_frame`, `apply_material`, `texture`, `apply_state`, `present` |
-| One small shader per material (Vita; tested on the PC) | gx_material.c, host/render_gen.c | `gx_material`, `gx_material_vs`, `gx_material_fs`, `gen_draw` |
+| One small shader per material (Vita; tested on the PC) | src/vita/gx_material.c, src/vita/render_gen.c | `gx_material`, `gx_material_vs`, `gx_material_fs`, `gen_draw` |
 | PC renderer (GL) | host/render_gl.c (930) | |
 | PC/Android platform glue | host/platform_host.c | |
 | Android renderer (Vulkan) | android/render_vk.c (1720) | `vk_setup`, `execute`, `spec_bits` (specialized shaders), `pipe_get`, `pcache_save`, `draw_overlay_and_touch`, `picture_rect`, `shot_request`, `pump`, `render_thread` |

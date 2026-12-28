@@ -7,7 +7,11 @@
 #define GX_FIFO 0xCC008000u
 
 static unsigned g_logged;
+#ifdef VITA_PORT
 extern unsigned long long g_pipe_bytes;  /* gx_fifo.c */
+#else
+static unsigned long long g_fifo_bytes;
+#endif
 static uint32_t g_last[16][3];
 static unsigned g_last_pos;
 
@@ -57,7 +61,11 @@ uint32_t mmio_read(uint32_t ea, int size) {
 }
 
 void mmio_write(uint32_t ea, uint32_t v, int size) {
+#ifdef VITA_PORT
     if ((ea & ~31u) == GX_FIFO) { gx_pipe_write(v, size); return; }
+#else
+    if ((ea & ~31u) == GX_FIFO) { g_fifo_bytes += (unsigned)size; gx_pipe_write(v, size); return; }
+#endif
     if (BLOCK(ea) == VI_BASE) { vi_write(ea, v, size); return; }
     if (BLOCK(ea) == CP_BASE) { gx_cp_write(ea, v, size); return; }
     if (BLOCK(ea) == PE_BASE) { gx_pe_write(ea, v, size); return; }
@@ -76,7 +84,11 @@ void mmio_write64(uint32_t ea, uint64_t v) {
 }
 
 void mmio_dump(void) {
+#ifdef VITA_PORT
     rt_log("[mmio] GX FIFO bytes written: %llu; last register accesses:", g_pipe_bytes);
+#else
+    rt_log("[mmio] GX FIFO bytes written: %llu; last register accesses:", g_fifo_bytes);
+#endif
     for (unsigned i = 0; i < 16; i++) {
         unsigned k = (g_last_pos + i) % 16;
         if (g_last[k][0])

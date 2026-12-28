@@ -4,8 +4,8 @@
  *
  * Every draw is decoded as usual. Its key is where its vertex stream is (display lists) or what it holds
  * (immediate draws) plus the vertex format and arrays; its decoded vertices are hashed and compared with
- * the last draw of the same key. Beside that, every dcbf/dcbst/dcbi of the game (built with
- * GX_DCNOTE) and every device DMA into RAM stamps the memory it covers: a draw whose memory has a
+ * the last draw of the same key. Beside that, every dcbf/dcbst/dcbi of the game (in
+ * every VITA_PORT build) and every device DMA into RAM stamps the memory it covers: a draw whose memory has a
  * stamp newer than its last use would have been decoded again. "Changed without a notice" is a wrong picture.
  * Needs the FIFO parsed on the game thread (gx_init does that), so flushes and draws are in order. */
 #include <stdlib.h>

@@ -40,7 +40,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 - Vita (env.txt): `SR_VITA_FAULTTEST=1` lists the process's memory blocks and tests the fault handler at start; `SR_VITA_NULL=1` runs without a picture (gxm_vita.c not started); `SR_PROFILE=1` as on the Switch (core 1, 40 entries + PROF tag shares; `SR_PROFILE_SECS=N` report period); `SR_GX_TIMERS=1` turns on the per-draw `[perf]` timers (off there: a clock read costs ~0.7 us); `SR_VITA_UNCACHED=0` (frame vertex arrays on the heap, not uncached memory), `SR_VITA_CPU`, `SR_VITA_STALLCORE` (docs/notes/vita-research.md).
 - `SR_PERFTEST=1` (+ `SR_PERFTEST_OUT=<path>`): the standard performance test, see docs/PERF.md.
 - Vita test queue (no PC needed): `env.1.txt` .. `env.9.txt` in `ux0:data/sonicriders/`; each start runs the first one without a `sonicriders.<n>.log` (then `env.txt`). Blue screen = running, red = waits for the CPU clock it asked for (set it in PSVshell); the app closes by itself when `SR_PERFTEST` ends.
-- `SR_GEOSTAT=1` (with `SR_PERFTEST=1`): `[geostat]` counts of decoded vertices that repeat between steps (runtime/src/geostat.c); parses the FIFO on the game thread.
+- `SR_GEOSTAT=1` (with `SR_PERFTEST=1`): `[geostat]` counts of decoded vertices that repeat between steps (runtime/src/vita/geostat.c; `--vita-port` builds); parses the FIFO on the game thread.
 - `SR_VCACHE=0/1`: converted display lists kept between frames in a compact format (gx_vcache.c; default on for the Vita, off elsewhere). `SR_VCACHE_MB=<n>` (16): their memory. `SR_DECODECHECK=1` checks every draw. `[perf] kept vertices` counts.
 - `SR_VCLIST=0`: with kept vertices, draw a display list strip by strip as before, instead of as one draw.
 - `SR_TEXKEEP=0`: look every draw's textures up again and hash them every frame, as before 2026-12-27 (`SR_DECODECHECK=1` checks the reuse, `[texcheck]`). `SR_GPPROF=1` (Vita): what the GP thread is doing, sampled every 1 ms, `[gpprof]` every 5 s.
@@ -70,7 +70,7 @@ Environment variables read by `tools/recomp/gcrecomp.py` when generating code (a
 - `RECOMP_HOT=0`: don't emit `config/GXEE8P/hot_functions.txt` functions first.
 - `RECOMP_SUMMARY=0`: no register summaries at calls; `RECOMP_SUMMARY_CHECK=1`: checking build.
 - `RECOMP_FLOAT=1` (off by default) / `RECOMP_FLOAT_CHECK=1`: single-precision ops computed in float (no gain).
-- Vita speed tests, off by default (notes/vita-research.md, "Cheaper recompiled code"): `RECOMP_GQRCONST=1`, `RECOMP_RAMSITES=<list>`,
+- The Vita port's cheaper code, on with `gcrecomp.py --vita` (notes/vita-research.md, "Cheaper recompiled code"; the list: `build/vita_ram_sites.txt` if there): `RECOMP_GQRCONST=1`, `RECOMP_RAMSITES=<list>`,
   `RECOMP_CRPRIV=1`, `RECOMP_PIPE=1`, `RECOMP_INLINE=<n>`; C define `PPC_NO_ENTER`. `-DGX_DDCHECK` (PC, runtime): `[ddc]` lines, memory a picture was drawn from that the next step changed. The list comes from a counting PC build (`RECOMP_COUNT=1`, C flags in tools/vita/codecost.py) and stays local.
 - `RECOMP_PROFEXACT=1` (profiling builds only): after each call the caller writes its own address back to
   `g_ppc_cur_fn`, so `SR_PROFILE` charges a caller's code to the caller (default: to the last function entered).

@@ -12,7 +12,9 @@
 #include "game_addrs.h"
 #include <stdlib.h>
 
+#ifdef VITA_PORT
 #include "memnote.h"
+#endif
 #include "runtime.h"
 
 #define OS_INTERRUPT_PI_DI 21
@@ -58,7 +60,9 @@ static void dma_from_disc(uint64_t offset, uint32_t addr, uint32_t len) {
     size_t got = disc_read(offset, mem_phys(pa), len);
     g_read_ticks += rt_ticks() - t;
     if (got != len) memset(mem_phys(pa) + got, 0, len - got);
+#ifdef VITA_PORT
     mem_note(pa, len);
+#endif
     g_read_bytes += len;
 }
 

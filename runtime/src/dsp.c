@@ -16,7 +16,9 @@
 #include <threads.h>
 #include <time.h>
 
+#ifdef VITA_PORT
 #include "memnote.h"
+#endif
 #include "runtime.h"
 
 #define OS_INTERRUPT_DSP_AI   5
@@ -281,10 +283,14 @@ static void aram_dma(void) {
     for (uint32_t done = 0; done < len;) {  /* ARAM addresses wrap at its size */
         uint32_t a = (ar + done) % ARAM_SIZE, n = len - done;
         if (n > ARAM_SIZE - a) n = ARAM_SIZE - a;
+#ifdef VITA_PORT
         if (to_mm) {
             memcpy(mem_phys(mm + done), g_aram + a, n);
             mem_note(mm + done, n);
         }
+#else
+        if (to_mm) memcpy(mem_phys(mm + done), g_aram + a, n);
+#endif
         else memcpy(g_aram + a, mem_phys(mm + done), n);
         done += n;
     }

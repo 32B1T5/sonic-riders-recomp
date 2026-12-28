@@ -523,3 +523,5 @@ void profile_start(void) {
 }
 void profile_dump(void) {}
 void platform_sample_threads(void) {}
+
+int platform_bug_report(char* name, size_t n) { (void)name; (void)n; return 0; }  /* the PC's zip; none here */

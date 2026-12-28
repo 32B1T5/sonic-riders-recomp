@@ -208,9 +208,6 @@ int gx_vc_on(void) {
 #endif
         const char* e = getenv("SR_VCACHE");
         if (e) on = atoi(e) != 0;
-#if !defined(GX_DCNOTE)
-        on = 0;  /* the recompiled code does not report its flushes in this build */
-#endif
         if (g_geostat) on = 0;
     }
     return on;

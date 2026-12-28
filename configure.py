@@ -33,6 +33,7 @@ from ninja_syntax import Writer  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--target", choices=["host", "switch", "android", "vita"], default="host")
 ap.add_argument("--vitasdk", default="", help="vita: VitaSDK folder ($VITASDK; kubridge package installed)")
+ap.add_argument("--vita-port", action="store_true", help="host: build the PC program with the Vita port's code (runtime/src/vita), to test it")
 ap.add_argument("--vita-base", default="0x91000000", help="vita: reserve the guest window at this fixed address (hex, an ARM immediate) and use it as a constant in all code (default; 4-9%% less game time per step); none: placed by the system, base read from a global")
 ap.add_argument("--toolchain", choices=["msvc", "mingw", "linux"],
                 default="linux" if sys.platform.startswith("linux") else "msvc", help="host compiler setup")
@@ -65,9 +66,15 @@ if args.target == "android":
     if args.abi == "both":
         sys.exit("configure: the game is built for one ABI at a time (--abi arm64-v8a or x86_64)")
     atools = android_build.Tools(args)
-GEN = "build/gen"
+VITA_PORT = args.target == "vita" or args.vita_port
+if VITA_PORT and args.target not in ("vita", "host"):
+    sys.exit("configure: --vita-port is for the PC build (--target host)")
+GEN = "build/gen_vita" if VITA_PORT else "build/gen"
+RECOMP = ["tools/recomp/gcrecomp.py", "config/GXEE8P", "baserom", GEN] + (["--vita"] if VITA_PORT else [])
 OUT = "build/%s" % ("host-" + args.toolchain if args.target == "host" and args.toolchain in ("mingw", "linux") else
                     "android-" + args.abi if args.target == "android" else args.target)
+if args.vita_port and args.target == "host":
+    OUT += "-vita"
 py = sys.executable.replace("\\", "/")
 if " " in py:
     py = '"%s"' % py  # a Python installed under a folder with spaces
@@ -76,8 +83,8 @@ gen_c = sorted(glob.glob(os.path.join(ROOT, GEN, "code_*.c")))
 if not gen_c:
     # the list of generated files is needed to write build.ninja: recompile once now
     import subprocess
-    print("build/gen is empty: recompiling first", flush=True)
-    subprocess.check_call([sys.executable, "tools/recomp/gcrecomp.py", "config/GXEE8P", "baserom", GEN], cwd=ROOT)
+    print(GEN + " is empty: recompiling first", flush=True)
+    subprocess.check_call([sys.executable] + RECOMP, cwd=ROOT)
     gen_c = sorted(glob.glob(os.path.join(ROOT, GEN, "code_*.c")))
 gen_c = [os.path.relpath(p, ROOT).replace("\\", "/") for p in gen_c] + [GEN + "/table.c"]
 rt_c = sorted(os.path.relpath(p, ROOT).replace("\\", "/") for p in glob.glob(os.path.join(ROOT, "runtime/src/*.c")))
@@ -90,7 +97,14 @@ for plat in plats:
     rt_c += sorted(os.path.relpath(p, ROOT).replace("\\", "/") for p in glob.glob(os.path.join(ROOT, plat, "*.c")))
     rt_cpp += sorted(os.path.relpath(p, ROOT).replace("\\", "/") for p in glob.glob(os.path.join(ROOT, plat, "*.cpp")))
 if args.target == "android":
-    rt_c = [p for p in rt_c if not p.endswith(("/render_gl.c", "/render_gen.c"))]
+    rt_c = [p for p in rt_c if not p.endswith("/render_gl.c")]
+
+if VITA_PORT:
+    # the Vita port's own files (runtime/src/vita) take the place of the files with the same name; everything else is shared
+    own = sorted(glob.glob(os.path.join(ROOT, "runtime/src/vita/*.c")))
+    names = [os.path.basename(p) for p in own]
+    rt_c = [p for p in rt_c if os.path.dirname(p) != "runtime/src" or os.path.basename(p) not in names]
+    rt_c += ["runtime/src/vita/" + n for n in names if n != "render_gen.c" or args.target == "host"]
 
 def build_version():
     """the VERSION file that tools/make_release.py puts in the release zip, else the git commit"""
@@ -139,8 +153,12 @@ if os.path.normcase(os.path.abspath(_imgui_src)) != os.path.normcase(os.path.joi
         if not os.path.exists(dst) or open(src, "rb").read() != open(dst, "rb").read():
             shutil.copyfile(src, dst)
 inc = "-Iruntime/include -Iruntime/src -I%s -DIMGUI_DISABLE_DEMO_WINDOWS -DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS -I%s -I%s/gen" % (IMGUI, GEN, OUT)
+if VITA_PORT:
+    inc = "-DVITA_PORT -Iruntime/src/vita " + inc
 # generated code: no FMA contraction (Gekko rounds the product of fmadds; ppc.h models it exactly)
 gen_flags = "-O%s -ffp-contract=off -fno-strict-aliasing -fwrapv -w" % args.gen_opt
+if args.target == "vita":
+    gen_flags += " -DPPC_NO_ENTER"  # not in the PC test build: it moves when interrupts are taken, so RAM hashes differ
 
 def cmd_path(p, program=False):
     """A path for a build command: relative to the repository when it can be (no spaces from the
@@ -234,7 +252,7 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
             n.variable("cc", cmd_path(os.path.join(lm, "bin", "x86_64-w64-mingw32-clang.exe"), program=True))
             n.variable("cxx", cmd_path(os.path.join(lm, "bin", "x86_64-w64-mingw32-clang++.exe"), program=True))
             hostinc = "%s -Iruntime/include/compat -I%s/include/SDL2 -DSDL_MAIN_HANDLED -D_WIN32_WINNT=0x0A00" % (inc, sdl)
-            n.variable("cflags", "-std=gnu11 -g -DGX_DCNOTE " + hostinc)
+            n.variable("cflags", "-std=gnu11 -g " + hostinc)
             n.variable("cxxflags", "-std=c++20 -g " + hostinc)
             # a windowed program (no console window); the log goes to sonicriders.log then (platform_host.c)
             n.variable("ldflags", "-g -static-libstdc++ -static-libgcc -L%s/lib -lSDL2 -lopengl32 -lwinmm -lws2_32 -Wl,--subsystem,windows -Wl,-Map=%s/sonicriders.map" % (sdl, OUT))
@@ -276,7 +294,7 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
         n.variable("cc", vsdk + "/bin/arm-vita-eabi-gcc")
         n.variable("cxx", vsdk + "/bin/arm-vita-eabi-g++")
         vinc = "-Iruntime/include/compat_vita -I%s/arm-vita-eabi/include %s" % (vsdk, inc)
-        n.variable("cflags", "-std=gnu11 -g -DGX_DCNOTE %s %s" % (arch, vinc))
+        n.variable("cflags", "-std=gnu11 -g %s %s" % (arch, vinc))
         n.variable("cxxflags", "-std=gnu++20 -g %s %s -fno-rtti -fno-exceptions" % (arch, vinc))
         # -Wl,-q keeps the relocations vita-elf-create needs
         n.variable("ldflags", "-g %s -Wl,-q -Wl,--gc-sections -Wl,-Map,%s/sonicriders.map -lkubridge_stub -lScePower_stub -lSceDisplay_stub -lSceGxm_stub -lSceShaccCg_stub_weak "
@@ -309,13 +327,13 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
     n.rule("cxx", "$cxx -MMD -MF $out.d $cxxflags $extra -c $in -o $out", depfile="$out.d", deps="gcc",
            description="CXX $in")
     n.rule("link", "$cxx $in -o $out $ldflags", description="LINK $out")
-    n.rule("recomp", "%s tools/recomp/gcrecomp.py config/GXEE8P baserom %s" % (py, GEN),
+    n.rule("recomp", "%s %s" % (py, " ".join(RECOMP)),
            description="RECOMP", restat=True, pool="console",
            generator=True)  # no ninja log yet (first build) must not mean "recompile again": mtimes decide
 
     recomp_inputs = ["tools/recomp/gcrecomp.py", "tools/recomp/ppc2c.py", "tools/recomp/crlive.py",
                      "tools/recomp/leaflocal.py", "tools/recomp/singleflow.py", "tools/gcbin.py", "config/GXEE8P/symbols.txt",
-                     "config/GXEE8P/_Main/symbols.txt"] + [p for p in ("config/GXEE8P/hle.txt", "config/GXEE8P/patches.txt", "config/GXEE8P/hot_functions.txt")
+                     "config/GXEE8P/_Main/symbols.txt"] + [p for p in ("config/GXEE8P/hle.txt", "config/GXEE8P/patches.txt", "config/GXEE8P/hot_functions.txt") + (("build/vita_ram_sites.txt",) if VITA_PORT else ())
                                                            if os.path.exists(os.path.join(ROOT, p))]
     n.build(gen_c + [GEN + "/funcs.h"], "recomp", recomp_inputs)
 
@@ -413,10 +431,20 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
         n.build(OUT + "/sonicriders.velf", "velf", exe)
         n.rule("fself", "%s/bin/vita-make-fself -c $in $out" % vsdk, description="FSELF $out")
         n.build(OUT + "/eboot.bin", "fself", OUT + "/sonicriders.velf")
-        n.rule("sfo", "%s/bin/vita-mksfoex -s TITLE_ID=SRNP00001 \"Sonic Riders probe\" $out" % vsdk, description="SFO $out")
+        n.rule("sfo", "%s/bin/vita-mksfoex -s TITLE_ID=SRNP00001 \"Sonic Riders\" $out" % vsdk, description="SFO $out")
         n.build(OUT + "/param.sfo", "sfo")
-        n.rule("vpk", "%s/bin/vita-pack-vpk -s %s/param.sfo -b %s/eboot.bin $out" % (vsdk, OUT, OUT), description="VPK $out")
-        n.build(OUT + "/sonicriders.vpk", "vpk", [OUT + "/eboot.bin", OUT + "/param.sfo"])
+        # icon and LiveArea come from the player's own disc image (never commit or share them, nor the .vpk)
+        art, iso = [], sorted(glob.glob(os.path.join(ROOT, "baserom", "*.iso")))
+        if iso:
+            art = ["sce_sys/icon0.png"] + ["sce_sys/livearea/contents/" + x for x in ("bg.png", "startup.png", "template.xml")]
+            n.rule("livearea", "%s tools/vita/livearea.py \"%s\" %s/sce_sys" % (py, os.path.relpath(iso[0], ROOT).replace("\\", "/"), OUT),
+                   description="LIVEAREA from the disc image")
+            n.build([OUT + "/" + a for a in art], "livearea", implicit=["tools/vita/livearea.py", "tools/disc_files.py", "tools/make_icon.py"])
+        else:
+            print("no .iso in baserom/: the Vita app gets no icon and no LiveArea pictures")
+        n.rule("vpk", "%s/bin/vita-pack-vpk -s %s/param.sfo -b %s/eboot.bin%s $out" % (
+            vsdk, OUT, OUT, "".join(" -a %s/%s=%s" % (OUT, a, a) for a in art)), description="VPK $out")
+        n.build(OUT + "/sonicriders.vpk", "vpk", [OUT + "/" + a for a in ["eboot.bin", "param.sfo"] + art])
         n.default(OUT + "/sonicriders.vpk")
     if args.target == "host" and sdl_dll:
         n.rule("copy", "%s -c \"import shutil,sys; shutil.copy(sys.argv[1], sys.argv[2])\" $in $out" % py, description="COPY $out")

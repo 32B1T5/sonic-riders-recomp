@@ -15,7 +15,9 @@ extern "C" {
 
 typedef struct GxState {
     uint32_t cp[256];         /* CP registers (VCD, VAT, array bases/strides, matrix indices) */
+#ifdef VITA_PORT
     uint32_t cp_gen;          /* counts changes of the vertex format or arrays (cp 0x50-0xBB) */
+#endif
     uint32_t bp[256];         /* BP registers (24-bit values) */
     uint32_t bp_mask;
     uint32_t konst[8];        /* TEV konstant colors: BP 0xE0-0xE7 written with bit 23 set */
@@ -28,12 +30,14 @@ typedef struct GxState {
 } GxState;
 
 extern GxState g_gx;
+#ifdef VITA_PORT
 
 /* What the GP thread is doing, for a sampling profiler on another core (Vita: SR_GPPROF=1). Only stores:
  * clocks around such short work would cost more than the work. */
 enum { GPP_PARSE, GPP_FEED, GPP_CP, GPP_XF, GPP_BP, GPP_STATE, GPP_FORMAT, GPP_KEPT, GPP_CONVERT, GPP_DRAW, GPP_TEX, GPP_TEXPAL,
        GPP_TEXHASH, GPP_TEXNEW, GPP_PUSH, GPP_COPY, GPP_N };
 extern volatile uint8_t g_gp_part;
+#endif
 
 void gx_init(void);
 int gx_async(void);
@@ -50,7 +54,11 @@ uint32_t gx_pi_read(uint32_t off, int size);
 void gx_pi_write(uint32_t off, uint32_t v, int size);
 
 /* renderer hooks (gx_render*.c) */
+#ifdef VITA_PORT
 uint32_t gx_draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size);
+#else
+void gx_draw(int prim, int vat, uint32_t count, const uint8_t* vertices, uint32_t vertex_size);
+#endif
 void gx_bp_written(uint32_t reg, uint32_t value);  /* e.g. EFB copies (0x52), texture loads */
 
 #ifdef __cplusplus

@@ -66,9 +66,10 @@ typedef struct GxCmd {
     uint16_t pad;
     uint32_t a, b;            /* DRAW: first index, index count. STATE: uniforms index, chunk table index */
     int32_t tex[8];           /* DRAW: texture ids per texmap (-1: none) */
-    uint32_t copy[12];        /* COPY: see gx_render.c efb_copy. DRAW with kept vertices: GXV_* */
+    uint32_t copy[12];        /* COPY: see gx_render.c efb_copy */
 } GxCmd;
 
+#ifdef VITA_PORT
 /* A draw's vertices in the compact format (gx_vcache.c): only the attributes it has, `count` vertices of
  * g_gx_layouts[layout].stride bytes at gx_vertex_data(). GXC_DRAW fields in GxCmd.copy; GXV_WHERE 0 = none: the
  * draw uses GxFrame.verts and idx. Compact draws have no indices (b = how many the GX primitive makes). Only
@@ -85,12 +86,15 @@ typedef struct GxLayout {
 } GxLayout;
 extern GxLayout g_gx_layouts[];
 
+#endif
 /* a decoded texture, created on the guest side, uploaded by the backend */
 typedef struct GxTexture {
     int id;
     uint32_t width, height;
     uint8_t* rgba;            /* width*height*4, owned by the cache; NULL for EFB-copy targets */
+#ifdef VITA_PORT
     int bc1;                  /* rgba holds BC1 (DXT1) blocks instead, row by row (g_gx_tex_bc1) */
+#endif
     int is_copy;              /* render target filled by an EFB copy */
     uint32_t gen;             /* bumped when the pixels change (backend re-uploads) */
 } GxTexture;
@@ -103,7 +107,9 @@ typedef struct GxFrame {
     uint32_t* xchunks; uint32_t nxchunks, cap_xchunks;  /* XF memory chunk copies (GX_XFM_CHUNK words) */
     GxXTab* xtabs; uint32_t nxtabs, cap_xtabs;
     int* retired; uint32_t nretired, cap_retired;  /* texture ids to free after this frame */
+#ifdef VITA_PORT
     uint8_t* cverts; uint32_t ncverts, cap_cverts; /* bytes: compact vertices of this frame only (GXV_FRAME) */
+#endif
     float wide_k;                                  /* EFB width factor of this frame (settings_wide_k) */
 } GxFrame;
 
@@ -112,11 +118,15 @@ void render_start(void);                      /* creates the window and the rend
 void render_submit(GxFrame* f);               /* hands a finished frame over; blocks while the
                                                  previous one is still being drawn */
 GxFrame* render_take_free_frame(void);        /* an empty frame to fill */
+#ifdef VITA_PORT
 extern int g_gx_tex_bc1;                      /* a backend that reads BC1 sets it before the first frame: CMPR textures
                                                  with sizes that are powers of two are handed over as BC1 */
+#endif
 GxTexture* gx_texture_get(int id);            /* backend side lookup */
 void gx_texture_free(int id);                 /* backend: a retired texture is no longer in use */
+#ifdef VITA_PORT
 const uint8_t* gx_vertex_data(const GxFrame* f, const GxCmd* c);
+#endif
 int render_poll_quit(void);
 
 #ifdef __cplusplus

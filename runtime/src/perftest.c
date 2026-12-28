@@ -18,13 +18,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef VITA_PORT
 #include "geostat.h"
+#endif
 #include "overlay.h"
 #include "runtime.h"
 #include "settings.h"
 
 #define SCENE_KEY 0x8021BB64u  /* frames since the current scene started (the game's own counter) */
+#ifdef VITA_PORT
 #define FRAME_SKIP 0x8021BB80u  /* non-zero: this step does not draw */
+#endif
 #define WIN_FROM 240u
 #define WIN_LEN 1800u
 #define NSCENES 2
@@ -50,10 +54,13 @@ typedef struct {
     uint32_t k0, k1;          /* scene frames at the window's ends */
     float work[4096];
     unsigned n;
+#ifdef VITA_PORT
     double kind_ms[2];        /* steps that drew [0] and steps that skipped drawing [1] (frame_pacing.c) */
     unsigned kind_n[2];
+#endif
     int done;
 } Scene;
+#ifdef VITA_PORT
 
 #ifdef RECOMP_COUNT  /* recompiled with RECOMP_COUNT=1: block runs of the 1P window, [0] drawn and [1] undrawn steps */
 #define NBLOCKS 0x800000u
@@ -83,6 +90,7 @@ static void count_write(const Scene* s) {
 #define count_step(idx, skip) ((void)0)
 #define count_write(s) ((void)0)
 #define sites_write() ((void)0)
+#endif
 #endif
 
 static int g_on = -1;
@@ -116,7 +124,9 @@ static int cmp_float(const void* a, const void* b) {
 
 static void finish(void) {
     g_finished = 1;
+#ifdef VITA_PORT
     geostat_step(-1);
+#endif
     const char* path = getenv("SR_PERFTEST_OUT") ? getenv("SR_PERFTEST_OUT") : OUT_DEFAULT;
     FILE* f = fopen(path, "w");
     if (f) {
@@ -139,8 +149,10 @@ static void finish(void) {
         double p50 = s->n ? sorted[s->n / 2] : 0, p95 = s->n ? sorted[s->n * 95 / 100] : 0, mx = s->n ? sorted[s->n - 1] : 0;
         rt_log("[perftest] %s: speed %.2f, %.2f steps/s, %.2f fps; game ms per step: mean %.2f, median %.2f, p95 %.2f, max %.2f; "
                "%u of %u steps over 16.7 ms", k_names[i], speed, steps_s, fps, mean, p50, p95, mx, slow, s->n);
+#ifdef VITA_PORT
         rt_log("[perftest] %s: %u steps drew, %.2f ms each; %u did not, %.2f ms each", k_names[i], s->kind_n[0],
                s->kind_n[0] ? s->kind_ms[0] / s->kind_n[0] : 0.0, s->kind_n[1], s->kind_n[1] ? s->kind_ms[1] / s->kind_n[1] : 0.0);
+#endif
         if (f)
             fprintf(f, "    \"%s\": {\"speed\": %.3f, \"steps_per_s\": %.3f, \"fps\": %.3f, \"game_ms_mean\": %.3f, \"game_ms_p50\": %.3f, "
                        "\"game_ms_p95\": %.3f, \"game_ms_max\": %.3f, \"steps_over_16ms\": %u, \"steps\": %u}%s\n",
@@ -175,11 +187,14 @@ void perftest_frame_begin(void) {
     g_prev_key = key;
     int idx = g_long_scenes - 1;  /* long scene 2 (index 0 after the boot scene) = demo 1, then title, demo 2 */
     idx = idx == 0 ? 0 : idx == 2 ? 1 : -1;
+#ifdef VITA_PORT
     int win = -1;
+#endif
     if (idx >= 0 && !g_sc[idx].done) {
         Scene* s = &g_sc[idx];
         if (!s->t0 && key >= WIN_FROM && key < WIN_FROM + 60) { s->t0 = now; s->f0 = gx_frames_presented(); s->k0 = key; }
         else if (s->t0 && key > s->k0) {
+#ifdef VITA_PORT
             win = idx;
             double ms = g_end_ns ? (double)(now - g_end_ns) / 1e6 : 0;
             int skip = ld32(FRAME_SKIP) != 0;
@@ -187,19 +202,28 @@ void perftest_frame_begin(void) {
             count_step(idx, skip);
             s->kind_ms[skip] += ms;
             s->kind_n[skip]++;
+#else
+            if (s->n < 4096) s->work[s->n++] = g_end_ns ? (float)((double)(now - g_end_ns) / 1e6) : 0;
+#endif
             if (key >= s->k0 + WIN_LEN) {
                 s->k1 = key;
                 s->t1 = now;
                 s->f1 = gx_frames_presented();
                 s->done = 1;
                 rt_log("[perftest] %s measured", k_names[idx]);
+#ifdef VITA_PORT
                 if (idx == 0) count_write(s);
                 if (idx == NSCENES - 1) { sites_write(); finish(); return; }
+#else
+                if (idx == NSCENES - 1) finish();
+#endif
             }
         }
     }
+#ifdef VITA_PORT
     if (win < 0) count_step(-1, 0);
     geostat_step(win);
+#endif
 }
 
 /* hle_frame_end, on return: the game's work for the next step starts */

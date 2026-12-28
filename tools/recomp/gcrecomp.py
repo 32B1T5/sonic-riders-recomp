@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Statically recompile a GameCube DOL plus its REL module into C.
 
-usage: gcrecomp.py CONFIG_DIR BASEROM_DIR OUTDIR [--insns-per-file N]
+usage: gcrecomp.py CONFIG_DIR BASEROM_DIR OUTDIR [--insns-per-file N] [--vita]
 
 Front end for the forked ZeldaWWHDRecomp translator (ppc2c.py, crlive.py, leaflocal.py):
 
@@ -34,6 +34,11 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+if "--vita" in sys.argv:  # the Vita port's cheaper code (docs/notes/vita-research.md); a variable that is set wins
+    for _k in ("GQRCONST=1", "CRPRIV=1", "PIPE=1", "INLINE=32"):
+        os.environ.setdefault("RECOMP_" + _k.split("=")[0], _k.split("=")[1])
+    if os.path.exists("build/vita_ram_sites.txt"):  # from a counting build, stays local
+        os.environ.setdefault("RECOMP_RAMSITES", "build/vita_ram_sites.txt")
 sys.path.insert(0, os.path.dirname(HERE))
 from gcbin import Dol, Rel, read_symbols  # noqa: E402
 from ppc2c import translate, Unhandled  # noqa: E402
@@ -666,5 +671,7 @@ if __name__ == "__main__":
     ap.add_argument("baserom")
     ap.add_argument("outdir")
     ap.add_argument("--insns-per-file", type=int, default=20000)
+    ap.add_argument("--vita", action="store_true", help="the Vita port's code: cheaper, and tells the renderer which memory the game flushed (ppc_vita.h)")
     a = ap.parse_args()
+    ppc2c.DCNOTE = a.vita
     GcRecompiler(a.config_dir, a.baserom).run(a.outdir, a.insns_per_file)

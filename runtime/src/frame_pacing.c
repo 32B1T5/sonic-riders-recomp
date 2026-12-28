@@ -34,7 +34,9 @@
 
 #include "runtime.h"
 #include "game_addrs.h"
+#ifdef VITA_PORT
 #include "ddcheck.h"
+#endif
 #include "settings.h"
 
 #define GAME_FRAME_MODE   0x8021BB7Cu  /* u32: the game's 30 fps mode (0 off) */
@@ -246,10 +248,12 @@ static void ram_hash(void) {
             if (f) { fwrite(mem_phys(0), 1, GUEST_RAM_SIZE, f); fclose(f); }
         }
     }
+#ifdef VITA_PORT
     /* SR_RAMHASH_EVERY=<n>: only every n-th step (a hash of all RAM takes the Vita longer than a step) */
     static unsigned every;
     if (!every) every = getenv("SR_RAMHASH_EVERY") && atoi(getenv("SR_RAMHASH_EVERY")) > 0 ? (unsigned)atoi(getenv("SR_RAMHASH_EVERY")) : 1;
     if (step % every) { step++; return; }
+#endif
     char line[64 + 28 * 9];
     /* SR_RAMHASH_KEY=<address>: also log that u32 (e.g. 8021BB64, frames since the race scene started),
      * to line up two runs whose loading took a different number of frames */
@@ -385,8 +389,10 @@ static void frame_end_body(Cpu* c) {
     }
     int mode = g_settings.framerate;
     int skipped = ld32(GAME_FRAME_SKIP) != 0;  /* this iteration's draws were left out */
+#ifdef VITA_PORT
 #ifdef GX_DDCHECK
     if (skipped) gx_ddc_compare();
+#endif
 #endif
     test_load(!skipped);
     /* the game thread's work in this iteration: since the previous frame end returned (its wait for the
@@ -421,19 +427,27 @@ static void hle_frame_end_mode(Cpu* c, int mode, int skipped) {
 
     if (mode == FR_30) {
         st32(GAME_FRAME_MODE, 1);  /* the frame end toggles the skip flag: drawn and undrawn in turn */
+#ifdef VITA_PORT
         int late = 0;
 #ifdef __vita__  /* most frames are late there: waiting for one more retrace cost ~11 ms per drawn frame */
         static uint32_t last_present;
         late = !skipped && vi_field_count() - last_present >= 2;
         g_present_now = late ? ld32(OS_CURRENT_THREAD) : 0;
 #endif
+#endif
         f_8000610C_orig(c);
+#ifdef VITA_PORT
 #ifdef __vita__
         g_present_now = 0;
         if (!skipped) last_present = vi_field_count();
 #endif
+#endif
         set_steps(2.0f);  /* scene resets set this too; a change in the middle of a race does not wait for one */
+#ifdef VITA_PORT
         stats(!skipped, late);
+#else
+        stats(!skipped, 0);
+#endif
         return;
     }
 

@@ -16,17 +16,12 @@
  *
  * Command formats follow YAGCD / Dolphin's OpcodeDecoding and VertexLoader (vertex sizes). */
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
 
-#include "ddcheck.h"
-#include "geostat.h"
 #include "gx.h"
 #include "gx_render.h"
-#include "memnote.h"
-#include "ppc.h"
 #include "runtime.h"
 
 #define OS_INTERRUPT_PI_PE_TOKEN  18
@@ -35,7 +30,6 @@
 GxState g_gx;
 /* what the GP thread is doing, for stall dumps (gx_gp_dump below) */
 volatile int g_gp_phase;
-volatile uint8_t g_gp_part;
 
 /* ---- PI FIFO ---- */
 static uint32_t g_pi_base, g_pi_end, g_pi_wptr;  /* physical; wptr bit 26 = wrapped */
@@ -161,46 +155,8 @@ void gx_drawdone_stats(uint64_t* total, uint64_t* max, uint64_t* n) {
 void gx_decode_sync(void);  /* gx_render.c: queued vertex decodes finished */
 static _Atomic int g_pe_det_pending;  /* SR_DETCLOCK: PE updates waiting (gx_det_deliver) */
 static struct { int finish, token, tok_irq; uint16_t tok; } g_pe_det;  /* under g_pe_lock */
-#ifdef GX_DDCHECK
-uint8_t g_ddc_line[GUEST_RAM_SIZE >> 5];
-static uint8_t g_ddc_snap[GUEST_RAM_SIZE >> 5], *g_ddc_copy;
-static atomic_int g_ddc_have;
-static void ddc_snapshot(void) {  /* GP thread, the game still waits */
-    if (!g_ddc_copy) g_ddc_copy = malloc(GUEST_RAM_SIZE);
-    memcpy(g_ddc_snap, g_ddc_line, sizeof g_ddc_snap);
-    memset(g_ddc_line, 0, sizeof g_ddc_line);
-    for (uint32_t l = 0; l < sizeof g_ddc_snap; l++)
-        if (g_ddc_snap[l]) memcpy(g_ddc_copy + l * 32, mem_phys(l * 32), 32);
-    atomic_store(&g_ddc_have, 1);
-}
-/* game thread, end of an undrawn step */
-void gx_ddc_compare(void) {
-    static unsigned steps, bad;
-    if (!atomic_exchange(&g_ddc_have, 0)) return;
-    uint32_t n[32] = {0}, lines = 0, first = 0, last = 0, runs = 0, prev = ~0u;
-    char where[400]; int len = 0; where[0] = 0;
-    for (uint32_t l = 0; l < sizeof g_ddc_snap; l++) {
-        if (!g_ddc_snap[l]) continue;
-        lines++;
-        if (!memcmp(g_ddc_copy + l * 32, mem_phys(l * 32), 32)) continue;
-        for (int k = 0; k < 5; k++) n[1 << k] += g_ddc_snap[l] >> k & 1;
-        if (l != prev + 1 && ++runs <= 12) len += snprintf(where + len, sizeof where - len, " %08X/%X", 0x80000000u + l * 32, g_ddc_snap[l]);
-        if (!first) first = l;
-        last = prev = l;
-    }
-    steps++;
-    if (first) bad++;
-    if (first || steps % 300 == 0)
-        rt_log("[ddc] step %u (%u changed something): of %u KB read, changed lines: vertices %u, lists %u, textures %u, matrices %u, palettes %u;%s",
-               steps, bad, lines / 32, n[1], n[2], n[4], n[8], n[16], where);
-    (void)last;
-}
-#endif
 static void pe_finish(void) {
     gx_decode_sync();  /* the game may reuse vertex arrays once it sees draw done */
-#ifdef GX_DDCHECK
-    ddc_snapshot();
-#endif
     {
         uint64_t t0 = atomic_exchange(&g_dd_issued, 0);
         if (t0) {
@@ -257,11 +213,12 @@ static void pe_token(uint16_t token, int irq) {
  * where no game thread is running (the CPU idles, or only a thread parked in a known wait loop runs:
  * vi.c, sched.c), or when the game reads a PE register (after the GP has caught up), so the game sees
  * them at the same place in its work every run. */
+static int g_wg_n;  /* (defined below with the write-gather pipe) */
 /* GPU work that could still wake a game thread: held PE updates, or commands the game thread wrote but
  * has not pushed to the GP yet (flushed when it idles, gx_pipe_idle) */
-int gx_det_pending(void) { return atomic_load(&g_pe_det_pending) != 0 || *(volatile int*)&g_wg.n != 0; }
-int gx_det_wg(void) { return *(volatile int*)&g_wg.n != 0; }  /* commands in the gather buffer, not pushed yet */
-int gx_det_parts(void) { return (atomic_load(&g_pe_det_pending) != 0) | (*(volatile int*)&g_wg.n != 0) << 1; }  /* diagnostics */
+int gx_det_pending(void) { return atomic_load(&g_pe_det_pending) != 0 || *(volatile int*)&g_wg_n != 0; }
+int gx_det_wg(void) { return *(volatile int*)&g_wg_n != 0; }  /* commands in the gather buffer, not pushed yet */
+int gx_det_parts(void) { return (atomic_load(&g_pe_det_pending) != 0) | (*(volatile int*)&g_wg_n != 0) << 1; }  /* diagnostics */
 int gx_det_deliver(void) {
     if (!atomic_exchange(&g_pe_det_pending, 0)) return 0;
     mtx_lock(&g_pe_lock);
@@ -345,7 +302,6 @@ static void load_indexed(int array, uint32_t v) {
     uint32_t base = g_gx.cp[0xA0 + 12 + array] & 0x3FFFFFFF, stride = g_gx.cp[0xB0 + 12 + array] & 0xFF;
     uint32_t src = 0x80000000u | (base + index * stride);
     if (g_dff_active) gx_dff_memory(src, n * 4);
-    DDC_MARK(src, n * 4, 8);
     for (uint32_t i = 0; i < n && addr + i < 0x1000; i++) {
         uint32_t w = ld32(src + 4 * i);
         if (g_gx.xf_mem[addr + i] == w) continue;
@@ -360,7 +316,6 @@ static size_t parse(const uint8_t* p, size_t len, int depth);
 static void call_display_list(uint32_t addr, uint32_t size, int depth) {
     if (depth > 4 || size > 0x4000000) return;
     if (g_dff_active) gx_dff_memory(addr, size);
-    DDC_MARK(addr, size, 2);
     const uint8_t* p = mem_phys(addr & 0x03FFFFFF);
     parse(p, size, depth + 1);
 }
@@ -376,23 +331,16 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
     int saved_depth = g_parse_depth;
     g_parse_depth = depth;
     void gx_dff_cmd(const uint8_t* p, size_t n);
-    int whole = depth > 0 && !g_dff_active;  /* a display list: from its first draw on as one draw, if it can be */
     size_t mark = 0;  /* SR_DFF: each whole command of the immediate stream is recorded after it ran */
     while (i < len) {
         if (g_dff_active && depth == 0 && i > mark) gx_dff_cmd(p + mark, i - mark);
-        g_gp_part = GPP_PARSE;
         mark = i;
         uint8_t cmd = p[i];
         size_t left = len - i;
         if (cmd == 0x00) { i++; continue; }                             /* NOP */
         if (cmd == 0x08) {                                              /* LOAD_CP_REG */
             if (left < 6) break;
-            g_gp_part = GPP_CP;
-            uint32_t reg = p[i + 1], v = rd32(p + i + 2);
-            if (g_gx.cp[reg] != v) {
-                g_gx.cp[reg] = v;
-                if (reg >= 0x50 && (reg & 0xF) < (reg < 0xA0 ? 16 : 12)) g_gx.cp_gen++;  /* not the matrix arrays */
-            }
+            g_gx.cp[p[i + 1]] = rd32(p + i + 2);
             i += 6;
             continue;
         }
@@ -403,14 +351,12 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
                 if (depth == 0) g_parse_need = 5 + 4 * n;
                 break;
             }
-            g_gp_part = GPP_XF;
             load_xf(h & 0xFFFF, p + i + 5, n);
             i += 5 + 4 * n;
             continue;
         }
         if (cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38) { /* LOAD_INDX_A..D */
             if (left < 5) break;
-            g_gp_part = GPP_XF;
             load_indexed((cmd >> 3) & 3, rd32(p + i + 1));
             i += 5;
             continue;
@@ -424,7 +370,6 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
         if (cmd == 0x44 || cmd == 0x48) { i++; continue; }              /* vertex cache invalidate */
         if (cmd == 0x61) {                                              /* LOAD_BP_REG */
             if (left < 5) break;
-            g_gp_part = GPP_BP;
             load_bp(rd32(p + i + 1));
             i += 5;
             continue;
@@ -434,11 +379,6 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
             int vat = cmd & 7, prim = (cmd >> 3) & 7;
             uint32_t count = rd16(p + i + 1);
             size_t vsize = (size_t)gx_vertex_size(vat), total = 3 + vsize * count;
-            if (whole) {
-                uint32_t made = gx_draw(GXV_PRIM_LIST, vat, (uint32_t)left, p + i, (uint32_t)vsize);
-                if (made) { g_gx.draws += made; i = len; continue; }
-                whole = 0;
-            }
             if (left < total) {
                 if (depth == 0) g_parse_need = total;
                 break;
@@ -458,14 +398,12 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
 }
 
 /* g_need (g_gpside): pending bytes needed before parsing again (the incomplete command's size) */
-unsigned long long g_pipe_bytes;  /* for the [perf] line */
+unsigned long long g_pipe_stores, g_pipe_bytes;  /* for the [perf] line */
 
 static void gp_feed(const uint8_t* p, size_t n) {
-    g_gp_part = GPP_FEED;
     pend_push(p, n);
     if (g_pend_len < g_need) return;  /* the command being written is not complete yet */
     size_t used = parse(g_pend, g_pend_len, 0);
-    g_gp_part = GPP_FEED;
     if (used) {
         memmove(g_pend, g_pend + used, g_pend_len - used);
         g_pend_len -= used;
@@ -496,7 +434,7 @@ void gx_gp_dump(void) {
            (unsigned long long)atomic_load(&g_ring_head), (unsigned long long)atomic_load(&g_ring_tail), (unsigned)gx_gp_backlog(),
            g_gp_phase == 0 ? "waiting for bytes" : g_gp_phase == 1 ? "parsing" : g_gp_phase == 2 ? "waiting for the decode helper" :
            g_gp_phase == 3 ? "waiting for a free frame" : g_gp_phase == 4 ? "handing a frame to the renderer" : "waiting for the PE lock",
-           atomic_load(&g_gp_sleeping), g_wg.n);
+           atomic_load(&g_gp_sleeping), g_wg_n);
 }
 
 #define KICK_BYTES 32768u
@@ -521,11 +459,8 @@ static void ring_push(const uint8_t* b, size_t n) {
         g_tail_seen = atomic_load_explicit(&g_ring_tail, memory_order_acquire);
     }
     size_t off = head & (RING_SIZE - 1), first = n < RING_SIZE - off ? n : RING_SIZE - off;
-    if (first == 32 && n == 32) memcpy(g_ring + off, b, 32);
-    else {
-        memcpy(g_ring + off, b, first);
-        memcpy(g_ring, b + first, n - first);
-    }
+    memcpy(g_ring + off, b, first);
+    memcpy(g_ring, b + first, n - first);
     atomic_store_explicit(&g_ring_head, head + n, memory_order_release);
     /* wake a sleeping GP thread only once a batch has built up: waking it per 32-byte burst cost the
      * game thread thousands of futex calls per frame (~7 ms of a 3-4 player frame on the Switch).
@@ -613,6 +548,7 @@ static uint8_t* g_tdata;
 static _Atomic uint32_t g_tsnap_head, g_tsnap_tail;  /* entries written / consumed, ever */
 static uint32_t g_tdata_head;                         /* data bytes written, ever (game thread) */
 static _Atomic uint32_t g_tdata_tail;                 /* data bytes released, ever (GP thread) */
+static int g_prev_bp_prefix;                          /* the previous pipe store was the 1-byte 0x61 */
 static uint32_t g_store_v64;                          /* the last BP 0x64 value stored by the game */
 unsigned long long g_tsnap_used, g_tsnap_missed;      /* [perf] */
 
@@ -638,14 +574,14 @@ static void tlut_snapshot(uint32_t v65) {
 
 /* the game thread's view of each pipe store (before it is gathered into bursts) */
 static void tlut_watch(uint32_t v, int size) {
-    if (size == 1) { g_wg.bp = (v & 0xFF) == 0x61; return; }
-    if (size == 4 && g_wg.bp) {  /* registers named here: also in ppc.h pipe_bp_watched */
+    if (size == 1) { g_prev_bp_prefix = (v & 0xFF) == 0x61; return; }
+    if (size == 4 && g_prev_bp_prefix) {
         uint32_t reg = v >> 24;
         if (reg == 0x45 && (CP_CR & 0x11) == 0x11) atomic_store(&g_dd_issued, rt_ticks());  /* draw done, for [perf] */
         else if (reg == 0x64) g_store_v64 = v;
         else if (reg == 0x65 && (CP_CR & 0x11) == 0x11) tlut_snapshot(v);  /* immediate mode only: not recorded into a display list */
     }
-    g_wg.bp = 0;
+    g_prev_bp_prefix = 0;
 }
 
 /* GP thread, BP 0x65 from the immediate stream: copy the palette the game had when it issued the
@@ -670,16 +606,18 @@ int gx_tlut_snapshot_copy(uint32_t v64, uint32_t v65, uint8_t* dst, uint32_t len
 
 /* ---- write-gather pipe ---- */
 static void pipe_write(uint32_t v, int size);
-/* the write-gather buffer (see pipe_flush below), with room for a store that crosses the 32-byte boundary */
-struct PpcPipe g_wg;
+/* the write-gather buffer (see pipe_flush below) */
+static uint8_t g_wg[32 + 4];  /* room for a store that crosses the 32-byte boundary */
+static int g_wg_n;
 void gx_pipe_write(uint32_t v, int size) {
     /* the common case first (most of the ~50,000 stores a busy frame makes): a word that neither
      * follows a BP prefix byte (tlut_watch has nothing to do) nor completes a burst */
-    if (size == 4 && !g_wg.bp && g_wg.n <= 24) {
+    if (size == 4 && !g_prev_bp_prefix && g_wg_n <= 24) {
         uint32_t be = __builtin_bswap32(v);
-        memcpy(g_wg.b + g_wg.n, &be, 4);
-        g_wg.n += 4;
-        g_wg.stores++;
+        memcpy(g_wg + g_wg_n, &be, 4);
+        g_wg_n += 4;
+        g_pipe_stores++;
+        g_pipe_bytes += 4;
         return;
     }
     uint32_t prev = g_ppc_cur_fn;
@@ -693,39 +631,38 @@ void gx_pipe_write(uint32_t v, int size) {
 static void burst_out(const uint8_t* b, int size);
 
 static void pipe_flush(void) {
-    if (g_wg.n) {
-        int n = g_wg.n;
-        g_wg.n = 0;
-        burst_out(g_wg.b, n);
+    if (g_wg_n) {
+        int n = g_wg_n;
+        g_wg_n = 0;
+        burst_out(g_wg, n);
     }
     if (g_gx_async) ring_kick();
 }
 
 static void pipe_write(uint32_t v, int size) {
     if (g_tdata) tlut_watch(v, size);
-    g_wg.stores++;
+    g_pipe_stores++;
+    g_pipe_bytes += (unsigned)size;
     if (size == 4) {  /* the common case: one big-endian word */
         uint32_t be = __builtin_bswap32(v);
-        memcpy(g_wg.b + g_wg.n, &be, 4);
-        g_wg.n += 4;
+        memcpy(g_wg + g_wg_n, &be, 4);
+        g_wg_n += 4;
     } else {
-        for (int k = 0; k < size; k++) g_wg.b[g_wg.n++] = (uint8_t)(v >> (8 * (size - 1 - k)));
+        for (int k = 0; k < size; k++) g_wg[g_wg_n++] = (uint8_t)(v >> (8 * (size - 1 - k)));
     }
-    if (g_wg.n >= 32) {  /* a full burst; a store crossing the boundary carries over */
-        burst_out(g_wg.b, 32);
-        g_wg.n -= 32;
-        memmove(g_wg.b, g_wg.b + 32, (size_t)g_wg.n);
+    if (g_wg_n >= 32) {  /* a full burst; a store crossing the boundary carries over */
+        burst_out(g_wg, 32);
+        g_wg_n -= 32;
+        memmove(g_wg, g_wg + 32, (size_t)g_wg_n);
     }
 }
 
 static void burst_out(const uint8_t* b, int size) {
-    g_pipe_bytes += (unsigned)size;
     /* into RAM at the PI write pointer: in one piece unless the FIFO wraps inside this burst */
     uint32_t w = g_pi_wptr & 0x03FFFFFF;
     uint32_t end = g_pi_end ? (g_pi_end & 0x03FFFFFF) + 32 : 0;  /* end is inclusive of the last 32 bytes */
     if (g_pi_end && w + (uint32_t)size < end && w + (uint32_t)size <= GUEST_RAM_SIZE) {
-        if (size == 32) memcpy(mem_phys(w), b, 32);  /* nearly always: a copy of known size is inline */
-        else memcpy(mem_phys(w), b, (size_t)size);
+        memcpy(mem_phys(w), b, (size_t)size);
         g_pi_wptr = (g_pi_wptr & 0x04000000) | (w + (uint32_t)size);
     } else {
         for (int k = 0; k < size; k++) {
@@ -741,11 +678,8 @@ static void burst_out(const uint8_t* b, int size) {
         }
     }
     if ((CP_CR & 0x11) == 0x11) {  /* GP read enable + linked: immediate mode */
-        mem_notes_publish();
         if (g_gx_async) ring_push(b, (size_t)size);
         else gp_feed(b, (size_t)size);
-    } else {
-        ppc_dcnote(w | 0x80000000u);  /* a display list being recorded */
     }
 }
 
@@ -832,8 +766,7 @@ void gx_init(void) {
     gx_dff_init();
     g_gx.bp_mask = 0xFFFFFF;
     mtx_init(&g_pe_lock, mtx_plain);
-    geostat_init();
-    if (getenv("SR_GX_SYNC") || g_geostat) {
+    if (getenv("SR_GX_SYNC")) {
         g_gx_async = 0;
         rt_log("[gx] SR_GX_SYNC: the FIFO is parsed on the game thread");
         return;
