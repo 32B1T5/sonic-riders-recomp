@@ -594,7 +594,7 @@ one new one was met at the end of the 2P race (320 ms). Two causes found, **fixe
 - `python configure.py --target vita ...` defines `VITA_PORT`: `vita/src/runtime/` takes the place of the shared files with the same name, small
   additions elsewhere stand under `#ifdef VITA_PORT`, `ppc.h` includes `ppc_vita.h`, and `gcrecomp.py --vita` writes its code to `build/gen_vita`.
 - `--target host --vita-port`: the PC program with the same code (`build/host-mingw-vita`), without `PPC_NO_ENTER`, so RAM hashes can be compared.
-  For PC pictures with the Vita's opponents: `--gen-opt "2 -DPPC_NO_ENTER"`.
+  For PC pictures with the Vita's opponents: after `configure.py`, put `-DPPC_NO_ENTER` behind `-fwrapv` in `build.ninja`.
 - `python vita/tools/check_separate.py [<author's commit>]`: without the `VITA_PORT` blocks every shared runtime file must be the author's text.
 - Icon and LiveArea come from the project's fan-made icon (`setup/icon.png`, credited in README), made while building (`vita/tools/livearea.py`).
   Any .vpk holds game code: never commit or share. The Vita accepts only 8-bit palette PNGs of the exact sizes.

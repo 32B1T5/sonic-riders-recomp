@@ -150,3 +150,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Start-up:** the renderer is ready in 0.3 s instead of 6.8 s, all 53 shaders come from the card [confirmed].
 - **`SR_DEBUG=1`** in env.txt switches logs, captures and the queue of runs on; all in `ux0:data/sonicriders/debug/`. Off: one `sonicriders.log`, empty
   or with the error that closed the game. The list of materials moved into `shaders/`.
+- **Runs 54 / 55 after the fix:** both races to the end. Speed 76 / 75 % (45.5 / 45.2 steps/s; before the merge 75 / 73 %), no shader compiled in a
+  race, menu without holes, all files in `debug/` [confirmed, one run each].
+- The racers' places differ from run 50's at four race captures. Cause: the merge. A PC build with `PPC_NO_ENTER` changed in the same way, and run 54
+  follows the new PC pictures as run 50 followed the old ones (4-18 % of the values differ, the effects not drawn yet; 26-46 % against the other)
+  [confirmed].
