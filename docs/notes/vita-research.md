@@ -501,7 +501,7 @@ of the ~54,000 calls per drawn + undrawn step), `-DPPC_NO_ENTER` (no trace / pro
   each) in the races; the intro video changes its textures. A GP thread still reading them would draw, or parse, half-new data.
   The safe way is a faster GP thread (~24 ms per drawn frame for ~4,700 small draws), which the renderer needs anyway.
 
-### Whole display lists as one draw (`gx_vc_list`, 2026-12-27) [output confirmed on PC; speed on the Vita not measured yet]
+### Whole display lists as one draw (`gx_vc_list`, 2026-12-27) [output confirmed on PC; GP thread gain confirmed on the Vita, two runs each]
 
 - Where the GP thread's time goes, run 43 (`SR_GPPROF=1`, 30 fps mode, 1P / 2P, % of its busy time): finding kept vertices 25 / 22, parsing
   20 / 18, push 10 / 11, state 8 / 7, converting 7 / 11, draw setup 7 / 7, XF registers 4 / 5, texture hash 4 / 5.
@@ -511,6 +511,19 @@ of the ~54,000 calls per drawn + undrawn step), `-DPPC_NO_ENTER` (no trace / pro
   changed page converts the whole list again (~3,500 vertices per frame instead of ~1,900).
 - Checked on PC with `SR_VCACHE=1`: 11,306 RAM hashes and 74 captures identical; `SR_DECODECHECK=1`: 187 M vertices, 0 mismatches. The Vita
   renderer's side (gxm_vita.c, indices from the kept block) compiles but **has not drawn yet**.
+
+Same program, runs 44-47 alternated, 30 fps mode, no renderer, CPU 500 / bus 222 / GPU 222 / xbar 166:
+
+| Mean of two runs (each run) | Whole lists | `SR_VCLIST=0` | |
+| --- | --- | --- | --- |
+| 1P GP thread, ms per drawn frame (all windows of the race) | **6.9** (6.87, 6.95) | 18.9 (18.91, 18.86) | -63 % |
+| 2P GP thread | **7.3** (7.39, 7.18) | 15.9 (15.39, 16.48) | -54 % |
+| 1P steps/s (60 = full speed) | 45.5 (47.12, 43.78), **76 %** | 42.2 (43.55, 40.83), 70 % | likely faster |
+| 2P steps/s | 45.8 (45.08, 46.44), **76 %** | 44.2 (44.64, 43.71), 74 % | likely faster |
+| 1P / 2P draw done after the game asks, ms | 1.2 / 1.1 | 2.9 / 1.6 | |
+
+- The speed gain is about the size of the difference between two runs of the same settings (up to 3.3 steps/s), so its size is uncertain.
+- A drawn + undrawn step is now 40-44 ms of game work in 33.3 allowed, and the wait is ~1 ms: what is left is the game's own code, ~1.25x.
 
 ## First picture: GXM renderer in plain colours (stage 5, 2026-12-27, PCH-1101) [confirmed in one run, 1P race]
 

@@ -662,6 +662,7 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Not done, on purpose:** dropping the game's wait for the draw done (~5 ms per pair of steps). A PC check showed the game changes vertices and
   display lists of the last picture right after it. Next: a faster GP thread.
 - **GP thread:** a Vita round with `SR_GPPROF=1` put ~65 % of its 1P race time in per-strip work. A whole display list (~16 strips) is now one kept draw
-  (`SR_VCLIST`, with kept vertices only). PC with `SR_VCACHE=1`: identical (11,306 RAM hashes, 74 captures, 187 M vertices) [confirmed]. Not run on the Vita.
-  That round, with the profiler on, ran at 67 / 75 % (1P / 2P), so 72 % is not repeated yet.
-- Unproven: any route but the demo; speed with a picture; the handler on a real access of the game. 1.4x to go.
+  (`SR_VCLIST`, with kept vertices only). PC with `SR_VCACHE=1`: identical (11,306 RAM hashes, 74 captures, 187 M vertices) [confirmed].
+  Vita, two runs each, alternated, CPU 500 / GPU 222: GP thread 18.9 -> 6.9 ms (1P), 15.9 -> 7.3 ms (2P) [confirmed]; speed 70 -> 76 % (1P),
+  74 -> 76 % (2P) [likely: runs differ by as much]. The Vita's picture with it was not drawn yet.
+- Unproven: any route but the demo; speed with a picture; the handler on a real access of the game. ~1.25x to go.

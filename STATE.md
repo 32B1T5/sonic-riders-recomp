@@ -105,10 +105,10 @@ PS4/PS5 on hold; iOS paused by the user.
 - Stage 5, first picture (gxm_vita.c, plain colours, no textures): **tested on the Vita 2026-12-27**, one run: the 1P race matches the
   PC in five frames; sending 6.9 ms (1P) / 5.3 ms (2P), GPU 8.0 / 7.1 ms per frame (gate of 15 ms met). Open: split screen not
   compared, holes in the title screen's panels (frames 8100, 8700).
-- Game logic (the user's choice before stage 6), 30 fps mode, no renderer: **41 % -> 72 % speed** on the Vita, 1P and 2P (last step: one run).
+- Game logic (the user's choice before stage 6), 30 fps mode, no renderer: **41 % -> 76 % speed** on the Vita, 1P and 2P (two runs, 73-79 %).
   Test switches, off by default; PC route identical. A fault handler makes the unchecked memory code safe (tested with provoked faults).
-  1.4x to go. **Next:** the game core waits ~5 ms per drawn + undrawn step for the GP thread; the wait itself must stay (checked on PC), so the
-  GP thread now draws a whole display list at once (`gx_vc_list`; identical on PC, **not run on the Vita**: compare SR_VCLIST=0/1); then hand-written versions of the heaviest drawing functions; then the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
+  ~1.25x to go. The GP thread draws a whole display list at once (`gx_vc_list`): 19 -> 7 ms per drawn frame (1P), so the game hardly waits for it
+  now (the wait itself must stay, checked on PC); its picture on the Vita is **not drawn yet**. **Next:** textures (stage 6) or hand-written versions of the heaviest drawing functions; then the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
   notes/vita-research.md, "Third cut".
 
 ## Online play (not worked on 2026-11-07; after the release)
