@@ -417,9 +417,19 @@ static void hle_frame_end_mode(Cpu* c, int mode, int skipped) {
 
     if (mode == FR_30) {
         st32(GAME_FRAME_MODE, 1);  /* the frame end toggles the skip flag: drawn and undrawn in turn */
+        int late = 0;
+#ifdef __vita__  /* most frames are late there: waiting for one more retrace cost ~11 ms per drawn frame */
+        static uint32_t last_present;
+        late = !skipped && vi_field_count() - last_present >= 2;
+        g_present_now = late ? ld32(OS_CURRENT_THREAD) : 0;
+#endif
         f_8000610C_orig(c);
+#ifdef __vita__
+        g_present_now = 0;
+        if (!skipped) last_present = vi_field_count();
+#endif
         set_steps(2.0f);  /* scene resets set this too; a change in the middle of a race does not wait for one */
-        stats(!skipped, 0);
+        stats(!skipped, late);
         return;
     }
 

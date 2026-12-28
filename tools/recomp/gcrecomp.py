@@ -58,6 +58,13 @@ COUNT = os.environ.get("RECOMP_COUNT", "0") == "1"
 # (0x80000000-0xBFFFFFFF) in a counting build: they use the ...k forms of ppc.h, without device test and address mask
 RAMSITES = os.environ.get("RECOMP_RAMSITES")
 _MEM = re.compile(r"\b(ld8|ld16|ld32|ld64|st8|st16|st32|st64|ldf32|ldf64|stf32|stf64)r?\(|\b(psq_load_lg?|psq_store_lg?)\(")
+# RECOMP_PIPE=1: stores that look like GX pipe stores test for the pipe's address first (ppc.h st32p)
+PIPE = os.environ.get("RECOMP_PIPE", "0") == "1"
+# RECOMP_INLINE=<n>: the hot files get their own inline copies (i_<address>) of the loop-free leaf functions of up to n
+# instructions that they call
+INLINE = int(os.environ.get("RECOMP_INLINE", "0"))
+_CALLSITE = re.compile(r"(?<!return )\bf_([0-9A-F]{8})\(c\);")
+_STORE = re.compile(r"\b(st8|st16|st32|stf32|psq_store_l)\(")
 CRPRIV = os.environ.get("RECOMP_CRPRIV", "0") == "1"  # leaflocal.private_cr
 # RECOMP_GQRCONST=1: paired loads and stores whose GQR the same function set to a constant get that value (ppc.h psq_*_lg)
 GQRCONST = os.environ.get("RECOMP_GQRCONST", "0") == "1"
@@ -381,12 +388,14 @@ class GcRecompiler:
             out.append("void f_%08X(Cpu* __restrict c) { hle_%s(c); }\n" % (start, self.hooks[start]))
         out += ["void %s(Cpu* __restrict c) {" % fname, "    PPC_ENTER(0x%08Xu);" % start]
         tail_wb = ""
+        local = False
         stmts = [s for _, _, s in body]
         if LEAF and not plain and leaflocal.eligible(stmts):
             prologue, stmts, tail_wb = leaflocal.transform(stmts, fstates)
             body = [(a, w, s) for (a, w, _), s in zip(body, stmts)]
             out += ["    %s" % p for p in prologue]
             self.leaf_count += 1
+            local = True
         elif NONLEAF and not plain:
             done = leaflocal.transform_nonleaf(stmts, [a for a, _, _ in body], fstates)
             if done:
@@ -394,12 +403,13 @@ class GcRecompiler:
                 body = [(a, w, s) for (a, w, _), s in zip(body, stmts)]
                 out += ["    %s" % p for p in prologue]
                 self.nonleaf_count += 1
-                priv = leaflocal.private_cr(stmts, [a for a, _, _ in body], self.labels) if CRPRIV else None
-                if priv:
-                    out += ["    %s" % p for p in priv[0]]
-                    body = [(a, w, s) for (a, w, _), s in zip(body, priv[1])]
-                    tail_wb = (tail_wb + " " + priv[2]).strip()
-                    self.crpriv_count += 1
+                local = True
+        priv = leaflocal.private_cr(stmts, [a for a, _, _ in body], self.labels) if CRPRIV and local and not any("uint8_t cr" in p for p in out) else None
+        if priv:
+            out += ["    %s" % p for p in priv[0]]
+            body = [(a, w, s) for (a, w, _), s in zip(body, priv[1])]
+            tail_wb = (tail_wb + " " + priv[2]).strip()
+            self.crpriv_count += 1
         # reads of ppc_fs locals are double (PPC_FD): C would do an expression whose operands are all
         # float in float (ps_madd's to_single(a * c + b) rounded the product); in PPC_SOP the cast back
         # to float is exact and the compiler drops it
@@ -420,6 +430,8 @@ class GcRecompiler:
             body = [(a, w, _PROF_CALL.sub(mark, s)) for a, w, s in body]
         gqr = self.const_gqrs(body) if GQRCONST else {}
         leader = True
+        # bases computed as <0xCC01xxxx> - 0x8000 (addi) or used with that displacement: a guess, tested at run time
+        pipe_base = {w >> 21 & 31 for _, w, _ in body if w >> 26 == 14 and w & 0xFFFF == 0x8000} if PIPE else None
         for a, w, s in body:
             if gqr and "psq_" in s:
                 s = _PSQ.sub(lambda m: "%s_lg(%s, %s, 0x%08Xu)" % (m[1], m[2], m[3], gqr[int(m[3])]) if int(m[3]) in gqr else m[0], s)
@@ -433,6 +445,10 @@ class GcRecompiler:
                     out.append("    g_site = 0x%08Xu;" % a)
                 elif a in self.ram_sites:
                     s = _MEM.sub(lambda m: (m[1] or m[2]) + "k(", s)
+                elif PIPE and w >> 26 in (36, 37, 38, 44, 52, 60):
+                    disp = w & (0xFFF if w >> 26 == 60 else 0xFFFF)
+                    if (disp == 0x8000 and w >> 26 != 60) or (disp == 0 and w >> 16 & 31 in pipe_base):
+                        s = _STORE.sub(lambda m: m[1] + "p(", s)
             out.append("    %s /* %08X: %08X */" % (s, a, w))
         if self.cur_end < self.img.region_end(start):
             nxt = ("f_%08X_orig" if self.cur_end in self.hooks else "f_%08X") % self.cur_end
@@ -440,6 +456,8 @@ class GcRecompiler:
         else:
             out.append("    ppc_unimplemented(c, 0x%08Xu, 0); /* fell off end of text */" % self.cur_end)
         out.append("}")
+        if CRPRIV:
+            out = leaflocal.private_ctr(out)
         return "\n".join(out), len(body)
 
     def const_gqrs(self, body):
@@ -546,15 +564,34 @@ class GcRecompiler:
         order = hot + [e for e in self.sorted_entries if e not in hot_set]
         self.hot_count = len(hot)
         files, cur, n = [], [], 0
+        leaves, hot_files = {}, 0
         for k, start in enumerate(order):
             src, count = self.emit_function(start)
+            if INLINE and count <= INLINE and start not in self.hooks:
+                lines = src.split("\n")
+                # ends in blr, so the fall-through line after it is unreachable
+                if "4E800020 */" in lines[-3] and not re.search(r"f_\w+\(c\)|hle_|site_|ppc_dispatch|ppc_unimpl|PPC_LOOP", "\n".join(lines[1:-2])):
+                    leaves[start] = "\n".join(["static inline __attribute__((always_inline)) void i_%08X(Cpu* __restrict c) {" % start] + lines[1:-2] + ["}"])
             cur.append(src)
             n += count
             if n >= per_file or k + 1 == len(hot):  # the hot functions get files of their own
                 files.append(cur)
                 cur, n = [], 0
+                if k + 1 == len(hot):
+                    hot_files = len(files)
         if cur:
             files.append(cur)
+        for i in range(hot_files if INLINE else 0):
+            used = set()
+
+            def inline(m):
+                a = int(m[1], 16)
+                if a not in leaves:
+                    return m[0]
+                used.add(a)
+                return "i_%08X(c);" % a
+            funcs = [_CALLSITE.sub(inline, f) for f in files[i]]
+            files[i] = [leaves[a] for a in sorted(used)] + funcs
         for i, funcs in enumerate(files):
             path = os.path.join(outdir, "code_%03d.c" % i)
             text = '#include "funcs.h"\n\n' + "\n\n".join(funcs) + "\n"

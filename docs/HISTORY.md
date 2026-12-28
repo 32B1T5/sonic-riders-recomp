@@ -649,3 +649,14 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - Unproven: any route but the demo; a listed access that meets a device crashes. ScePerf counters crashed the app at start (removed).
 - Still 1.56x to go. About 16-18 ms of a drawn step do not shrink with the instruction count [uncertain]; the 333 MHz run meant to test
   that ran at 500. The Vita's file server stopped answering once, before run 34, and came back.
+
+## 2026-12-27 (late night): Vita: race at 72 % speed, and a safety net for the cheap memory code
+
+- **Fault handler:** an unchecked access to a device is redone the slow way instead of crashing. The first test passed silently: a system block sat
+  where the access should fault. The guest window moved to 0x91000000. Hardware: 0 errors, 11 of 11 faults redone [confirmed].
+- **Extra wait:** the 30 fps mode waited for one more retrace after every late frame. Removed on the Vita.
+- **Cheaper code, off by default:** short GX pipe stores, CTR in locals, dense jump tables, inline leaf functions, no entry cost.
+- **Found on the way:** the new jump tables cost 133 functions their local registers; seen through one dead stack word that differed from the PC reference.
+- **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode, no renderer: 55 % -> 67 / 71 %
+  -> 72 / 72 % speed (1P / 2P) [likely: one run each].
+- Unproven: any route but the demo; speed with a picture; the handler on a real access of the game. 1.4x to go.

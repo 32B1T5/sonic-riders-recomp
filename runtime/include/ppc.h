@@ -118,12 +118,16 @@ void ppc_preempt(Cpu* c);
 /* the guest function entered last, or a PROF_* tag (runtime.h) while the runtime works: what the
    Switch's sampling profiler reads (SR_PROFILE) */
 /* g_ppc_cur_fn, g_ppc_cur_lr (above): and its return address */
+#ifdef PPC_NO_ENTER  /* no trace, no profile by function; interrupts wait for the next loop back-edge */
+#define PPC_ENTER(a) ((void)0)
+#else
 #define PPC_ENTER(a) do {                                                     \
         g_ppc_cur_fn = (a);                                                   \
         g_ppc_cur_lr = c->lr;                                                 \
         if (__builtin_expect(g_ppc_trace, 0)) ppc_trace_enter(a);             \
         if (__builtin_expect(g_core_preempt[0], 0)) ppc_preempt(c);           \
     } while (0)
+#endif
 
 /* guest mods (docs/mod-sdk-v2.md; game code generated with recomp.py --mod-hooks): every function body
    checks its flag byte; a set flag means a mod hooks or replaces it, and ppc_mod_run (c->pc = the
@@ -234,6 +238,29 @@ static inline PPC_ALWAYS_INLINE void st64r(uint32_t ea, uint64_t v) { v = __buil
 #else
 #define PPC_PTRK(ea) ppc_ptr(ea)
 #endif
+/* The GX write-gather buffer (gx_fifo.c). Stores that look like pipe stores (gcrecomp.py RECOMP_PIPE) test for the pipe's
+ * address first and go into the buffer inline; gx_pipe_write takes those that complete a 32-byte burst and the BP
+ * registers it watches (tlut_watch). */
+extern struct PpcPipe { uint8_t b[32 + 4]; int n; int bp; unsigned stores; } g_wg;  /* bp: the last store was the byte 0x61 */
+void gx_pipe_write(uint32_t v, int size);
+#define PPC_PIPE 0xCC008000u
+static inline PPC_ALWAYS_INLINE int pipe_bp_watched(uint32_t v) { v >>= 24; return v == 0x45 || v == 0x64 || v == 0x65; }
+static inline PPC_ALWAYS_INLINE void pipe8(uint8_t v) {
+    if (__builtin_expect(g_wg.n > 30, 0)) { gx_pipe_write(v, 1); return; }
+    g_wg.b[g_wg.n++] = v; g_wg.bp = v == 0x61; g_wg.stores++;
+}
+static inline PPC_ALWAYS_INLINE void pipe16(uint16_t v) {
+    if (__builtin_expect(g_wg.n > 29, 0)) { gx_pipe_write(v, 2); return; }
+    v = __builtin_bswap16(v); memcpy(g_wg.b + g_wg.n, &v, 2); g_wg.n += 2; g_wg.bp = 0; g_wg.stores++;
+}
+static inline PPC_ALWAYS_INLINE void pipe32(uint32_t v) {
+    if (__builtin_expect(g_wg.n > 27 || (g_wg.bp && pipe_bp_watched(v)), 0)) { gx_pipe_write(v, 4); return; }
+    v = __builtin_bswap32(v); memcpy(g_wg.b + g_wg.n, &v, 4); g_wg.n += 4; g_wg.bp = 0; g_wg.stores++;
+}
+static inline PPC_ALWAYS_INLINE void st8p(uint32_t ea, uint8_t v) { if (__builtin_expect(ea == PPC_PIPE, 1)) pipe8(v); else st8(ea, v); }
+static inline PPC_ALWAYS_INLINE void st16p(uint32_t ea, uint16_t v) { if (__builtin_expect(ea == PPC_PIPE, 1)) pipe16(v); else st16(ea, v); }
+static inline PPC_ALWAYS_INLINE void st32p(uint32_t ea, uint32_t v) { if (__builtin_expect(ea == PPC_PIPE, 1)) pipe32(v); else st32(ea, v); }
+
 static inline PPC_ALWAYS_INLINE uint8_t ld8k(uint32_t ea) { return *PPC_PTRK(ea); }
 static inline PPC_ALWAYS_INLINE uint16_t ld16k(uint32_t ea) { uint16_t v; memcpy(&v, PPC_PTRK(ea), 2); return __builtin_bswap16(v); }
 static inline PPC_ALWAYS_INLINE uint32_t ld32k(uint32_t ea) { uint32_t v; memcpy(&v, PPC_PTRK(ea), 4); return __builtin_bswap32(v); }
@@ -297,6 +324,7 @@ static inline PPC_ALWAYS_INLINE double ldf32r(uint32_t ea) { return (double)u32_
 static inline PPC_ALWAYS_INLINE double ldf64r(uint32_t ea) { return u64_as_f64(ld64r(ea)); }
 static inline PPC_ALWAYS_INLINE void stf32r(uint32_t ea, double d) { st32r(ea, f32_as_u32((float)snan_chk64(d, ea, 1))); }
 static inline PPC_ALWAYS_INLINE void stf64r(uint32_t ea, double d) { st64r(ea, f64_as_u64(d)); }
+static inline PPC_ALWAYS_INLINE void stf32p(uint32_t ea, double v) { if (__builtin_expect(ea == PPC_PIPE, 1)) pipe32(f32_as_u32((float)v)); else stf32(ea, v); }
 static inline PPC_ALWAYS_INLINE double ldf32k(uint32_t ea) { return (double)u32_as_f32(ld32k(ea)); }
 static inline PPC_ALWAYS_INLINE double ldf64k(uint32_t ea) { return u64_as_f64(ld64k(ea)); }
 static inline PPC_ALWAYS_INLINE void stf32k(uint32_t ea, double d) { st32k(ea, f32_as_u32((float)d)); }
@@ -720,6 +748,14 @@ static inline __attribute__((always_inline)) void psq_store_lk(Cpu* c, double v0
     if (!((PPC_GQR_STATIC_FLOAT >> i) & 1)) { psq_store_l(c, v0, v1, ea, w, i); return; }
     st32k(ea, f32_as_u32((float)v0));
     if (!w) st32k(ea + 4, f32_as_u32((float)v1));
+}
+static inline __attribute__((always_inline)) void psq_store_lp(Cpu* c, double v0, double v1, uint32_t ea, int w, int i) {
+    if (__builtin_expect(ea == PPC_PIPE, 1) && (((PPC_GQR_STATIC_FLOAT >> i) & 1) || (c->gqr[i] & 7) < 4)) {
+        pipe32(f32_as_u32((float)v0));
+        if (!w) pipe32(f32_as_u32((float)v1));
+        return;
+    }
+    psq_store_l(c, v0, v1, ea, w, i);
 }
 /* the GQR was set to g (a constant) by the same function: the format is known when compiling */
 #define PSQ_LG(ram)                                                                                              \

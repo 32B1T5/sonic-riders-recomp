@@ -333,6 +333,8 @@ void rt_thread_pin(int core) {
 
 /* ---- guest memory window (ppc_mem_base_var is defined in memory.c) ---- */
 #define WINDOW_SIZE 0x20010000u
+void fault_init(void);
+void fault_report(void);
 void mem_init(void) {
     vita_mark("mem_init: reserving the guest window");
 #ifdef PPC_VITA_BASE
@@ -354,6 +356,7 @@ void mem_init(void) {
         memset((uint8_t*)w + r[i].start, 0, r[i].size);
     }
     ppc_mem_base_var = (uint8_t*)w;
+    fault_init();
     vita_mark("mem_init done");
     rt_log("[mem] guest window at %p (kubridge reservation, %u MiB)", w, WINDOW_SIZE >> 20);
 }
@@ -401,6 +404,7 @@ static int stall_thread(void* arg) {
             for (int k = 0; k < ng && len < (int)sizeof line - 32; k++)
                 if (g[k].us >= 10000) len += snprintf(line + len, sizeof line - len, " %p:%u", g[k].fn, (unsigned)(g[k].us / 10000));
             rt_log("[vita] CPU ms/s by thread start function:%s", len ? line : " (none)");
+            fault_report();
         }
         if (f != last) {
             if (reported) rt_log("[stall] frames again after %u s", still);

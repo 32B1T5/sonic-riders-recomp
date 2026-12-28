@@ -1087,18 +1087,18 @@ static void efb_copy(uint32_t v) {
                 sched_stats(&idle, &late_avg, &late_max);
                 rt_log("[perf]   draws/frame using indirect textures %llu (dynamic matrices not implemented), fog %llu (not implemented), Z textures %llu (not implemented)",
                        g_feat_ind / 120, g_feat_fog / 120, g_feat_ztex / 120);
-                extern unsigned long long g_pipe_stores, g_pipe_bytes;
+                extern unsigned long long g_pipe_bytes;
                 static unsigned long long st0, by0;
                 static uint64_t draw_t0;
                 static unsigned long long verts0;
                 uint64_t gx_gp_busy_ticks(void);
                 rt_log("[perf]   GX pipe: %llu stores/frame (%llu KB); draw processing %.2f ms/frame (lookups included), "
-                       "%llu vertices/frame; GP thread busy %.2f ms/frame", (g_pipe_stores - st0) / 120,
+                       "%llu vertices/frame; GP thread busy %.2f ms/frame", (unsigned long long)(g_wg.stores - (unsigned)st0) / 120,
                        (g_pipe_bytes - by0) / 120 >> 10, (g_draw_total - draw_t0) * 1000.0 / 40500000.0 / 120,
                        (g_verts_total - verts0) / 120, gx_gp_busy_ticks() * 1000.0 / 40500000.0 / 120);
                 draw_t0 = g_draw_total;
                 verts0 = g_verts_total;
-                st0 = g_pipe_stores;
+                st0 = g_wg.stores;
                 by0 = g_pipe_bytes;
                 {
                     extern unsigned long long g_tsnap_used, g_tsnap_missed;

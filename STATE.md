@@ -105,12 +105,11 @@ PS4/PS5 on hold; iOS paused by the user.
 - Stage 5, first picture (gxm_vita.c, plain colours, no textures): **tested on the Vita 2026-12-27**, one run: the 1P race matches the
   PC in five frames; sending 6.9 ms (1P) / 5.3 ms (2P), GPU 8.0 / 7.1 ms per frame (gate of 15 ms met). Open: split screen not
   compared, holes in the title screen's panels (frames 8100, 8700).
-- The game's 30 fps mode runs at **41 %** speed on the Vita (drawn + undrawn step 71 ms, 33.3 allowed): the game thread must get ~2.1x
-  faster. The user chose the game logic before stage 6 (textures).
-- Game logic (**test switches, off by default**): first cut 20-24 % faster on the Vita (50 % speed, two runs each way), second cut 54 % (three
-  runs); both identical to before on the PC route. Not usable by players yet: a wrongly listed memory access would crash. Still
-  1.56x to go; fewer instructions alone cannot reach it (notes/vita-research.md, "Cheaper recompiled code"). **Next, the user's
-  decision:** make the cuts safe and hand-write the drawing preparation (22-24 ms per picture), or go on to stage 6 (textures).
+- Game logic (the user's choice before stage 6), 30 fps mode, no renderer: **41 % -> 72 % speed** on the Vita, 1P and 2P (last step: one run).
+  Test switches, off by default; PC route identical. A fault handler makes the unchecked memory code safe (tested with provoked faults).
+  1.4x to go. **Next:** ~5 ms per drawn + undrawn step the game core waits for the GP thread (draw done); then hand-written versions of the
+  heaviest drawing functions; then the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
+  notes/vita-research.md, "Third cut".
 
 ## Online play (not worked on 2026-11-07; after the release)
 

@@ -322,7 +322,7 @@ PCH-2000 at CPU 500 / bus 222 / GPU 222 / xbar 166, `SR_PERFTEST=1`, probe witho
   base global) + `bic` + `ldr` + `rev`. GCC reloads the global after every guest store (generated code uses
   `-fno-strict-aliasing`) and after each device-path call. (r1/r13-based accesses already skip the device test:
   `RECOMP_STACKRAM`.)
-- **Fixed memory base** (`configure.py --vita-base`, default `0x90000000`, an ARM immediate): mem_init asks
+- **Fixed memory base** (`configure.py --vita-base`, default `0x91000000`, an ARM immediate; 0x90000000 until 2026-12-27): mem_init asks
   kubridge for the window at that address (it honours the request; it was at 0x8E400000 before) and stops if it
   lands elsewhere; ppc.h makes `PPC_MEM_BASE` a constant on the Vita, so an access is `bic; add #base; ldr; rev`.
   Text -0.3%, eboot -4%. A/B in one session, alternating (game ms per step mean / median):
@@ -463,10 +463,39 @@ them paid for the device test and the address mask.
   Drawing every third step would need 50 ms for 67 (1P) / 65 (2P): 75-77 % speed at most, calculated, not tried.
 - Memory-wait test at CPU 333: not done. Run 37 asked for 333 MHz and the console stayed at 500 (likely the overclock plugin's setting),
   so it counts as a third run of the second cut.
-- **Not ready for players:** the list of sites comes from one demo route and is game-derived (local file, never commit). A listed site that
-  meets a device or uncached address would crash. It needs a fault handler (kubridge has one to register) or a proof per site.
+- The list of sites comes from one demo route and is game-derived (local file, never commit). A listed site that meets a device or
+  uncached address is caught by the fault handler below.
 - Tried without gain: `RECOMP_FLOATLOC=1` + `PPC_FLOAT_LOCALS` on top (8.80 M, more). ScePerf counters crashed the app at start; cause
   not confirmed, do not use them.
+
+### Third cut: a safety net, no waiting on late frames, cheaper calls (2026-12-27, late night)
+
+**Fault handler** (`fault_vita.c`, kubridge abort handler) [confirmed on the console: `SR_VITA_FAULTTEST=1`, 0 errors, 11 of 11 faults
+redone, 2.9 us each]. An unchecked access to a device or to the uncached mirror faults; the handler decodes the Thumb-2 load or store, does
+it through `ld32`/`st32` and goes on. The decoder agrees with the disassembler on 25,667 distinct instructions of the hot files
+(`tools/vita/fault_test.py`). No real access of the demo race has needed it yet.
+- It only works where nothing is mapped: a wrong access must fault. With the window at 0x90000000 the uncached mirror fell on system blocks
+  at 0xD0001000-0xD0040000 and passed silently; the window is now at **0x91000000**. kubridge cannot reserve the mirror's range
+  (0x80024804), so `check_unmapped` looks at start (12 ms) and every 10 s and stops the program if something appears there.
+
+**Waiting:** the 30 fps mode waited for one more retrace after a late frame (~11 ms per drawn frame). On the Vita a late frame is
+now presented at once (frame_pacing.c, as the Auto mode does).
+
+**Cheaper code** (switches, off by default): `RECOMP_PIPE=1` (GX pipe stores inline, ~32,500 per drawn step), CTR in a local and `bctr`
+tables as dense C switches (part of `RECOMP_CRPRIV`), `RECOMP_INLINE=32` (the hot files get inline copies of small leaf functions: a third
+of the ~54,000 calls per drawn + undrawn step), `-DPPC_NO_ENTER` (no trace / profile / interrupt check at function entry; loops keep it).
+
+| 30 fps mode, no renderer, CPU 500 / bus 222 / GPU 222 / xbar 166, one run each | 1P drawn / undrawn ms, speed | 2P |
+| --- | --- | --- |
+| second cut + fault handler, sampler on (38) | 35.5 / 14.4, 55 % | 36.7 / 13.2, 55 % |
+| + pipe, CTR, no extra wait, sampler on (41) | 31.0 / 14.9, 67 % | 31.6 / 12.9, 71 % |
+| + 133 functions repaired, inline, no entry cost (42) | 28.1 / 13.5, 72 % | 31.1 / 12.7, 72 % |
+
+- PC demo route with all of it except `PPC_NO_ENTER` (Vita only: it moves when interrupts are taken): 11,306 RAM hashes and 74 captures identical.
+- **Pitfall:** the other passes know only the plain `switch (c->ctr)`. Writing the dense switch first silently cost 133 functions their local
+  registers; it showed as one dead stack word (8022BEAC) in 4 of 11,306 steps. `private_ctr` must run last.
+- A drawn + undrawn step is 41.5 ms of work (1P) but takes 46.4 ms: the game core has no ready thread for the rest, mostly while the GP
+  thread still has work queued (draw done arrives ~5 ms after the game asks) [likely]. Next target.
 
 ## First picture: GXM renderer in plain colours (stage 5, 2026-12-27, PCH-1101) [confirmed in one run, 1P race]
 

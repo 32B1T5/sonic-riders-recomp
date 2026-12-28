@@ -35,6 +35,7 @@ functions or macros (line numbers drift). Sizes are approximate line counts.
 |---|---|---|
 | PC + Android input (SDL pads, keyboard, triggers) | host/input_sdl.c (260) | `stick8`, `trigger`, `read_gamepad`, `input_pump` |
 | Vita: cost of the recompiled code, cheaper memory/CR code | tools/vita/codecost.py, recomp/leaflocal.py, gcrecomp.py, ppc.h | `report`, `private_cr`, `const_gqrs`, `ld32k` |
+| Vita: unchecked accesses that hit a device | vita/fault_vita.c, tools/vita/fault_test.py | `fault_handler`, `check_unmapped` |
 | Vita renderer (GXM), frame queue | vita/gxm_vita.c, vita/null_vita.c | `gxm_frame`, `draw_uniforms`, `apply_state`, `present` |
 | PC renderer (GL) | host/render_gl.c (930) | |
 | PC/Android platform glue | host/platform_host.c | |

@@ -33,7 +33,7 @@ from ninja_syntax import Writer  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--target", choices=["host", "switch", "android", "vita"], default="host")
 ap.add_argument("--vitasdk", default="", help="vita: VitaSDK folder ($VITASDK; kubridge package installed)")
-ap.add_argument("--vita-base", default="0x90000000", help="vita: reserve the guest window at this fixed address (hex, an ARM immediate) and use it as a constant in all code (default; 4-9%% less game time per step); none: placed by the system, base read from a global")
+ap.add_argument("--vita-base", default="0x91000000", help="vita: reserve the guest window at this fixed address (hex, an ARM immediate) and use it as a constant in all code (default; 4-9%% less game time per step); none: placed by the system, base read from a global")
 ap.add_argument("--toolchain", choices=["msvc", "mingw", "linux"],
                 default="linux" if sys.platform.startswith("linux") else "msvc", help="host compiler setup")
 ap.add_argument("--cc", default="", help="C compiler command (host, --toolchain linux), e.g. clang or \"zig cc\"")

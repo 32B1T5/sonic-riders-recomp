@@ -37,7 +37,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 
 **Profiling and performance**
 - `SR_PROFILE=1`: PC sampling profiler (`tools/profile_report.py`); Switch `[profile]` lines every 10 s ("last function entered": a caller's work after a call is charged to the callee). `SR_PROFILE_WINDOW=FROM,TO`, `SR_PROFILE_OUT=<path>` (PC).
-- Vita (env.txt): `SR_VITA_NULL=1` runs without a picture (gxm_vita.c not started); `SR_PROFILE=1` as on the Switch (core 1, 40 entries + PROF tag shares; `SR_PROFILE_SECS=N` report period); `SR_GX_TIMERS=1` turns on the per-draw `[perf]` timers (off there: a clock read costs ~0.7 us); `SR_VITA_UNCACHED=0` (frame vertex arrays on the heap, not uncached memory), `SR_VITA_CPU`, `SR_VITA_STALLCORE` (docs/notes/vita-research.md).
+- Vita (env.txt): `SR_VITA_FAULTTEST=1` lists the process's memory blocks and tests the fault handler at start; `SR_VITA_NULL=1` runs without a picture (gxm_vita.c not started); `SR_PROFILE=1` as on the Switch (core 1, 40 entries + PROF tag shares; `SR_PROFILE_SECS=N` report period); `SR_GX_TIMERS=1` turns on the per-draw `[perf]` timers (off there: a clock read costs ~0.7 us); `SR_VITA_UNCACHED=0` (frame vertex arrays on the heap, not uncached memory), `SR_VITA_CPU`, `SR_VITA_STALLCORE` (docs/notes/vita-research.md).
 - `SR_PERFTEST=1` (+ `SR_PERFTEST_OUT=<path>`): the standard performance test, see docs/PERF.md.
 - Vita test queue (no PC needed): `env.1.txt` .. `env.9.txt` in `ux0:data/sonicriders/`; each start runs the first one without a `sonicriders.<n>.log` (then `env.txt`). Blue screen = running, red = waits for the CPU clock it asked for (set it in PSVshell); the app closes by itself when `SR_PERFTEST` ends.
 - `SR_GEOSTAT=1` (with `SR_PERFTEST=1`): `[geostat]` counts of decoded vertices that repeat between steps (runtime/src/geostat.c); parses the FIFO on the game thread.
@@ -69,12 +69,12 @@ Environment variables read by `tools/recomp/gcrecomp.py` when generating code (a
 - `RECOMP_SUMMARY=0`: no register summaries at calls; `RECOMP_SUMMARY_CHECK=1`: checking build.
 - `RECOMP_FLOAT=1` (off by default) / `RECOMP_FLOAT_CHECK=1`: single-precision ops computed in float (no gain).
 - Vita speed tests, off by default (notes/vita-research.md, "Cheaper recompiled code"): `RECOMP_GQRCONST=1`, `RECOMP_RAMSITES=<list>`,
-  `RECOMP_CRPRIV=1`. The list comes from a counting PC build (`RECOMP_COUNT=1`, C flags in tools/vita/codecost.py) and stays local.
+  `RECOMP_CRPRIV=1`, `RECOMP_PIPE=1`, `RECOMP_INLINE=<n>`; C define `PPC_NO_ENTER`. The list comes from a counting PC build (`RECOMP_COUNT=1`, C flags in tools/vita/codecost.py) and stays local.
 - `RECOMP_PROFEXACT=1` (profiling builds only): after each call the caller writes its own address back to
   `g_ppc_cur_fn`, so `SR_PROFILE` charges a caller's code to the caller (default: to the last function entered).
   One store per call. Recompile into its own folder (`gcrecomp.py config/GXEE8P baserom <dir>`).
 - `configure.py --no-base-reg`: Switch without the x28 guest-memory base register.
-- `configure.py --vita-base 0x90000000`: Vita, guest window reserved at that fixed address and used as a constant
+- `configure.py --vita-base 0x91000000` (default): Vita, guest window reserved at that fixed address and used as a constant
   (no base load per access); the program stops at start-up if the window lands elsewhere.
 - After editing `config/GXEE8P/patches.txt`, run `python tools/recomp/gcrecomp.py config/GXEE8P baserom build/gen`
   if ninja says there is nothing to do [uncertain].

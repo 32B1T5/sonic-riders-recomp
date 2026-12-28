@@ -25,7 +25,7 @@ from multiprocessing import Pool
 
 NBLOCKS = 0x800000
 GUEST = re.compile(r"/\* ([0-9A-F]{8}): ([0-9A-F]{8}) \*/")
-COLD = re.compile(r"mmio_|_slow_|ppc_preempt|ppc_trace_enter|ppc_mod_run|ppc_unimpl")
+COLD = re.compile(r"mmio_|gx_pipe_write|_slow_|ppc_preempt|ppc_trace_enter|ppc_mod_run|ppc_unimpl")
 
 
 def read_blocks(gen):

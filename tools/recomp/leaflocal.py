@@ -593,3 +593,32 @@ def private_cr(stmts, addrs, labels):
             s = _CR.sub(local, s)
         out.append(_TAIL.sub(lambda m: "{ %s %s }" % (sync, m.group(0)), s))
     return ["uint8_t %s;" % ", ".join("cr%d = c->cr[%d]" % (b, b) for b in sorted(used))], out, sync
+
+
+_CTR_SWITCH = re.compile(r"switch \(c->ctr\) \{((?: case 0x[0-9A-F]{8}u: goto \w+;)+) \}")
+_TAIL_ANY = re.compile(r"MUSTTAIL return [^;]*;")
+
+
+def _dense_switch(m):
+    """The cases as word offsets from the first target: dense enough for a branch table in C."""
+    cases = [(int(a, 16), l) for a, l in re.findall(r"case (0x\w{8})u: goto (\w+);", m.group(1))]
+    base = min(a for a, _ in cases)
+    return "switch (rotl32(c->ctr - 0x%08Xu, 30)) { %s }" % (
+        base, " ".join("case %du: goto %s;" % ((a - base) >> 2, l) for a, l in cases))
+
+
+def private_ctr(lines):
+    """The lines of one C function with CTR in a local. CTR is volatile under the EABI: no callee reads it (bctrl passes
+    the target in c->pc), no caller expects it back. Only code that continues this function elsewhere (tail jumps) gets it.
+    Runs last: the other passes know only the plain `switch (c->ctr)`."""
+    text = "\n".join(lines)
+    if "c->ctr" not in text or "hook_" in text or "site_" in text:
+        return lines
+    at = next(i for i, l in enumerate(lines) if l.startswith("void f_")) + 1
+    if not lines[at - 1].endswith("{"):
+        return lines  # a one-line wrapper
+    out = lines[:at] + ["    uint32_t ctr = c->ctr;"]
+    for l in lines[at:]:
+        l = _CTR_SWITCH.sub(_dense_switch, l).replace("c->ctr", "ctr")
+        out.append(_TAIL_ANY.sub(lambda m: "{ c->ctr = ctr; %s }" % m.group(0), l))
+    return out
