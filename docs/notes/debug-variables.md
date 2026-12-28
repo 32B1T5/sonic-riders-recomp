@@ -45,7 +45,6 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 - `SR_VCLIST=0`: with kept vertices, draw a display list strip by strip as before, instead of as one draw.
 - `SR_TEXKEEP=0`: look every draw's textures up again and hash them every frame, as before 2026-12-27 (`SR_DECODECHECK=1` checks the reuse, `[texcheck]`). `SR_GPPROF=1` (Vita): what the GP thread is doing, sampled every 1 ms, `[gpprof]` every 5 s.
 - `SR_GENSHADER=1` (PC, with `SR_VCACHE=1`): draws with the Vita's shaders, one pair per material (gx_material.c), instead of the shared one. `SR_GENKEYS=<file>` records the materials (the Vita's materials.bin; local, never commit), `SR_GENTEXT=1` writes the shader texts to build/, `SR_GENSKIP=FRAME` leaves material k to the shared shader in frame FRAME+k.
-- `SR_VITA_FETCH=0` (Vita): no shader reads the surface; a constant stored alpha is lost in blended draws.
 - `SR_GPU_AB=1` (Switch): GPU timestamps and shader counters, alternating XF paths per frame.
 
 **Graphics debugging**

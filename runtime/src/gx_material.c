@@ -45,8 +45,7 @@ static void fs_key(const GxUniforms* u, GxFsKey* k) {
     k->atest = (uint8_t)(bp[0xF3] >> 16);
     uint32_t cm = bp[0x41];
     int srca = (cm & 1) && !(cm >> 11 & 1) && ((cm >> 8 & 6) == 4 || (cm >> 5 & 6) == 4);
-    k->const_alpha = !(bp[0x42] >> 8 & 1) ? 0 : srca ? 2 : 1;
-    if (k->const_alpha == 2) k->blend = (cm & 0xFF9) | (uint32_t)((bp[0x43] & 7) == 1) << 16;
+    k->const_alpha = !(bp[0x42] >> 8 & 1) || !(cm >> 4 & 1) ? 0 : srca ? 2 : 1;  /* most draws do not write alpha at all */
     for (int s = 0; s < k->stages; s++) {
         GxFsStage* t = &k->s[s];
         uint32_t order = bp[0x28 + s / 2] >> (s & 1) * 12, ksel = bp[0xF6 + s / 2];
@@ -343,7 +342,6 @@ int gx_material_fs(const GxFsKey* k, int cg, char* text, int size) {
             sep = ", ";
         }
     if (link >> 24) { put(&o, cg ? "%sfloat vf : TEXCOORD8" : "%sin float vf;\n", cg ? sep : ""); sep = ", "; }
-    if (cg && k->const_alpha == 2) put(&o, "%sH4 dst : FRAGCOLOR", sep);  /* what the surface holds */
     put(&o, cg ? ") : COLOR {\n" : "layout(location = 0) out vec4 o_color;\nlayout(location = 0, index = 1) out vec4 o_blend;\nvoid main() {\n");
     put(&o, "  H4 r0 = uC[0];\n  H4 r1 = uC[1];\n  H4 r2 = uC[2];\n  H4 r3 = uC[3];\n  H4 t = H4(0.0, 0.0, 0.0, 0.0);\n  H4 s = t;\n  H3 c;\n  H a;\n");
     int over_c = 15, over_a = 15;  /* registers that may be outside 0..1 */
@@ -428,28 +426,13 @@ int gx_material_fs(const GxFsKey* k, int cg, char* text, int size) {
         put(&o, "  r0.rgb = LERP(r0.rgb, uG[0].rgb, g);\n");
     }
     if (!cg) put(&o, "  o_blend = r0;\n");  /* render_gl.c blends with the second output */
-    if (cg && k->const_alpha == 2) {
-        uint32_t b = k->blend;
-        int ea = b >> 16 & 1;
-        const char* const sf[8] = {"0", "1", "dst.rgb", "(H3(1.0, 1.0, 1.0) - dst.rgb)", "r0.a", "(1.0 - r0.a)", ea ? "dst.a" : "1", ea ? "(1.0 - dst.a)" : "0"};
-        const char* const df[8] = {"0", "1", "r0.rgb", "(H3(1.0, 1.0, 1.0) - r0.rgb)", "r0.a", "(1.0 - r0.a)", ea ? "dst.a" : "1", ea ? "(1.0 - dst.a)" : "0"};
-        const char *sx = sf[b >> 8 & 7], *dx = df[b >> 5 & 7];
-        if (!(b >> 3 & 1)) put(&o, "  c = dst.rgb;\n");
-        else {
-            put(&o, "  c = SAT(");
-            if (*sx == '0') put(&o, "H3(0.0, 0.0, 0.0)");
-            else put(&o, *sx == '1' ? "r0.rgb" : "r0.rgb * %s", sx);
-            if (*dx != '0') put(&o, *dx == '1' ? " + dst.rgb" : " + dst.rgb * %s", dx);
-            put(&o, ");\n");
-        }
-        put(&o, "  r0 = H4(c, %s);\n", b >> 4 & 1 ? "uA[0].z" : "dst.a");
-    } else if (k->const_alpha) put(&o, "  r0.a = uA[0].z;\n");
+    if (k->const_alpha) put(&o, "  r0.a = uA[0].z;\n");
     put(&o, cg ? "  return r0;\n}\n" : "  o_color = r0;\n}\n");
     return o.n < size;
 }
 
 /* ---- the file of materials ---- */
-#define MAGIC 0x3154414Du  /* "MAT1": another number when a key changes its meaning */
+#define MAGIC 0x3254414Du  /* "MAT2": another number when a key changes its meaning */
 void gx_material_append(const char* path, const GxFsKey* fk, const GxVsKey* vk) {
     FILE* f = fopen(path, "ab");
     if (!f) return;

@@ -675,3 +675,9 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   materials on the card. Links; **unproven on hardware**: the surface read in the shaders, the texture order, speed, video memory.
 - Normal PC build unchanged: 11,306 RAM hashes and 74 captures identical [confirmed].
 - The disc's archive format is known now, and it holds PS2 and Xbox button icons (notes/vita-research.md).
+- **First run on the Vita** (same day, the owner's OK): both races with textures, 71 % / 77 % speed (1P / 2P), 21 captures agree with the PC but
+  for the speed blur [confirmed, one run]. The compiler refused `FRAGCOLOR`; found on the PC that nearly all those draws do not write alpha, so
+  the rest take two passes [PC route: 74 captures unchanged; not run on the Vita].
+- The opponents' places differed from the PC: `PPC_NO_ENTER` (reproduced with a PC build that has it) [confirmed].
+- Reported by the owner: flicker in the "Press Start" menu, stutter in the opening movie. Not explained yet.
+- STATE.md of this branch now covers the Vita only; the rest is in `main`'s.

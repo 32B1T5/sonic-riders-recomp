@@ -8,7 +8,6 @@
  *   (~80 ms, logged). Without the compiler, or with SR_VITA_NULL=1, null_vita.c goes on without a picture.
  * - The game's EFB is an off-screen 640 x 528 surface; at a copy to the XFB it is shown 4:3 on the screen.
  * - SR_SCREENSHOT=<frame>[,...]: shot_<frame>.bmp in ux0:data/sonicriders/, the same frame numbers as on the PC.
- * - SR_VITA_FETCH=0: no shader reads the surface; a constant stored alpha is then lost in blended draws.
  * All calls are on the render thread (null_vita.c), except gxm_map. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -193,11 +192,11 @@ static SceGxmBlendInfo blend_info(uint32_t cm, int efb_alpha, int const_alpha) {
     }
     return b;
 }
-static SceGxmFragmentProgram* fragment_program(const Prog* fs, const Prog* vs, uint32_t cm, int efb_alpha, int const_alpha, int own_blend) {
+static SceGxmFragmentProgram* fragment_program(const Prog* fs, const Prog* vs, uint32_t cm, int efb_alpha, int const_alpha) {
     SceGxmBlendInfo b = blend_info(cm, efb_alpha, const_alpha);
     SceGxmFragmentProgram* fp = NULL;
     int rc = sceGxmShaderPatcherCreateFragmentProgram(g_patcher, fs->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE,
-                                                      own_blend ? NULL : &b, vs->gxp, &fp);
+                                                      &b, vs->gxp, &fp);
     if (rc < 0) rt_log("[gxm] fragment program (blend %05X) failed (0x%08X)", cm, rc);
     return fp;
 }
@@ -205,7 +204,7 @@ static SceGxmFragmentProgram* fragment_program(const Prog* fs, const Prog* vs, u
 static SceGxmFragmentProgram* rect_program(uint32_t mask) {
     static SceGxmFragmentProgram* fp[4];
     uint32_t i = mask >> 3 & 3;
-    if (!fp[i]) fp[i] = fragment_program(&g_fs, &g_rect_vs, mask & 0x18, 0, 0, 0);
+    if (!fp[i]) fp[i] = fragment_program(&g_fs, &g_rect_vs, mask & 0x18, 0, 0);
     return fp[i];
 }
 
@@ -223,7 +222,7 @@ typedef struct Mat {
     struct { uint32_t key; SceGxmFragmentProgram* p; } fp[24];
 } Mat;
 static Mat* g_mat[MAX_MAT];
-static int g_nmat, g_fetch = 1;
+static int g_nmat;
 
 static Mat* material(const GxFsKey* fk, const GxVsKey* vk) {
     for (int i = 0; i < g_nmat; i++)
@@ -245,7 +244,11 @@ static Mat* material(const GxFsKey* fk, const GxVsKey* vk) {
     }
     return m;
 }
-static void material_ready(const GxFsKey* fk, const GxVsKey* vk) { material(fk, vk); }
+static void material_ready(const GxFsKey* fk, const GxVsKey* vk) {
+    GxFsKey k = *fk;
+    if (k.const_alpha == 2) { k.const_alpha = 0; material(&k, vk); k.const_alpha = 1; }  /* two passes: apply_material */
+    material(&k, vk);
+}
 
 static void add_attr(SceGxmVertexAttribute* a, int* n, const Mat* m, const char* name, int off, int fmt, int comps) {
     const SceGxmProgramParameter* p = PARAM(&m->vs, name);
@@ -286,15 +289,14 @@ static SceGxmVertexProgram* vertex_program(Mat* m, uint32_t li) {
     m->vp[m->nvp++].p = p;
     return p;
 }
-static SceGxmFragmentProgram* material_blend(Mat* m, const GxUniforms* u) {
-    uint32_t cm = u->bp[0x41];
+static SceGxmFragmentProgram* material_blend(Mat* m, const GxUniforms* u, uint32_t cm) {
     if (!(cm & 1)) cm &= 0x18;
     int ea = (u->bp[0x43] & 7) == 1;
     uint32_t key = (cm & 0xFF9) | (uint32_t)ea << 16;
     for (int i = 0; i < m->nfp; i++) if (m->fp[i].key == key) return m->fp[i].p;
     if (m->nfp == 24) return NULL;
     m->fp[m->nfp].key = key;
-    return m->fp[m->nfp++].p = fragment_program(&m->fs, &m->vs, cm, ea, m->fk.const_alpha == 1, m->fk.const_alpha == 2);
+    return m->fp[m->nfp++].p = fragment_program(&m->fs, &m->vs, cm, ea, m->fk.const_alpha);
 }
 
 /* ---- textures ---- */
@@ -517,7 +519,6 @@ int gxm_start(void) {
     TRY(sceGxmTextureInitLinear(&g_no_tex, none, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8, 8, 8, 0));
     g_gx_tex_bc1 = 1;
 
-    if ((e = getenv("SR_VITA_FETCH"))) g_fetch = atoi(e);
     mkdir(DIR "shaders", 0777);
     uint64_t t1 = platform_now_ns();
     if (!shaders()) return 0;
@@ -532,7 +533,7 @@ int gxm_start(void) {
 }
 
 /* ---- a frame ---- */
-static struct { unsigned draws, uniforms, copy_draws, undrawable, late, full, points, copies, culled, frames; double send_ms, gpu_ms, send_max, gpu_max; } g_st;
+static struct { unsigned draws, uniforms, copy_draws, undrawable, late, two, full, points, copies, culled, frames; double send_ms, gpu_ms, send_max, gpu_max; } g_st;
 
 static inline float f32(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
 
@@ -602,15 +603,17 @@ static int apply_state(const GxUniforms* u) {
     return 1;
 }
 
-/* the programs and uniforms of a draw; NULL: cannot be drawn */
-static Mat* apply_material(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const GxCmd* c) {
+/* the programs and uniforms of a draw; NULL: cannot be drawn. GXM has one alpha output, so a draw that blends with the TEV's
+ * alpha and stores a constant one takes two passes (*two): alpha_pass 1 stores the constant, 0 draws the colour */
+static Mat* apply_material(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const GxCmd* c, int alpha_pass, int* two) {
     static GxMatUniforms m;
     static GxFsKey fk;
     static GxVsKey vk;
     static Mat* last;
     uint32_t li = c->copy[GXV_LAYOUT];
     if (!gx_material(f, u, x, c, &g_gx_layouts[li], &fk, &vk, &m)) return NULL;
-    if (fk.const_alpha == 2 && !g_fetch) { fk.const_alpha = 0; fk.blend = 0; }
+    uint32_t cm = u->bp[0x41];
+    if ((*two = fk.const_alpha == 2)) { fk.const_alpha = (uint8_t)alpha_pass; cm = alpha_pass ? 0x10 : cm & ~0x10u; }
     Mat* t = last && !memcmp(&last->vk, &vk, sizeof vk) && !memcmp(&last->fk, &fk, sizeof fk) ? last : NULL;
     if (!t) {
         int known = g_nmat;
@@ -623,15 +626,9 @@ static Mat* apply_material(const GxFrame* f, const GxUniforms* u, const GxXTab* 
         }
         last = t;
     }
-    if (t && !t->ok && fk.const_alpha == 2 && g_fetch) {  /* the compiler refused to read the surface: blend without the constant alpha */
-        rt_log("[gxm] no shader can read the surface: constant alpha is lost in blended draws");
-        g_fetch = 0;
-        last = NULL;
-        return apply_material(f, u, x, c);
-    }
     if (!t || !t->ok) return NULL;
     SceGxmVertexProgram* vp = vertex_program(t, li);
-    SceGxmFragmentProgram* fp = material_blend(t, u);
+    SceGxmFragmentProgram* fp = material_blend(t, u, cm);
     if (!vp || !fp) return NULL;
     sceGxmSetVertexProgram(g_ctx, vp);
     sceGxmSetFragmentProgram(g_ctx, fp);
@@ -712,7 +709,7 @@ void gxm_frame(const GxFrame* f) {
     uint32_t regs = ~0u;
     int visible = 0, applied = 0, poly = -1;
     Mat* mat = NULL;                                          /* what the bound programs and uniforms were made for */
-    int have = 0;
+    int have = 0, two = 0;
     uint32_t last_layout = ~0u, last_mtx = 0, last_mtxb = 0;
     int32_t last_tex[8];
     for (uint32_t i = 0; i < f->ncmds; i++) {
@@ -755,13 +752,25 @@ void gxm_frame(const GxFrame* f) {
             }
             int fresh = !have || li != last_layout || c->copy[GXV_MTXA] != last_mtx || c->copy[GXV_MTXB] != last_mtxb;
             if (fresh) {
-                mat = apply_material(f, u, x, c);
+                mat = apply_material(f, u, x, c, 0, &two);
                 have = 1;
                 last_layout = li; last_mtx = c->copy[GXV_MTXA]; last_mtxb = c->copy[GXV_MTXB];
             }
             if (!mat) { g_st.undrawable++; memcpy(last_tex, c->tex, sizeof last_tex); continue; }
             if (fresh || memcmp(last_tex, c->tex, sizeof last_tex)) { bind_textures(mat, c, u); memcpy(last_tex, c->tex, sizeof last_tex); }
             sceGxmSetVertexStream(g_ctx, 0, gx_vertex_data(f, c));
+            if (two) {  /* the alpha first, without writing depth: the colour's depth test then sees what it should */
+                Mat* a = apply_material(f, u, x, c, 1, &two);
+                if (a) {
+                    bind_textures(a, c, u);
+                    sceGxmSetFrontDepthWriteEnable(g_ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+                    sceGxmDraw(g_ctx, pt, SCE_GXM_INDEX_FORMAT_U16, idx, cnt);
+                    sceGxmSetFrontDepthWriteEnable(g_ctx, (u->bp[0x40] & 1) && (u->bp[0x40] >> 4 & 1) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+                    g_st.two++;
+                }
+                if (!apply_material(f, u, x, c, 0, &two)) continue;
+                bind_textures(mat, c, u);
+            }
             int rc = sceGxmDraw(g_ctx, pt, SCE_GXM_INDEX_FORMAT_U16, idx, cnt);
             if (rc < 0) { static int logged; if (logged++ < 10) rt_log("[gxm] sceGxmDraw failed (0x%08X)", rc); }
             g_st.draws++;
@@ -774,7 +783,7 @@ void gxm_frame(const GxFrame* f) {
                "of the picture, %u culled, %u full format, %u points, %u other; %u copies", g_st.send_ms / 120, g_st.send_max,
                g_st.gpu_ms / 120, g_st.gpu_max, g_st.draws / 120, g_st.uniforms / 120, g_st.copy_draws / 120, g_st.culled / 120, g_st.full / 120,
                g_st.points / 120, g_st.undrawable / 120, g_st.copies / 120);
-        rt_log("[gxm] %d materials (%u not ready in these frames); textures: %u new, %u KB in use, at most %u KB", g_nmat, g_st.late, g_tex_new,
+        rt_log("[gxm] %d materials (%u not ready in these frames), %u draws in two passes; textures: %u new, %u KB in use, at most %u KB", g_nmat, g_st.late, g_st.two / 120, g_tex_new,
                g_tex_bytes >> 10, g_tex_peak >> 10);
         g_tex_new = 0;
         memset(&g_st, 0, sizeof g_st);

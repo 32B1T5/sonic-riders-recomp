@@ -1,158 +1,36 @@
-# State (2026-12-28 for Vita; the rest 2026-11-07)
+# State of the `vita` branch (2026-12-28)
 
 Read this at the start of every session. Rewrite it in place at the end of each session (never append). Stories
-behind each line: `grep` the date, issue number or topic in [docs/HISTORY.md](docs/HISTORY.md). Durable facts
-(addresses, `SR_*` variables, procedures): [docs/REFERENCE.md](docs/REFERENCE.md) (index of `docs/notes/`).
+behind each line: `grep` the date or topic in [docs/HISTORY.md](docs/HISTORY.md). Durable facts (addresses, `SR_*`
+variables, procedures): [docs/REFERENCE.md](docs/REFERENCE.md) (index of `docs/notes/`).
 
-**v0.5.0 was pulled (deleted) by the user on 2026-11-07 for its ultrawide bugs.** Fixes are on `main`, not
-released. Next session (user's order): check GitHub issues and Discussions first; then the ultrawide checks
-below; then the user tests the HOME-screen icon; then release **v0.5.1** (user, 2026-11-07: keep the v0.5.0 tag;
-v0.5.0-linux-test pre-release is still up with the old bugs; cold sandbox tests first).
+**This branch is only for the PS Vita.** It left `main` on 2026-11-06; for the PC, Switch, Android and online play read `main`'s
+STATE.md, which is newer than anything that stood here.
 
-## Top priority: ultrawide fixes + Switch HOME-screen icon (both on `main`, unreleased)
+## Rules for this branch (the fork owner)
 
-- Ultrawide (notes/ultrawide-fov.md): edge HUD only while racing (`GAME_MENU_FLAG` 0x8021C1AC), letters of a
-  line anchored together, menu bars reach the edges, screenshots without the F1 menu. Checked on PC 21:9 det
-  routes (race, pause, quit dialog, Mode Select, Normal Race, Extras, Gear Gallery). **Still to check:** story
-  cutscenes and Theater story movies (the user's subtitle case: needs a story save), Options, Records, Audio
-  Room, results screen, 16:9 and 32:9 again, 2P split; 1-pixel seams in menu bars (user's shots).
-  The user's v0.5.0 screenshots: build/uw2/user/; test routes: build/uw2/route_*.txt (SR_DETCLOCK=1).
-- HOME icon: setup.ps1 asks after "What to build" (prod.keys + optional picture) -> tools/nsp/make_forwarder.py
-  -> `<sd>\NSP\SonicRiders-HOME-icon.nsp`, install with DBI/Goldleaf (docs/INSTALL.md). Built here with the
-  user's keys and icon: build/nsp/test/SonicRiders.nsp (NPDM identical to the hw16 one that worked). **Needs:**
-  the user to install it on the console; one end-to-end setup run with the question (not run yet).
-- User's side question answered: v0.4.2's setup never made a forwarder (only a manual script); now it does.
+- Before every commit and push: no game file in the change, and none in the repository (CLAUDE.md rules 1-2). Whole history of `main` and
+  `vita` checked 2026-12-28 (8,388 file versions against every file of the disc): none.
+- The Vita is used only after the owner says yes, each round: test app files, open / close the app, fetch results. Captures stay local.
+- Vita code (graphics, controls, sound, saves, files) stays apart from game code, so that a decompilation could reuse it.
 
-## Steam Deck / Linux (gbatemp #19/#20, on v0.5.0-linux-test)
+## Where it stands (PCH-1101, 3.65, CPU 500 / GPU 222; details: docs/notes/vita-research.md)
 
-- Done on `main`, untested on a Deck: under gamescope / SteamDeck=1 the window opens at the screen size and a
-  first run defaults to fullscreen + Fit window; Chaos Emerald option off by default with clear text (Shop, 0
-  rings); "Save a bug report" zip (F1 > About; tested on Windows; Linux build not compiled this session).
-- Reply to RonnieD drafted in the session summary (16:9 stretch removed -> 16:9 widescreen / Fit window).
+- **Speed with the full picture, 30 fps mode: 71 % (1P demo, 21.4 fps) and 77 % (2P demo, 23.1 fps)** [tested 2026-12-28, one run]. Without a
+  picture it was 76 %. The game thread is the limit: 22.2 / 20.4 ms per step, 16.7 needed. Sending ~5-9 ms, GPU ~20 ms per frame.
+- Stages 1-4 (kept geometry, compact vertices, their gain): **done** 2026-12-27.
+- Stage 5 (first picture): **done**. The title screen's holes (frames 8100, 8700) were not there in stage 6's captures.
+- Game logic round: 41 % -> 76 %, with recompiler switches that are still off by default (the RAMSITES list is game-derived and local).
+  `PPC_NO_ENTER` moves the interrupts, so the demo's opponents take other places than on a normal PC build (reproduced on the PC; harmless).
+- Stage 6 (textures, materials): **tested on the Vita** 2026-12-28, one run: 21 captures of both races agree with the PC in textures and
+  colours, but for the speed blur (stage 7). Textures need 5.8 MB at most. Open:
+  - The Vita's compiler refused the surface read; blended draws lost their constant alpha and 9 shaders were compiled in the race. New: two
+    passes for the ~17 draws per frame that need it: **implemented, PC route unchanged, not run on the Vita**.
+  - The owner saw textures flicker in the "Press Start" menu and the opening movie stutter; single captures of the menu are right.
 
-## Plans (docs/notes/plans-2026-11.md)
+## Next
 
-Look-back camera (no public code found; plans A render-only / B camera writer), nitrous-style hold-B boost
-option, a windowed launcher (SwitchWakerHD's Avalonia installer studied; MPL-2.0), building on Linux/Deck and
-Android, custom icons per device (PC/Android/Switch HOME yes; .nro and Linux not yet).
-
-## Windows host build (the fast test loop)
-
-- Plays the whole game: intro FMV, menus, saves, story mode (cutscenes with voices), 1-4 player races at 60 fps,
-  with sound (native AX microcode, `ax.c`, mixed on a worker thread). [confirmed]
-- Controllers: keyboard + SDL gamepads (Xbox One S tested by the user); round 25% stick dead zone (2026-10-23).
-- Settings menu: Dear ImGui (F1 / controller Back held 0.5 s); tabs Display, Performance, Controls, Gameplay, Mods,
-  About. Frame rate modes: 60 / 30 (full speed) / Auto (default).
-- Mods layer 1 (file replacement, `mods/`) and stat mods (`[gear.*]`, `[memory]`, `[gecko]`): working on PC; not
-  verified that a race uses changed gear stats.
-- `SR_DETCLOCK` determinism: whole-run identical memory every frame on PC, and PC = Switch on the det route.
-- Perf test (2026-10-30, 3 runs): both demo races 59.9 speed/fps, game thread 2.4 ms per step.
-- Open report #12: a player's PC runs races at 13 fps (v0.3.4, log attached, not analysed yet).
-
-## Switch build
-
-- Runs the whole game from the Homebrew Menu in title mode, or from the forwarder NSP on the home screen (works on
-  hardware, hw16). Sound works; sleep/wake fixed (hw22).
-- Graphics: matches Dolphin on hardware (2026-10-29) after the #5/#11 and fog/copy fixes.
-- **Overclocked** (CPU 1785 / GPU 1152 / MEM 2133): 1P races ~60 (perf test: 58.1 fps 1P demo, 56.4 fps 2P demo,
-  full speed, game thread 13.5 ms/step); 3P mostly 55-60 with dips to ~48 at 6,000+ draws (hw23/24); 4P a steady
-  30 fps (hw25, game core ~17-19 ms of work per frame).
-- **Stock clocks, handheld (384 MHz GPU profile)**: 30 fps mode is a steady 30 at full speed in every race block;
-  60 fps mode drops to 30 in views with 5,000-7,000 draws because the game thread needs 15-21 ms per frame
-  (hw33, hw36). GPU 7-13 ms per race frame after the shader-key fix (v0.3.2).
-- Specialized shaders cover every state (hw36: 2,563,268 of 2,563,268) once keys ignore unused bits.
-
-Last hardware test: 2026-10-30 (overclocked, switch-remote), see Online; `perf/results/2026-10-30-switch.json`.
-
-## Android port (released in v0.4.0; plan: docs/ANDROID_PLAN.md; history: HISTORY 2026-11-03/04 entries)
-
-- Screen recording: not supported (user decision 2026-11-06). On `main` (not released): the renderer rebuilds itself
-  after a single device loss (`device_recover`) [confirmed]; under `screenrecord` losses repeat and it still ends in
-  the fatal error. Details: HISTORY 2026-11-06, docs/notes/android.md "Open: device lost".
-- #14 music stops on an Adreno 810 phone: asked for the attached log, model and a 30 fps test (lead: 70-150 ms
-  game-code hitches starving the CRI stream thread) [uncertain].
-- **Crash reports (released in v0.4.2):** tested on the S23 Ultra (missing disc -> dialog, report, Close; no
-  dialog after a normal stop) and the emulator (also kill -SEGV). Reddit "crashes on launch": ask for the report.
-- Runs on the S23 Ultra (Android 17): Vulkan renderer, picture = PC on 16 det-route frames, pipeline prewarm,
-  background/resume, touch controls, Xbox Series X pad over Bluetooth. [confirmed]
-- Perf (S23 Ultra, Android 17, `SR_PERFTEST`): **specialized fragment shaders** (2026-11-03, tested by A/B on the
-  phone, not yet seen by the user): 1P demo 55.1 → 59.3 fps, 2P demo 58.4 → 59.8 fps; GPU 1P race ~12-13 ms/frame
-  (was 14-18), title 1.7 ms (was ~10). Pictures identical to the ubershader. Game thread ~5 ms/step.
-- Scope (user): local split screen up to 2 players with pads; 3-4 players only online (one screen each).
-- Touch pictures `android/touch_icons/*.png` are the user's art, committed (guard `OWN_ART` SHA-1s).
-- **Touch/controller round 2: accepted by the user (2026-11-03, S23 Ultra)**: stick, menu taps, START, triggers.
-  App icon: the user's own .ico built locally with `--icon` (never committed). Right stick → C-stick: code only.
-- Next on Android: GPU profiler leads (notes/android.md), pre-rotation, 2P with two pads.
-
-## Wish list / paused
-
-Picture enhancements (resolution scale, bloom, HD textures); edge-anchored HUD for ultrawide; boost effect (top).
-PS4/PS5 on hold; iOS paused by the user.
-
-## PS Vita (branch `vita` only; staged, can be paused after any stage)
-
-- Stage 1, how much geometry repeats: **done on PC 2026-12-27** (notes/vita-research.md, `SR_GEOSTAT=1`). ~90 % of the
-  vertices could come from a cache; dcbf/dcbst/dcbi + DMA announced every change in the two demo races.
-- Stage 2, the author's no-picture speed test on the fork owner's Vita (PCH-1101, 3.65): **done 2026-12-27**. CPU 500 /
-  GPU 222, mean of three runs: game 35.6 ms (1P) / 31.9 ms (2P) per step, GP thread 46 / 35 ms per drawn frame. RAM
-  identical to the PC in every compared step of the det route (after the FPU fix; its speed effect is not measured).
-- Stage 3, kept vertices + compact vertex (gx_vcache.c): **done on PC 2026-12-27**, ~89 % of the vertices reused, data, guest
-  RAM and pictures identical to before (notes/vita-research.md). Speed not measured.
-- Stage 4, gain measured on the Vita: **done 2026-12-27**, CPU 500 / GPU 222, three runs each: GP thread 1P 47.9 -> 34.6 ms, 2P
-  37.8 -> 27.3 ms per drawn frame; game step unchanged (~34 / 31 ms). Extra round on texture lookups,
-  same day: 1P **22.8 ms**, 2P **19.0 ms** (gate of 33 ms met). The race is not faster: the game thread (~33 ms per step, 16.7 needed)
-  is the limit.
-- Stage 5, first picture (gxm_vita.c, plain colours, no textures): **tested on the Vita 2026-12-27**, one run: the 1P race matches the
-  PC in five frames; sending 6.9 ms (1P) / 5.3 ms (2P), GPU 8.0 / 7.1 ms per frame (gate of 15 ms met). Open: split screen not
-  compared, holes in the title screen's panels (frames 8100, 8700).
-- Game logic (the user's choice before stage 6), 30 fps mode, no renderer: **41 % -> 76 % speed** on the Vita, 1P and 2P (two runs, 73-79 %).
-  Test switches, off by default; PC route identical. A fault handler makes the unchecked memory code safe (tested with provoked faults).
-  ~1.25x to go. The GP thread draws a whole display list at once (`gx_vc_list`): 19 -> 7 ms per drawn frame (1P), so the game hardly waits for it
-  now (the wait itself must stay, checked on PC); its picture on the Vita is **not drawn yet**. Later: hand-written versions of the heaviest drawing functions; the switches as the Vita default (the RAMSITES list is game-derived and local). Details:
-  notes/vita-research.md, "Third cut".
-- Stage 6, textures and materials (gx_material.c, gxm_vita.c): **implemented 2026-12-28**; the materials are **tested on the PC** (`SR_GENSHADER=1`, both
-  demo races, 74 captures within 0.22 % of the normal picture). The Vita build links, **never run on a Vita**. **Next (ask the user first):** one Vita
-  round, picture against the PC, then speed with the picture; materials.bin recorded on the PC goes to the Vita's data folder.
-
-## Online play (not worked on 2026-11-07; after the release)
-
-Where it stands (docs/ONLINE.md "Phase 3" + "2026-11-06"):
-- Done before: determinism, record/replay, lockstep with desync check (`SR_NET`), online save, own view. PC-Switch
-  session 2026-10-30 identical to frame 6917, then a desync from a NaN sign (x86 vs ARM).
-- **Implemented 2026-11-06, in v0.5.0, untested between machines:** host's camera aspect for everyone (protocol 3,
-  recordings too); backstops off during sessions; x86 NaN creation -> +NaN (ppc_nan2/3 in recompiled float ops).
-- Next: rebuild the 2P race route script (scratchpad lost; online save, SR_PADS=2, player 2 joins at Player Entry,
-  Knuckles, extra A for the course, START ~4700, stick forward SY=100 + SX steering); record it on PC and replay
-  in Eden (ARM): frames 6918-7103 must match (NaN fix proof); two PC copies over localhost (`SR_NET=host:127.0.0.1:
-  7777` / `join:127.0.0.1:7777`); player setup docs (how to host/join, ports, firewall); then the user's
-  PC-PC / Switch-Switch / PC-Switch hardware tests.
-
-## Open items, in priority order
-
-1. Issues/Discussions, ultrawide checks, HOME icon test, release. Then online play (above).
-2. **Right-stick camera control / look back** (user request 2026-11-06): research. The user recalls Sonic Riders
-   Tournament Edition (or another remake/mod) lets you look backwards; find how it does it (Gecko codes, TE source
-   or docs), and find the race camera's writer (earlier attempt: "camera writer not found"). Then a C-stick/right
-   stick mapping (Android right stick already maps to the C-stick).
-3. Boost camera effect (docs/notes/boost-effect.md, #16).
-4. #12 PC at 13 fps: answered (Intel UHD 620). #14 Android music: waiting.
-5. #1 stock-clock performance; #2 3-4 player races at 30 fps; audio crackle at stock clocks (logs needed).
-6. #3 speed blur weaker than GameCube; #6 rare "Now Loading" hang (unproven fixed); #4 story monitor; #7 lens flare.
-7. Small graphics, Switch `[applet]` log, single Joy-Con, mods on Switch, #9/#10, PGO etc. (see HISTORY).
-
-## Next hardware-test checklist
-
-Console: overclocked unless the test is about stock clocks (say which). Build from current `main`.
-
-- [ ] HOME-screen icon: install build/nsp/test/SonicRiders.nsp (or the setup's) with DBI; open it; quit the game.
-- [ ] 16:9 wide mode (HUD 4:3) and FOV 120 % in a race: picture, fps vs normal 16:9 (EFB 854 x 2 columns).
-- [ ] Switch-Switch online session (two consoles, `SR_NET` in env.txt, 2P race route): no desync for a whole race.
-- [ ] PC-PC session on two PCs (laptop + desktop) over the LAN.
-- [ ] `SR_PERFTEST=1` at stock clocks, handheld: save a stock record in `perf/results/`.
-- [ ] 4-player Metal City race with `SR_PROFILE=1`: fps, "GP thread busy", game-core idle share vs hw25.
-- [ ] Auto mode at stock clocks in a race: listen for crackle; log "mixes started late" and the AX list rate.
-- [ ] Sleep during a race and wake: does an `[applet]` line appear now?
-- [ ] Speed blur and overall brightness in a race vs Dolphin (#3): screenshot via switch-remote.
-- [ ] Story mode: watch one cutscene through and skip one with START; check the monitor (#4).
-- [ ] A single sideways Joy-Con as player 1 and as player 2.
-- [ ] Copy back `sonicriders.log`, `perftest.json`, `shader_keys.txt` (add new keys to the local key set).
+1. One Vita round (ask first): no "was not ready" line in the races (stage 6's gate), captures of neighbouring menu frames for the flicker.
+2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, controls, saves.
+3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
+4. Wishes of the owner: PlayStation button icons (the disc holds PS2 cross, triangle, circle), full-screen 16:9 and native 960x544.

@@ -17,10 +17,9 @@ typedef struct GxFsStage {
 typedef struct GxFsKey {
     uint8_t stages, nind, fog, atest;  /* atest: functions and logic (BP 0xF3 >> 16) */
     uint8_t proj;                      /* bit i: coordinate i is divided by its third component */
-    uint8_t const_alpha;               /* 1: a constant is stored as alpha; 2: and the blending needs the TEV's, so the
-                                        * Vita's shader blends itself, as `blend` says: BP 0x41, bit 16: the EFB has alpha */
+    uint8_t const_alpha;               /* 1: a constant is stored as alpha; 2: and the blending needs the TEV's, too: two
+                                        * passes on the Vita, a second output on the PC */
     uint8_t pad[2];
-    uint32_t blend;
     GxFsStage s[16];
 } GxFsKey;
 

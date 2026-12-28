@@ -547,23 +547,36 @@ Demo route at 60 fps (`SR_DETCLOCK=1 SR_DETSTRICT=1 SR_FRAMERATE=0`), CPU 500 / 
 - Missing on purpose: textures, lighting, TEV, fog, draws that use a copy of the picture (1-2 per frame), exact scissor
   (whole tiles only), points.
 
-## Textures and materials (stage 6, 2026-12-28) [materials confirmed on PC; the Vita side implemented, never run there]
+## Textures and materials (stage 6, 2026-12-28) [confirmed on PC; first Vita run good, two-pass alpha not run there yet]
 
 **Materials** (`gx_material.c`, shared code): a draw's state becomes two keys (fragment, vertex), shader text (Cg for the Vita, GLSL for the
 PC check) and uniforms. The demo route needs 19 fragment keys, 34 pairs with the menus. Checked with `SR_GENSHADER=1`: 74 captures of both
 races, at most 0.22 % of the values differ by more than 4 from the shared shader's picture (frame 4650), 0.022 % by more than 16; most
 captures far less. The Cg texts pass Windows' HLSL compiler; that is a syntax check, not the Vita's compiler.
 
-- **Constant stored alpha matters:** ~60 % of the race draws blend with the source alpha and store a constant one (BP 0x42 bit 8), and the game
-  reads it back (the board's trail). GXM has one alpha output, so on the Vita these shaders blend themselves, reading the surface
-  (`: FRAGCOLOR`, no blend info). No public source found for that semantic [uncertain]; if the compiler refuses it, the renderer goes on
-  without the constant and logs it.
+- **Constant stored alpha** (BP 0x42 bit 8): the game reads it back (the board's trail). ~60 % of the race draws blend with the source alpha
+  and have a constant set, but nearly all of them do not write alpha at all (BP 0x41 bit 4), so nothing is needed there. The rest, ~17 per
+  frame, take two passes on GXM (one alpha output): first the constant alone, without depth writes, then the colour. The Vita's compiler
+  (libshacccg, SDK 3.0) refuses `: FRAGCOLOR` as an input semantic [confirmed]; no public source shows how to read the surface.
 - **Textures:** CMPR with power-of-two sides is handed over as BC1 (`g_gx_tex_bc1`; same captures on the PC), the rest as RGBA8. All textures of the route
   together: 37 MB as RGBA8; at most ~170 alive. Power-of-two ones are stored in Morton order with y in bit 0: vitaGL's
   DXT code and Vita3K's texture hash both read that way [likely]. 48 MB pool in video memory; its peak is logged.
 - **Compiled shaders** are kept in `ux0:data/sonicriders/shaders/`, the materials met in `materials.bin`; listed ones are made ready at start.
   The log says "material N was not ready" for any other: the stage's gate is none during the two demo races.
 - Not drawn: copies of the picture, indirect textures, points, exact scissor (stage 7).
+
+**First Vita run** (2026-12-28, PCH-1101, CPU 500 / GPU 222, one run each; two-pass alpha not in yet):
+
+| 30 fps mode | Speed | Drawn | Game thread per step | Sending | GPU after sending |
+| --- | --- | --- | --- | --- | --- |
+| 1P demo | 71 % | 21.4 fps | 22.2 ms | 5-9 ms | 17-23 ms |
+| 2P demo | 77 % | 23.1 fps | 20.4 ms | 5-7 ms | 19-21 ms |
+
+- 21 captures, compared with a PC build that also has `PPC_NO_ENTER` (it moves the interrupts, and with them the opponents' places: with
+  it the PC gives the Vita's start grid): textures and colours agree, BC1 and the Morton order are right [confirmed]. Missing: the
+  speed blur. PC pictures were halved from 1280 x 960, so edges always differ.
+- 81 shaders at the first start: 9.4 s; kept on the card afterwards. A single one in the race: 150-475 ms.
+- Textures in use: at most 5.8 MB.
 
 **Disc archives and button icons:** most files start with 0x80000001, the unpacked size (big-endian) and 24 zero bytes; then a bit stream: 0 + 8-bit
 literal, or 1 + 8-bit distance + 8-bit length. Every file unpacks exactly [confirmed]. The USA disc still holds the other consoles' button
