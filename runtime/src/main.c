@@ -1,5 +1,9 @@
 /* Entry point: sonicriders [path to the GXEE8P disc image] (default: platform_disc_path) */
+#ifdef SR_IOS
+#include <SDL.h>
+#endif
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
@@ -10,10 +14,13 @@
 #include "recomp_table.h"
 #include "runtime.h"
 #include "settings.h"
+#include "achievements.h"
 
 static Cpu g_main_cpu;
 
+extern int g_ppc_trace;
 void cpu_dump_trace(void);
+extern uint32_t g_trace_min;
 void mmio_dump(void);
 void sched_dump(void);
 
@@ -85,34 +92,37 @@ static int game_thread(void* arg) {
 
 extern const char g_build_version[]; /* build/<target>/gen/version.c, written by configure.py */
 
-#ifdef __ANDROID__
-#include <SDL_main.h>  /* SDLActivity starts the program at SDL_main */
+#if defined(__ANDROID__) || defined(SR_IOS)
+#include <SDL_main.h>  /* SDLActivity (Android) / SDL's UIKit app delegate (iOS) start the program at SDL_main */
 int platform_android_args(int argc, char** argv);
 #endif
 
-int main(int argc, char** argv) {
-#ifdef __ANDROID__
-    argc = platform_android_args(argc, argv);  /* launch arguments KEY=VALUE -> environment */
+#ifdef SR_IOS
+/* a message before the game's own window exists: UIKit shows an alert only over a visible window, so open
+ * a plain one on the scene first (without it the alert waited unseen on a black screen) */
+static void ios_message(const char* title, const char* text) {
+    SDL_Init(SDL_INIT_VIDEO);
+    SDL_Window* w = SDL_CreateWindow("Sonic Riders", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALLOW_HIGHDPI);
+    void ios_attach_window(SDL_Window* win);  /* ios_scene.m: onto the app's window scene, or it stays unseen */
+    if (w) ios_attach_window(w);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, title, text, w);
+    if (w) SDL_DestroyWindow(w);
+}
 #endif
-    platform_init();
-    rt_log("[build] %s", g_build_version);
-    const char* disc = argc > 1 ? argv[1] : platform_disc_path();
-    mem_init();
-    settings_load();
-#if !defined(__SWITCH__) && !defined(__ANDROID__)
-    if (getenv("SR_BUGREPORT")) {  /* test: the menu's "Save a bug report" at start-up */
-        int platform_bug_report(char* name, size_t n);
-        char name[64];
-        platform_bug_report(name, sizeof name);
-    }
+
+/* Everything after the renderer exists: the online lobby, the network, loading the game, the devices. Where the
+ * picture is drawn by the main thread (Switch 2, iOS), this runs on its own thread so the lobby and the online
+ * waits can present frames (2026-12-01: the Switch 2 Online app waited in the lobby before anything drew: black) */
+static int boot_after_render(void* arg) {
+    (void)arg;
+#if defined(__APPLE__) && !defined(SR_IOS)
+    { void render_wait_ready(void); render_wait_ready(); }  /* macOS: the window is made on the main thread */
 #endif
-    { void netplay_init(void); netplay_init(); }  /* SR_RECORD / SR_REPLAY / SR_NET (they turn SR_DETCLOCK on) */
-    if (!disc_open(disc)) rt_fatal("cannot open the disc image %s", disc);
+    { void online_boot_wait(void); online_boot_wait(); }
+    { void netplay_init(void); netplay_init(); }
     load_game();
     cpu_init(&g_main_cpu);
     sched_init();
-    gx_init();
-    render_start();
     dsp_init();
     di_init();
     {
@@ -126,10 +136,12 @@ int main(int argc, char** argv) {
     { void netplay_connect(void); netplay_connect(); }  /* online: meet the other machine first */
     vi_init();
     const char* wd = getenv("SR_WATCHDOG");
+    if (getenv("SR_TRACE_MIN")) g_trace_min = (uint32_t)strtoul(getenv("SR_TRACE_MIN"), NULL, 16);
     if (wd && atoi(wd) > 0) {
         g_ppc_trace = !getenv("SR_WATCHDOG_NOTRACE");  /* the trace slows the game: may hide races */
         rt_thread_start(watchdog, (void*)(intptr_t)atoi(wd));
     }
+    { void trace_loads_init(void); trace_loads_init(); }  /* SR_TRACE_LOADS (debug builds) */
     const char* w = getenv("SR_WATCH");
     if (w && sscanf(w, "%x,", &g_watch_addr) == 1 && strchr(w, ',')) {
         const char* v = strchr(w, ',') + 1;
@@ -145,6 +157,104 @@ int main(int argc, char** argv) {
      * this thread only waits */
     profile_start();
     rt_thread_start(game_thread, NULL);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+#if defined(__ANDROID__) || defined(SR_IOS)
+    argc = platform_android_args(argc, argv);  /* launch arguments KEY=VALUE -> environment */
+#endif
+#ifdef _WIN32
+    { void platform_find_home(int, char**); platform_find_home(argc, argv); }  /* started by Steam: the wrong folder */
+#endif
+    platform_init();
+    { void content_restore(void); content_restore(); }  /* the content baked into the program: missing files are put back */
+    { int online_boot_args(int, char**); argc = online_boot_args(argc, argv); }
+    /* test hook: the menu's "reopen in Online" restart at once (checks the disc path survives it) */
+    {
+        int platform_restart_online(void); int online_lobby_visible(void);
+        if (getenv("SR_TEST_RESTART_ONLINE") && !online_lobby_visible()) {
+            fputs("[test] restarting into Online\n", stderr);
+            platform_restart_online();
+        }
+    }
+    rt_log("[build] %s", g_build_version);
+    const char* disc = argc > 1 ? argv[1] : platform_disc_path();
+    mem_init();
+    rt_log("[boot] memory ready");
+    settings_load();
+#if !defined(__SWITCH__) && !defined(__ANDROID__) && !defined(SR_IOS)
+    if (getenv("SR_BUGREPORT")) {  /* test: the menu's "Save a bug report" at start-up */
+        int platform_bug_report(char* name, size_t n);
+        char name[64];
+        platform_bug_report(name, sizeof name);
+    }
+#endif
+    ach_init();
+    { void time_trial_init(void); time_trial_init(); }  /* Time Attack leaderboard uploads (fixed timing when on) */
+    { void update_check_start(void); update_check_start(); }  /* newer release on GitHub? (banner) */  /* SR_RECORD / SR_REPLAY / SR_NET (they turn SR_DETCLOCK on) */
+#ifdef SR_IOS
+    if (argc <= 1) {  /* no image yet (a Sideloadly install starts empty): say where it goes, not just close */
+        FILE* f = fopen(disc, "rb");
+        if (!f) {
+            rt_log("[ios] no disc image in Documents or Documents/baserom");
+            fflush(stderr);
+            ios_message( "Sonic Riders needs your disc image",
+                "Copy your own Sonic Riders (USA) disc image (.iso, 1.4 GB) into this app's folder, then open the game again.\n\n"
+                "From a Mac: connect the device, open it in Finder, Files tab, and drag the .iso onto Sonic Riders.\n"
+                "From a PC: the same in iTunes or the Apple Devices app (File Sharing).\n"
+                "On the device: Files app > On My iPhone (iPad) > Sonic Riders.");
+            exit(0);
+        }
+        /* opened while Finder was still copying it: the game hung at its first big read (2026-11-08) */
+        long long size = fseeko(f, 0, SEEK_END) == 0 ? (long long)ftello(f) : -1;
+        fclose(f);
+        /* still being written (Finder may make the file full size first): size or time changes within 1.5 s */
+        struct stat s1, s2;
+        /* only when it changed in the last 2 minutes: a finished copy keeps the image's own (older) date */
+        if (stat(disc, &s1) == 0 && time(NULL) - s1.st_mtimespec.tv_sec < 120) {
+            struct timespec ts = {1, 500000000};
+            thrd_sleep(&ts, NULL);
+            if (stat(disc, &s2) == 0 && (s2.st_size != s1.st_size || s2.st_mtimespec.tv_sec != s1.st_mtimespec.tv_sec ||
+                                         s2.st_mtimespec.tv_nsec != s1.st_mtimespec.tv_nsec)) {
+                rt_log("[ios] the disc image is still being written (%lld -> %lld bytes)", (long long)s1.st_size,
+                       (long long)s2.st_size);
+                fflush(stderr);
+                ios_message("The disc image is still copying",
+                    "Your disc image is still being copied to this device.\n\n"
+                    "Wait until Finder has finished (its progress circle is gone), then open the game again.");
+                exit(0);
+            }
+        }
+        if (size >= 0 && size < 1459978240LL) {
+            rt_log("[ios] the disc image is only %lld bytes (a full one: 1459978240)", size);
+            fflush(stderr);
+            ios_message( "The disc image is incomplete",
+                "Your disc image is smaller than a full Sonic Riders (USA) disc (1.4 GB).\n\n"
+                "If it is still being copied, wait until Finder has finished, then open the game again. Otherwise "
+                "copy a clean, full .iso again (not RVZ, CISO or a trimmed image).");
+            exit(0);
+        }
+    }
+#endif
+    if (!disc_open(disc)) {
+#ifdef _WIN32
+        if (argc <= 1) { void platform_no_disc_message(void); platform_no_disc_message(); }
+#endif
+        rt_fatal("cannot open the disc image %s", disc);
+    }
+    gx_init();
+    render_start();
+#if defined(__APPLE__) || defined(__SWITCH2__)  /* iOS and macOS: the window lives on the main thread */
+    rt_thread_start(boot_after_render, NULL);
+    { void render_main_loop(void); render_main_loop(); }  /* never returns (render_vk.c) */
+#ifdef __SWITCH2__
+    { void switch2_shutdown(void); switch2_shutdown(); }
+    return 0;
+#endif
+#else
+    boot_after_render(NULL);
+#endif
     for (;;) {
         struct timespec ts = {3600, 0};
         thrd_sleep(&ts, NULL);

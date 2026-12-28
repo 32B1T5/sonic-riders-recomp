@@ -98,26 +98,16 @@ double ppc_frsqrte(double x);
 
 #define MUSTTAIL __attribute__((musttail))
 
-/* The globals every function entry touches, in one struct: on 32-bit ARM each separate global costs its own
- * address load (movw + movt) at every entry; together they share one (cpu.c). The old names stay as macros. */
-typedef struct PpcHot {
-    volatile uint32_t cur_fn, cur_lr;  /* g_ppc_cur_fn, g_ppc_cur_lr: see below */
-    int trace;                         /* g_ppc_trace */
-    volatile int preempt[3];           /* g_core_preempt */
-} PpcHot;
-extern PpcHot g_ppc_hot;
-#define g_ppc_cur_fn (g_ppc_hot.cur_fn)
-#define g_ppc_cur_lr (g_ppc_hot.cur_lr)
-#define g_ppc_trace (g_ppc_hot.trace)
-#define g_core_preempt (g_ppc_hot.preempt)
-/* optional guest function-entry trace (runtime switch, see runtime/src/trace.cpp): g_ppc_trace */
+/* optional guest function-entry trace (runtime switch, see runtime/src/trace.cpp) */
+extern int g_ppc_trace;
 void ppc_trace_enter(uint32_t addr);
 /* GameCube: g_core_preempt[0] is set while an interrupt is pending (sched.c). Checked at every function
    entry and loop back-edge; ppc_preempt delivers it if this context has MSR.EE set. */
+extern volatile int g_core_preempt[3];
 void ppc_preempt(Cpu* c);
 /* the guest function entered last, or a PROF_* tag (runtime.h) while the runtime works: what the
    Switch's sampling profiler reads (SR_PROFILE) */
-/* g_ppc_cur_fn, g_ppc_cur_lr (above): and its return address */
+extern volatile uint32_t g_ppc_cur_fn, g_ppc_cur_lr;  /* and its return address */
 #if defined(VITA_PORT) && defined(PPC_NO_ENTER)  /* no trace, no profile by function; interrupts wait for the next loop back-edge */
 #define PPC_ENTER(a) ((void)0)
 #else
@@ -188,19 +178,31 @@ static inline uint8_t* ppc_ptr(uint32_t ea) { PPC_SITE(ea); return PPC_MEM_BASE 
 static inline uint8_t* ppc_ptr(uint32_t ea) { return PPC_MEM_BASE + (ea & PPC_PHYS_MASK); }
 #define PPC_MMIO_UNLIKELY(ea) __builtin_expect(PPC_IS_MMIO(ea), 0)
 #endif
+/* debug builds only (configure.py --trace-loads): record guest loads from one address range (trace_loads.c) */
+#ifdef PPC_TRACE_LOADS
+extern uint32_t g_tl_lo, g_tl_len;
+void ppc_trace_load(uint32_t ea, uint32_t size);
+#define PPC_TL(ea, n) do { if (__builtin_expect((uint32_t)((ea) - g_tl_lo) < g_tl_len, 0)) ppc_trace_load((ea), (n)); } while (0)
+#else
+#define PPC_TL(ea, n) ((void)0)
+#endif
 static inline PPC_ALWAYS_INLINE uint8_t ld8(uint32_t ea) {
+    PPC_TL(ea, 1);
     if (PPC_MMIO_UNLIKELY(ea)) return (uint8_t)mmio_read(ea, 1);
     return *ppc_ptr(ea);
 }
 static inline PPC_ALWAYS_INLINE uint16_t ld16(uint32_t ea) {
+    PPC_TL(ea, 2);
     if (PPC_MMIO_UNLIKELY(ea)) return (uint16_t)mmio_read(ea, 2);
     uint16_t v; memcpy(&v, ppc_ptr(ea), 2); return __builtin_bswap16(v);
 }
 static inline PPC_ALWAYS_INLINE uint32_t ld32(uint32_t ea) {
+    PPC_TL(ea, 4);
     if (PPC_MMIO_UNLIKELY(ea)) return mmio_read(ea, 4);
     uint32_t v; memcpy(&v, ppc_ptr(ea), 4); return __builtin_bswap32(v);
 }
 static inline PPC_ALWAYS_INLINE uint64_t ld64(uint32_t ea) {
+    PPC_TL(ea, 8);
     if (PPC_MMIO_UNLIKELY(ea)) return ((uint64_t)mmio_read(ea, 4) << 32) | mmio_read(ea + 4, 4);
     uint64_t v; memcpy(&v, ppc_ptr(ea), 8); return __builtin_bswap64(v);
 }
@@ -223,10 +225,10 @@ static inline PPC_ALWAYS_INLINE void st64(uint32_t ea, uint64_t v) {
 
 /* the same without the device test, for addresses based on r1 (stack) or r13 (small data), which are
  * always RAM (ppc2c.py ram_suffix) */
-static inline PPC_ALWAYS_INLINE uint8_t ld8r(uint32_t ea) { return *ppc_ptr(ea); }
-static inline PPC_ALWAYS_INLINE uint16_t ld16r(uint32_t ea) { uint16_t v; memcpy(&v, ppc_ptr(ea), 2); return __builtin_bswap16(v); }
-static inline PPC_ALWAYS_INLINE uint32_t ld32r(uint32_t ea) { uint32_t v; memcpy(&v, ppc_ptr(ea), 4); return __builtin_bswap32(v); }
-static inline PPC_ALWAYS_INLINE uint64_t ld64r(uint32_t ea) { uint64_t v; memcpy(&v, ppc_ptr(ea), 8); return __builtin_bswap64(v); }
+static inline PPC_ALWAYS_INLINE uint8_t ld8r(uint32_t ea) { PPC_TL(ea, 1); return *ppc_ptr(ea); }
+static inline PPC_ALWAYS_INLINE uint16_t ld16r(uint32_t ea) { PPC_TL(ea, 2); uint16_t v; memcpy(&v, ppc_ptr(ea), 2); return __builtin_bswap16(v); }
+static inline PPC_ALWAYS_INLINE uint32_t ld32r(uint32_t ea) { PPC_TL(ea, 4); uint32_t v; memcpy(&v, ppc_ptr(ea), 4); return __builtin_bswap32(v); }
+static inline PPC_ALWAYS_INLINE uint64_t ld64r(uint32_t ea) { PPC_TL(ea, 8); uint64_t v; memcpy(&v, ppc_ptr(ea), 8); return __builtin_bswap64(v); }
 static inline PPC_ALWAYS_INLINE void st8r(uint32_t ea, uint8_t v) { *ppc_ptr(ea) = v; }
 static inline PPC_ALWAYS_INLINE void st16r(uint32_t ea, uint16_t v) { v = __builtin_bswap16(v); memcpy(ppc_ptr(ea), &v, 2); }
 static inline PPC_ALWAYS_INLINE void st32r(uint32_t ea, uint32_t v) { v = __builtin_bswap32(v); memcpy(ppc_ptr(ea), &v, 4); }
@@ -332,7 +334,7 @@ static inline uint32_t ppc_divwu(uint32_t a, uint32_t b) { return b ? a / b : 0;
 
 /* eight CR bytes (0/1, little-endian host) to eight bits, the first byte in the top bit */
 static inline uint32_t ppc_cr_pack8(const uint8_t* p) {
-#if defined(__arm__)  /* 32-bit host: two 32-bit multiplies instead of a 64-bit one (same bits) */
+#if defined(VITA_PORT) && defined(__arm__)  /* two 32-bit multiplies instead of a 64-bit one (same bits) */
     uint32_t lo, hi;
     memcpy(&lo, p, 4);
     memcpy(&hi, p + 4, 4);
@@ -384,6 +386,7 @@ static inline double round25(double d) {
     return u64_as_f64(v);
 }
 static inline double to_single(double d) { return (double)(float)d; }
+#ifdef VITA_PORT
 /* Register halves that only ever hold single-precision values (tools/recomp/leaflocal.py) are ppc_fs
  * locals, and single-precision + - * / on them is PPC_SOP (tools/recomp/singleflow.py). With
  * PPC_FLOAT_LOCALS (meant for the Vita: 32-bit ARM pays two conversions per double round trip) they
@@ -401,6 +404,7 @@ typedef float ppc_fs;
 #else
 typedef double ppc_fs;
 #define PPC_SOP(a, op, b) to_single((a) op (b))
+#endif
 #endif
 /* NaN sign for online cross-play (docs/ONLINE.md phase 4): an operation that makes a NaN out of
  * non-NaN inputs (0/0, inf - inf, 0 * inf, sqrt of a negative) gives the positive default NaN on the
@@ -430,6 +434,7 @@ static inline double ppc_single_chk(double v, uint32_t addr) {
     return v;
 }
 
+#ifdef VITA_PORT
 /* checking build of the float-typed locals (RECOMP_FLOATLOC=1 RECOMP_FLOATLOC_CHECK=1, compiled without
  * PPC_FLOAT_LOCALS): every read of a ppc_fs local must survive a float round trip bit for bit */
 void ppc_fs_report(uint32_t addr, double v);
@@ -438,6 +443,7 @@ static inline double ppc_fs_rd(double v, uint32_t addr) {
     return v;
 }
 
+#endif
 /* checking build of the register summaries (RECOMP_SUMMARY_CHECK=1, tools/recomp/leaflocal.py): around a
  * call that syncs only the callee's summary, every other register (but r2/r13, the small-data bases
  * that interrupt handlers use) gets garbage in the struct, and is checked and put back after the call.
@@ -691,9 +697,11 @@ static inline __attribute__((always_inline)) void psq_store_l(Cpu* c, double v0,
 static inline __attribute__((always_inline)) void psq_load(Cpu* c, int fd, uint32_t ea, int w, int i) {
     psq_load_l(c, &c->f[fd].ps0, &c->f[fd].ps1, ea, w, i);
 }
+#ifdef VITA_PORT
 /* psq_load_l into locals of any type (a register with a ppc_fs half) */
 #define psq_load_lv(c, p0, p1, ea, w, i) \
     do { double t0_, t1_; psq_load_l((c), &t0_, &t1_, (ea), (w), (i)); *(p0) = t0_; *(p1) = t1_; } while (0)
+#endif
 static inline __attribute__((always_inline)) void psq_store(Cpu* c, int fs, uint32_t ea, int w, int i) {
     psq_store_l(c, c->f[fs].ps0, c->f[fs].ps1, ea, w, i);
 }

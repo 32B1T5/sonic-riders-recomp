@@ -1,0 +1,44 @@
+{
+  "name": "riders-rebuilt-race-room",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RACE_ROOM",
+        "class_name": "RaceRoom"
+      },
+      {
+        "name": "ACCOUNTS",
+        "class_name": "Accounts"
+      },
+      {
+        "name": "BOARDS",
+        "class_name": "Boards"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "RaceRoom"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "Accounts"
+      ]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": [
+        "Boards"
+      ]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

@@ -9,7 +9,9 @@ your disc image) and an empty build/sandbox/results/<run>/, the only folder the 
 Inside the sandbox the logon script, like a new user:
   - copies the zip to Downloads and marks it as downloaded from the internet (Zone.Identifier ZoneId=3),
   - extracts it with the Explorer shell (so the mark-of-the-web reaches the .bat like after "Extract All"),
-  - runs "Install Sonic Riders (<Plat>).bat" with the unattended flags (README-FIRST's step),
+  - runs "Install Sonic Riders (<Plat>).bat" with the unattended flags (README-FIRST's step), or with
+    --launcher (pc) SonicRidersLauncher.exe with SR_LAUNCHER_INSTALL (its INSTALL AND PLAY; exit code 0 =
+    installed and PLAY ready; its launcher_test.txt is copied to the results too),
   - PASS = setup exit code 0 and the .exe / .apk exists; RESULT.txt is always written (also on a crash),
   - copies only setup.log, progress.txt and RESULT.txt to the results folder (never the image or a build).
 --space adds a second install in "C:\\Sonic Riders Test" (same sandbox, tools then already downloaded).
@@ -29,9 +31,11 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PLAT = {"pc": "PC", "android": "Android"}
-OUTPUT = {"pc": [r"build\host-mingw\sonicriders.exe"], "android": [r"build\android\sonicriders-arm64-v8a.apk"]}
-EXTRA_ARGS = {"pc": ["-NoSd", "-Yes"], "android": ["-NoSd", "-Yes", "-AcceptAndroidSdkLicense", "-Install", "no"]}
+PLAT = {"pc": "PC", "android": "Android", "switch": "Switch", "switch2": "Switch2"}
+OUTPUT = {"switch": [r"build\switch\sonicriders.nro"], "pc": [r"build\host-mingw\sonicriders.exe"], "android": [r"build\android\sonicriders-arm64-v8a.apk"]}
+OUTPUT["switch2"] = [r"build\switch2\sonicriders-switch2.nro", r"build\switch2\build-info.json", r"build\switch2\sd\switch\sonicriders-switch2\env.txt"]
+EXTRA_ARGS = {"switch": ["-NoSd", "-Yes", "-HomeIcon", "no"], "pc": ["-NoSd", "-Yes"], "android": ["-NoSd", "-Yes", "-AcceptAndroidSdkLicense", "-Install", "no"]}
+EXTRA_ARGS["switch2"] = ["-Yes", "-AcceptAndroidSdkLicense", "-Sd", r"C:\SR-Switch2TestSD", "-CopyIso", "no"]
 SANDBOX_EXE = r"C:\Windows\System32\WindowsSandbox.exe"
 
 # Runs inside the sandbox as WDAGUtilityAccount. C:\sr\run is this run's folder (read-only),
@@ -59,6 +63,10 @@ try {
     Copy-Item (Join-Path C:\sr\release $cfg.zip) $zip
     Set-Content -Path $zip -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://github.com/`r`n"
     P "zip copied and marked (ZoneId=3)"
+    if ($cfg.flavor -eq "switch2") {
+        New-Item -ItemType Directory -Force C:\SR-Switch2TestSD\switch\sonicriders | Out-Null
+        Set-Content C:\SR-Switch2TestSD\switch\sonicriders\original-switch-sentinel.txt "original Switch untouched"
+    }
     $i = 0
     foreach ($dest in $cfg.dests) {
         $i++
@@ -90,16 +98,63 @@ try {
                 param($src, $dst)
                 while ($true) { Start-Sleep -Seconds 30; try { Copy-Item $src $dst -Force } catch {} }
             }
-            # wait for cmd itself: Start-Process -Wait also waits for children left running (the adb server)
-            $p = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{
-                FileName = "cmd.exe"; Arguments = "/d /s /c `"$line`""; UseShellExecute = $false }))
+            if ($cfg.launcher -and ($cfg.flavor -ne "switch2" -or $i -eq 1)) {
+                # README-FIRST's first way: the launcher's "Select disc..." + INSTALL AND PLAY (SR_LAUNCHER_INSTALL)
+                $exeName = if ($cfg.flavor -eq "pc") { "SonicRidersLauncher.exe" } else { "Install Sonic Riders ($($cfg.flavor -replace '^android$', 'Android' -replace '^switch2$', 'Switch2' -replace '^switch$', 'Switch')).exe" }
+                $exe = Join-Path $top $exeName
+                if ($cfg.flavor -eq "switch2") { $env:SR_INSTALLER_SD = "C:\SR-Switch2TestSD" }
+                $motw = [bool](Get-Item $exe -Stream Zone.Identifier -ErrorAction SilentlyContinue)
+                P "run ${i}: launcher install instead (mark-of-the-web on the exe: $motw)"
+                $env:SR_LAUNCHER_INSTALL = $iso
+                $p = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{
+                    FileName = $exe; WorkingDirectory = $top; UseShellExecute = $false }))
+                $env:SR_LAUNCHER_INSTALL = $null
+            } else {
+                # wait for cmd itself: Start-Process -Wait also waits for children left running (the adb server)
+                $p = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{
+                    FileName = "cmd.exe"; Arguments = "/d /s /c `"$line`""; UseShellExecute = $false }))
+            }
             $p.WaitForExit()
+            $env:SR_INSTALLER_SD = $null
             Stop-Job $logJob; Remove-Job $logJob -Force
             $code = $p.ExitCode
+            $rep = Join-Path $top "launcher_test.txt"
+            if (Test-Path $rep) { Copy-Item $rep (Join-Path $res "launcher_test-$i.txt") -Force }
+            $shot = Join-Path $top "launcher_completion.png"
+            if (Test-Path $shot) { Copy-Item $shot (Join-Path $res "launcher-completion-$i.png") -Force }
             $missing = @($cfg.outputs | Where-Object { -not (Test-Path (Join-Path $top $_)) })
             if ($code -ne 0) { $why = "setup exit code $code" }
             elseif ($missing.Count) { $why = "exit code 0 but missing: $($missing -join ', ')" }
-            else { $r = "PASS"; $why = "exit code 0, " + ($cfg.outputs -join ", ") + " present" }
+            else {
+                if ($cfg.flavor -eq "switch2") {
+                    $nro = [IO.File]::ReadAllBytes((Join-Path $top "build\switch2\sonicriders-switch2.nro"))
+                    $head = [Text.Encoding]::ASCII.GetString($nro,0,[Math]::Min(4096,$nro.Length))
+                    $off = $head.IndexOf("OUN0")
+                    if ([Text.Encoding]::ASCII.GetString($nro,16,4) -ne "NRO0" -or $off -lt 0 -or
+                        [BitConverter]::ToUInt32($nro,$off+4) -ne 2 -or [BitConverter]::ToUInt32($nro,$off+8) -ne 1) { throw "Not native Switch 2 platform2/version1" }
+                    $info = Get-Content (Join-Path $top "build\switch2\build-info.json") -Raw | ConvertFrom-Json
+                    if ($info.base_commit -ne (Get-Content (Join-Path $top "SOURCE_COMMIT") -Raw).Trim()) { throw "Source commit mismatch" }
+                    $sd = "C:\SR-Switch2TestSD\switch\sonicriders-switch2"
+                    foreach ($file in @("sonicriders-switch2.nro","build-info.json","env.txt")) {
+                        if (-not (Test-Path (Join-Path $sd $file))) { throw "SD layout missing $file" }
+                    }
+                    if ((Get-Content (Join-Path $sd "env.txt") -Raw) -notmatch '(?m)^SR_SWITCH2_FRAMES=0\s*$') { throw "Default frame cap is not zero" }
+                    if ((Get-FileHash (Join-Path $sd "sonicriders-switch2.nro")).Hash -ne (Get-FileHash (Join-Path $top "build\switch2\sonicriders-switch2.nro")).Hash) { throw "SD NRO differs" }
+                    if ((Get-Content C:\SR-Switch2TestSD\switch\sonicriders\original-switch-sentinel.txt -Raw).Trim() -ne "original Switch untouched") { throw "Original Switch data changed" }
+                    if ($i -eq 1) {
+                        New-Item -ItemType Directory -Force "$sd\saves" | Out-Null
+                        Set-Content "$sd\settings.ini" "alpha settings sentinel"
+                        Set-Content "$sd\saves\sentinel.txt" "alpha save sentinel"
+                        Set-Content "$sd\vk_pipeline_cache.bin" "alpha cache sentinel"
+                        $preserved = @{}
+                        foreach ($file in @("env.txt","settings.ini","saves\sentinel.txt","vk_pipeline_cache.bin")) { $preserved[$file] = (Get-FileHash (Join-Path $sd $file)).Hash }
+                    } else {
+                        foreach ($file in $preserved.Keys) { if ((Get-FileHash (Join-Path $sd $file)).Hash -ne $preserved[$file]) { throw "Update changed $file" } }
+                    }
+                    P "run ${i}: native platform/source/SD layout verified; user data preserved; no hardware execution"
+                }
+                $r = "PASS"; $why = "exit code 0, " + ($cfg.outputs -join ", ") + " present"
+            }
         } catch {
             $why = "script error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
         } finally {
@@ -170,6 +225,8 @@ def main():
     ap.add_argument("--memory", type=int, default=8192, help="sandbox RAM in MB (default 8192)")
     ap.add_argument("--keep-open", action="store_true", help="leave the sandbox running after the result")
     ap.add_argument("--launch", action="store_true", help="start Windows Sandbox with the new .wsb")
+    ap.add_argument("--launcher", action="store_true", help="pc: install with SonicRidersLauncher.exe "
+                    "(SR_LAUNCHER_INSTALL) instead of the .bat; also checks its ready check")
     ap.add_argument("--run", help="run name (default <flavor>-<timestamp>)")
     a = ap.parse_args()
 
@@ -193,6 +250,8 @@ def main():
         names = [n for n in z.namelist() if not n.endswith("/")]
     top = names[0].split("/")[0]
     bat = "Install Sonic Riders (%s).bat" % plat
+    if "%s/%s" % (top, bat) not in names:  # Switch / Android zips: the GUI installer .exe + this console fallback
+        bat = "Install Sonic Riders (%s) - command line.bat" % plat
     if "%s/%s" % (top, bat) not in names:
         sys.exit("%s has no %s" % (zp, bat))
 
@@ -207,7 +266,7 @@ def main():
     dests = [r"C:\SonicRiders"] + ([r"C:\Sonic Riders Test"] if a.space else [])
     cfg = {"flavor": a.flavor, "zip": os.path.basename(zp), "top": top, "bat": bat, "files": len(names),
            "iso": os.path.basename(iso), "args": EXTRA_ARGS[a.flavor], "outputs": OUTPUT[a.flavor],
-           "dests": dests, "cache": bool(a.cache), "shutdown": not a.keep_open}
+           "dests": dests, "cache": bool(a.cache), "shutdown": not a.keep_open, "launcher": a.launcher or a.flavor == "switch2"}
     with open(os.path.join(rundir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     with open(os.path.join(rundir, "sandbox_logon.ps1"), "w", encoding="utf-8-sig", newline="\r\n") as f:

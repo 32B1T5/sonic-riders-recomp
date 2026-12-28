@@ -23,7 +23,9 @@
 #include "gx_shader_key.h"
 #include "overlay.h"
 #include "runtime.h"
+#include "drop_report.h"
 #include "settings.h"
+#include "third_party/stb_image_write.h"  /* the implementation is compiled in runtime/src/texpack.c */
 
 void input_init(void);
 void input_pump(void);
@@ -62,21 +64,51 @@ static DkQueue g_queue;
 static DkCmdBuf g_cmd;
 static DkMemBlock g_code, g_slots[2], g_images, g_desc;
 static DkShader g_vsh, g_fsh, g_fsh_ind, g_ovs, g_ofs;  /* the GX ubershader (+ indirect variant); the overlay */
-static DkShader g_vsh_ssbo;  /* the old vertex shader (XF memory from a storage buffer), for SR_GPU_AB */
+static DkShader g_vsh_ssbo, g_vsh_nolight, g_vsh_notexgen;
+static DkShader g_qvs, g_q_bright, g_q_blur, g_q_mix, g_q_bgrade, g_q_grade, g_q_easu, g_q_rcas;  /* picture options (quads) */  /* the old vertex shader (XF memory from a storage buffer), for SR_GPU_AB */
 
 /* SR_GPU_AB=1 (hardware testing): alternates every frame between the vertex shader reading XF memory
  * from uniform buffers (normal) and the old one reading it from a storage buffer, and logs the GPU
  * time of each every AB_LOG frames. Both draw the same picture. */
-#define AB_MODES 2
+/* SR_GPU_AB=2: rotates every frame through the normal picture and the picture options one by one off (bloom,
+ * colour grading, FSR, all three). SR_GPU_AB=3: the normal picture, the vertex shader without lighting, without
+ * texgen matrices, with the tiled cache on, and without the picture options. What each costs in the same
+ * views. Test only: the picture flickers. */
+#define AB_MODES 5
 #define AB_FRAMES 1
 #define AB_LOG 600
-static int g_ab_on = -1;
+static int g_ab_on = -1;  /* SR_GPU_AB's value: 0 off, 1 or 2 */
+static int g_ab_count;    /* modes in rotation */
 static unsigned g_ab_frame;
 static int g_ab_mode;
 static int g_ts_mode[2];
+#define AB_SSBO (g_ab_on == 1 && g_ab_mode == 1)
+#define AB_TILED (g_ab_on == 3 && g_ab_mode == 3)
+#define AB_OLDPP (g_ab_on == 4 && g_ab_mode == 1)  /* SR_GPU_AB=4: the picture options' passes as before 2026-11-13 */
+#define AB_NOPOST (g_ab_mode == 4 && (g_ab_on == 2 || g_ab_on == 3))
+#define AB_NOBLOOM (AB_NOPOST || (g_ab_on == 2 && g_ab_mode == 1))
+#define AB_NOGRADE (AB_NOPOST || (g_ab_on == 2 && g_ab_mode == 2))
+#define AB_NOFSR (AB_NOPOST || (g_ab_on == 2 && g_ab_mode == 3))
+static unsigned g_ab_posts;  /* post_process runs, for the [gpu-ab] lines */
+static const DkShader* ab_vsh(void) {
+    if (AB_SSBO) return &g_vsh_ssbo;
+    if (g_ab_on == 3 && g_ab_mode == 1) return &g_vsh_nolight;
+    if (g_ab_on == 3 && g_ab_mode == 2) return &g_vsh_notexgen;
+    return &g_vsh;
+}
 static double g_ab_ms[AB_MODES], g_ab_vs[AB_MODES], g_ab_fs[AB_MODES], g_ab_pr[AB_MODES];
 static unsigned g_ab_n[AB_MODES];
-static const char* const k_ab_names[AB_MODES] = {"XF in uniform buffers (new)", "XF in a storage buffer (old)"};
+static const char* const k_ab_names1[2] = {"XF in uniform buffers (new)", "XF in a storage buffer (old)"};
+static const char* const k_ab_names2[AB_MODES] = {"normal", "no bloom", "no colour grading", "no FSR", "picture options off"};
+static const char* const k_ab_names4[2] = {"fewer passes (new)", "old passes"};
+static const char* const k_ab_names3[AB_MODES] = {"normal", "vertex shader without lighting", "vertex shader without texgen",
+                                                  "tiled cache on", "picture options off"};
+static void pt_mark(int label);
+/* a barrier; with the tiled cache on (SR_GPU_AB=2's test mode) binned primitives are flushed first */
+static void bar(DkBarrier mode, uint32_t inv) {
+    if (AB_TILED) dkCmdBufTiledCacheOp(g_cmd, DkTiledCacheOp_Flush);
+    dkCmdBufBarrier(g_cmd, mode, inv);
+}
 static const DkShader* g_fsh_bound;  /* the fragment shader bound in this frame's command list */
 static DkShader g_spec[GX_SPEC_COUNT > 0 ? GX_SPEC_COUNT : 1];  /* specialized fragment shaders */
 static int g_spec_on = 1;              /* SR_NOSPEC=1: the ubershader only */
@@ -105,7 +137,8 @@ static const DkShader* frag_shader_for(const GxUniforms* u) {
 static DkImage g_ov_image;
 static unsigned g_ov_version = ~0u;
 static DkSwapchain g_swap;
-static DkImage g_fb[2], g_efb, g_efb_depth;
+static DkImage g_fb[3], g_efb, g_efb_depth;  /* g_fb: g_nfb swapchain images */
+static int g_nfb = 3;
 static DkImageView g_efb_view, g_efb_depth_view;
 static unsigned g_slot;
 static DkFence g_slot_fence[2];      /* signalled when the GPU has finished a slot's frame */
@@ -125,6 +158,39 @@ static const DkCounter k_counters[4] = {DkCounter_Timestamp, DkCounter_VertexSha
                                         DkCounter_FragmentShaderInvocations, DkCounter_InputPrimitives};
 static double g_cnt_sum[3];          /* vertex shader runs, fragment shader runs, primitives (for the log) */
 static int g_ts_valid[2];
+/* GPU timestamps between the picture options' passes (pt_mark), from 1024 + slot * 1024 in g_ts; each mark's
+ * time since the previous one is charged to its label, for the [deko3d] / [gpu-ab] lines */
+enum { PT_START, PT_BRIGHT, PT_BLUR, PT_MIX, PT_GRADE, PT_FSR0, PT_FSR_COPY, PT_FSR_END, PT_N };
+#define PT_MAX 32
+static const char* const k_pt_names[PT_N] = {"", "bright pass", "blur", "bloom mix", "grading (with its copy)", "",
+                                             "FSR copy/EASU", "FSR sharpen"};
+static uint8_t g_pt_lab[2][PT_MAX];
+static unsigned g_pt_n[2];
+static double g_pt_ms[5][PT_N];  /* per SR_GPU_AB mode */
+static unsigned g_pt_frames[5];
+static void pt_mark(int label) {
+    unsigned n = g_pt_n[g_slot];
+    if (n >= PT_MAX) return;
+    dkCmdBufReportCounter(g_cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(g_ts) + 1024 + g_slot * 1024 + n * 16);
+    g_pt_lab[g_slot][n] = (uint8_t)label;
+    g_pt_n[g_slot] = n + 1;
+}
+/* the picture options' GPU ms per frame since the last call, of SR_GPU_AB mode m (0 when off) */
+static void pt_log(int m, const char* what) {
+    if (!g_pt_frames[m]) return;
+    double n = g_pt_frames[m], sum = 0;
+    char line[320];
+    int k = snprintf(line, sizeof line, "[deko3d]   picture options%s%s, GPU ms/frame:", *what ? " " : "", what);
+    for (int l = 0; l < PT_N; l++)
+        if (k_pt_names[l][0] && g_pt_ms[m][l] > 0 && k < (int)sizeof line - 40) {
+            k += snprintf(line + k, sizeof line - k, " %s %.2f,", k_pt_names[l], g_pt_ms[m][l] / n);
+            sum += g_pt_ms[m][l] / n;
+        }
+    snprintf(line + k, sizeof line - k, " total %.2f", sum);
+    rt_log("%s", line);
+    memset(g_pt_ms[m], 0, sizeof g_pt_ms[m]);
+    g_pt_frames[m] = 0;
+}
 static uint64_t g_gpu_frame_ns;      /* the last measured frame */
 static uint64_t g_gpu_ns_sum, g_gpu_ns_max;
 static unsigned g_gpu_n;
@@ -242,6 +308,40 @@ static void tex_destroy(int id) {
     t->live = 0;
 }
 
+/* The picture size in a race (user, 2026-12-26: "more things we can do to optimize for the switch"): the size chosen in the
+ * settings is the largest one. When the GPU needs longer than a picture has at 60 a second, the race is drawn a little
+ * smaller, down to three quarters of it and never below 1x, and larger again once there is room. Such a picture is
+ * stretched plainly: the sharp upscaler (EASU, 3.4 ms at 720p handheld) would cost what the smaller picture saves. A step down at most
+ * every 12 pictures (the measured one is a few old), a step up after two easy seconds, so it does not swing. The game's
+ * EFB copies keep the chosen size (tex_prepare). SR_DYNRES=0: always the chosen size. */
+static int g_scaled_down;
+static float race_scale(float chosen, int in_race, double ms) {
+    static int on = -1, n, easy;
+    static float cur;
+    static double sum;
+    if (on < 0) { const char* e = getenv("SR_DYNRES"); on = !e || atoi(e) != 0; }
+    const float lo = chosen <= 1.0f ? chosen : fmaxf(1.0f, chosen * 0.75f);
+    g_scaled_down = 0;
+    if (!on || !in_race || chosen <= lo) { cur = chosen; n = easy = 0; sum = 0; return chosen; }
+    if (cur < lo || cur > chosen) cur = chosen;
+    g_scaled_down = cur < chosen;
+    if (ms <= 0) return cur;
+    sum += ms;
+    if (++n < 12) return cur;
+    const double avg = sum / n;
+    n = 0; sum = 0;
+    if (avg > 15.0) {
+        const float to = cur * (float)sqrt(14.0 / avg);   /* the work goes about with the area */
+        cur = to < cur * 0.85f ? cur * 0.85f : to;
+        easy = 0;
+    } else if (avg < 12.5 && cur < chosen) {
+        if (++easy >= 10) { easy = 0; cur += 0.05f; }
+    } else easy = 0;
+    cur = cur < lo ? lo : cur > chosen ? chosen : cur;
+    g_scaled_down = cur < chosen;
+    return cur;
+}
+
 /* make sure texture `id` exists and holds its current pixels (uploads go through the stage area) */
 static int tex_prepare(int id) {
     GxTexture* gt = gx_texture_get(id);
@@ -304,7 +404,9 @@ static void dk_setup(void) {
     g_cmd = dkCmdBufCreate(&cm);
 
     g_code = block(sizeof k_gx_vert_dksh + sizeof k_gx_frag_dksh + sizeof k_gx_frag_ind_dksh + sizeof k_overlay_vert_dksh +
-                       sizeof k_overlay_frag_dksh + sizeof k_gx_vert_ssbo_dksh + 6 * DK_SHADER_CODE_ALIGNMENT + sizeof k_spec_blob + DK_SHADER_CODE_ALIGNMENT,
+                       sizeof k_overlay_frag_dksh + sizeof k_gx_vert_ssbo_dksh + sizeof k_gx_vert_nolight_dksh + sizeof k_gx_vert_notexgen_dksh + 8 * DK_SHADER_CODE_ALIGNMENT + sizeof k_spec_blob + DK_SHADER_CODE_ALIGNMENT +
+                       sizeof k_dk_quad_vert_dksh + sizeof k_dk_bright_frag_dksh + sizeof k_dk_blur_frag_dksh + sizeof k_dk_grade_frag_dksh +
+                       sizeof k_dk_easu_frag_dksh + sizeof k_dk_rcas_frag_dksh + sizeof k_dk_bloom_mix_frag_dksh + sizeof k_dk_bloom_grade_frag_dksh + 8 * DK_SHADER_CODE_ALIGNMENT,
                    DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
     uint32_t off = 0;
     shader_load(&g_vsh, k_gx_vert_dksh, sizeof k_gx_vert_dksh, &off);
@@ -313,6 +415,16 @@ static void dk_setup(void) {
     shader_load(&g_ovs, k_overlay_vert_dksh, sizeof k_overlay_vert_dksh, &off);
     shader_load(&g_ofs, k_overlay_frag_dksh, sizeof k_overlay_frag_dksh, &off);
     shader_load(&g_vsh_ssbo, k_gx_vert_ssbo_dksh, sizeof k_gx_vert_ssbo_dksh, &off);
+    shader_load(&g_vsh_nolight, k_gx_vert_nolight_dksh, sizeof k_gx_vert_nolight_dksh, &off);
+    shader_load(&g_vsh_notexgen, k_gx_vert_notexgen_dksh, sizeof k_gx_vert_notexgen_dksh, &off);
+    shader_load(&g_qvs, k_dk_quad_vert_dksh, sizeof k_dk_quad_vert_dksh, &off);  /* picture options */
+    shader_load(&g_q_bright, k_dk_bright_frag_dksh, sizeof k_dk_bright_frag_dksh, &off);
+    shader_load(&g_q_blur, k_dk_blur_frag_dksh, sizeof k_dk_blur_frag_dksh, &off);
+    shader_load(&g_q_mix, k_dk_bloom_mix_frag_dksh, sizeof k_dk_bloom_mix_frag_dksh, &off);
+    shader_load(&g_q_bgrade, k_dk_bloom_grade_frag_dksh, sizeof k_dk_bloom_grade_frag_dksh, &off);
+    shader_load(&g_q_grade, k_dk_grade_frag_dksh, sizeof k_dk_grade_frag_dksh, &off);
+    shader_load(&g_q_easu, k_dk_easu_frag_dksh, sizeof k_dk_easu_frag_dksh, &off);
+    shader_load(&g_q_rcas, k_dk_rcas_frag_dksh, sizeof k_dk_rcas_frag_dksh, &off);
     for (int i = 0; i < GX_SPEC_COUNT; i++) shader_load(&g_spec[i], k_spec_blob + k_spec_off[i], k_spec_size[i], &off);
     if (getenv("SR_NOSPEC")) g_spec_on = 0;
     rt_log("[deko3d] %d specialized fragment shaders%s", GX_SPEC_COUNT, g_spec_on ? "" : " (off: SR_NOSPEC)");
@@ -348,15 +460,18 @@ static void dk_setup(void) {
     make_image(&g_efb_depth, &o, &sz, EFB_W, EFB_H, DkImageFlags_UsageRender | DkImageFlags_HwCompression, DkImageFormat_Z24S8);
     dkImageViewDefaults(&g_efb_view, &g_efb);
     dkImageViewDefaults(&g_efb_depth_view, &g_efb_depth);
-    DkImage const* fbs[2];
-    for (int i = 0; i < 2; i++) {
+    /* three swapchain images (SR_SWAP_IMAGES=2: two, as before 2026-11-13): with two, a frame that ends just
+     * after a retrace keeps the other image on screen, and the next frame's picture waits a whole refresh for it */
+    if (getenv("SR_SWAP_IMAGES") && atoi(getenv("SR_SWAP_IMAGES")) == 2) g_nfb = 2;
+    DkImage const* fbs[3];
+    for (int i = 0; i < g_nfb; i++) {
         make_image(&g_fb[i], &o, &sz, FB_W, FB_H,
                    DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine,
                    DkImageFormat_RGBA8_Unorm);
         fbs[i] = &g_fb[i];
     }
     DkSwapchainMaker sm;
-    dkSwapchainMakerDefaults(&sm, g_dev, nwindowGetDefault(), fbs, 2);
+    dkSwapchainMakerDefaults(&sm, g_dev, nwindowGetDefault(), fbs, g_nfb);
     g_swap = dkSwapchainCreate(&sm);
 
     /* the overlay image */
@@ -392,7 +507,8 @@ static void dk_setup(void) {
     dkQueueSubmitCommands(g_queue, dkCmdBufFinishList(g_cmd));
     dkQueueWaitIdle(g_queue);
     dkCmdBufClear(g_cmd);
-    rt_log("[deko3d] ready: EFB %dx%d, image pool %u MiB", EFB_W, EFB_H, IMAGE_POOL >> 20);
+    drop_report_set_gpu("Nintendo Switch (deko3d)");
+    rt_log("[deko3d] ready: EFB %dx%d, image pool %u MiB, %d swapchain images", EFB_W, EFB_H, IMAGE_POOL >> 20, g_nfb);
 }
 
 /* ---- per-draw state ---- */
@@ -496,11 +612,297 @@ static void bind_textures(const GxCmd* c, const GxUniforms* u) {
     dkCmdBufBindTextures(g_cmd, DkStage_Fragment, 0, h, 8);
 }
 
+
+/* ---- picture options: bloom, colour grading, FSR 1 (as render_vk.c / render_gl.c;
+ * docs/notes/picture-options-port.md). The passes are screen quads with the Vulkan quad shaders built for
+ * deko3d (QUAD_DK: parameters in uniform buffer 3, beside the GX shaders' 0-2). Images are made on first use
+ * from the image pool, at fixed sizes (the largest EFB, the 1280x720 screen). After a pass the GX state is bound
+ * again (gx_rebind). */
+#define BL_W(l) ((uint32_t)(EFB_WIDTH * WIDE_K_MAX + 0.5f) / (4u << (l)) + 1)
+#define BL_H(l) ((uint32_t)EFB_HEIGHT / (4u << (l)) + 1)
+#define SAMP_NEAR 0  /* clamp, nearest (sampler index: wrap S * 12 + wrap T * 4 + mag * 2 + min) */
+#define SAMP_LIN 3   /* clamp, linear */
+typedef struct PpImg { DkImage image; DkImageView view; uint32_t off, size, slot, w, h; int live; } PpImg;
+static PpImg g_pp_efb, g_pp_scene, g_pp_bl[4], g_pp_fsr;  /* g_pp_efb: a descriptor for sampling the EFB */
+static uint8_t* g_fr_cpu;
+static DkGpuAddr g_fr_gpu, g_fr_vb, g_fr_ib;
+static uint32_t g_fr_vbytes;
+static int g_post_logged, g_fsr_logged;
+enum { PB_OPAQUE, PB_SCREEN };
+
+static uint32_t desc_slot(void) {
+    if (!g_nslot_free) rt_fatal("out of texture descriptors");
+    return g_slot_free[--g_nslot_free];
+}
+
+/* a descriptor for an existing image (the EFB), or a new pool image of w x h */
+static void pp_img(PpImg* p, uint32_t w, uint32_t h, int usage2d) {
+    if (p->live) return;
+    make_image(&p->image, &p->off, &p->size, w, h, DkImageFlags_UsageRender | (usage2d ? DkImageFlags_Usage2DEngine : 0),
+               DkImageFormat_RGBA8_Unorm);
+    dkImageViewDefaults(&p->view, &p->image);
+    p->slot = desc_slot();
+    dkImageDescriptorInitialize(&descriptors()[p->slot], &p->view, false, false);
+    bar(DkBarrier_None, DkInvalidateFlags_Descriptors);
+    p->w = w, p->h = h;
+    p->live = 1;
+}
+static void pp_efb_desc(void) {
+    if (g_pp_efb.live) return;
+    g_pp_efb.view = g_efb_view;
+    g_pp_efb.slot = desc_slot();
+    g_pp_efb.w = EFB_W, g_pp_efb.h = EFB_H;
+    dkImageDescriptorInitialize(&descriptors()[g_pp_efb.slot], &g_efb_view, false, false);
+    bar(DkBarrier_None, DkInvalidateFlags_Descriptors);
+    g_pp_efb.live = 1;
+}
+
+static int grade_wanted(void) {
+    return g_settings.grade_bright != 0 || g_settings.grade_contrast != 100 || g_settings.grade_sat != 100 ||
+           g_settings.grade_warm != 0;
+}
+static int post_wanted(void) { return g_settings.bloom > 0 || grade_wanted(); }
+
+/* render into this image (no depth) */
+static void pp_target(const DkImageView* v) {
+    DkImageView const* t[1] = {v};
+    dkCmdBufBindRenderTargets(g_cmd, t, 1, NULL);
+}
+
+/* two more vec4s for the next pp_quad's fragment shader (ext0, ext1: vk_bloom_grade.frag), then cleared */
+static const float* g_pp_ext;
+/* one screen quad with fragment shader fs into the bound target of w x h; rect in its pixels (vk_quad.vert) */
+static void pp_quad(const DkShader* fs, const PpImg* tex, uint32_t samp, int blend, uint32_t mask, float w, float h,
+                    const float px[4], const float uv[4], const float color[4], const float shape[4]) {
+    if (g_stage_off + 256 > SLOT_STAGE) return;
+    uint32_t so = SLOT_CMD + SLOT_VTX + SLOT_UBO + g_stage_off;
+    float pc[28] = {px[0] / w * 2 - 1, px[1] / h * 2 - 1, px[2] / w * 2 - 1, px[3] / h * 2 - 1};
+    uint32_t pcsize = g_pp_ext ? 28 * 4 : 20 * 4;
+    if (g_pp_ext) memcpy(pc + 20, g_pp_ext, 32);
+    g_pp_ext = NULL;
+    static const float uv01[4] = {0, 0, 1, 1}, white[4] = {1, 1, 1, 1}, zero[4] = {0, 0, 0, 0}, ident[4] = {1, 0, 0, 1};
+    memcpy(pc + 4, uv ? uv : uv01, 16);
+    memcpy(pc + 8, color ? color : white, 16);
+    memcpy(pc + 12, shape ? shape : zero, 16);
+    memcpy(pc + 16, ident, 16);
+    memcpy(g_fr_cpu + so, pc, pcsize);
+    g_stage_off += 256;
+    DkShader const* sh[2] = {&g_qvs, fs};
+    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, sh, 2);
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 3, g_fr_gpu + so, pcsize);
+    dkCmdBufBindUniformBuffer(g_cmd, DkStage_Fragment, 3, g_fr_gpu + so, pcsize);
+    dkCmdBufBindVtxAttribState(g_cmd, NULL, 0);
+    dkCmdBufBindVtxBufferState(g_cmd, NULL, 0);
+    DkViewport vp = {0, 0, w, h, 0.0f, 1.0f};
+    dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
+    DkScissor sc = {0, 0, (uint32_t)w, (uint32_t)h};
+    dkCmdBufSetScissors(g_cmd, 0, &sc, 1);
+    DkRasterizerState rs;
+    dkRasterizerStateDefaults(&rs);
+    rs.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(g_cmd, &rs);
+    DkDepthStencilState ds;
+    dkDepthStencilStateDefaults(&ds);
+    ds.depthTestEnable = false;
+    ds.depthWriteEnable = false;
+    dkCmdBufBindDepthStencilState(g_cmd, &ds);
+    DkColorState cs;
+    dkColorStateDefaults(&cs);
+    dkColorStateSetBlendEnable(&cs, 0, blend == PB_SCREEN);
+    dkCmdBufBindColorState(g_cmd, &cs);
+    if (blend == PB_SCREEN) {  /* 1 - (1 - dst) * (1 - src) */
+        DkBlendState bs;
+        dkBlendStateDefaults(&bs);
+        dkBlendStateSetOps(&bs, DkBlendOp_Add, DkBlendOp_Add);
+        dkBlendStateSetFactors(&bs, DkBlendFactor_InvDstColor, DkBlendFactor_One, DkBlendFactor_Zero, DkBlendFactor_One);
+        dkCmdBufBindBlendStates(g_cmd, 0, &bs, 1);
+    }
+    DkColorWriteState cw;
+    dkColorWriteStateDefaults(&cw);
+    dkColorWriteStateSetMask(&cw, 0, mask);
+    dkCmdBufBindColorWriteState(g_cmd, &cw);
+    dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 0, dkMakeTextureHandle(tex->slot, samp));
+    dkCmdBufDraw(g_cmd, DkPrimitive_TriangleStrip, 4, 1, 0, 0);
+    g_st_valid = 0;
+}
+
+/* the GX draw setup again after a pass (execute binds it once per frame) */
+static void gx_rebind(const GxUniforms* cur) {
+    DkImageView const* targets[1] = {&g_efb_view};
+    dkCmdBufBindRenderTargets(g_cmd, targets, 1, &g_efb_depth_view);
+    DkShader const* shaders[2] = {ab_vsh(), g_fsh_bound};
+    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
+    static const uint32_t offs[10] = {
+        offsetof(GxVertex, pos), offsetof(GxVertex, nrm), offsetof(GxVertex, col[0]), offsetof(GxVertex, col[1]),
+        offsetof(GxVertex, tex[0]), offsetof(GxVertex, tex[2]), offsetof(GxVertex, tex[4]), offsetof(GxVertex, tex[6]),
+        offsetof(GxVertex, tmtx[0]), offsetof(GxVertex, tmtx[4])};
+    DkVtxAttribState attrs[10];
+    for (int i = 0; i < 10; i++) {
+        memset(&attrs[i], 0, sizeof attrs[i]);
+        attrs[i].bufferId = 0;
+        attrs[i].offset = offs[i];
+        attrs[i].size = DkVtxAttribSize_4x32;
+        attrs[i].type = DkVtxAttribType_Float;
+    }
+    dkCmdBufBindVtxAttribState(g_cmd, attrs, 10);
+    DkVtxBufferState vb = {sizeof(GxVertex), 0};
+    dkCmdBufBindVtxBufferState(g_cmd, &vb, 1);
+    dkCmdBufBindVtxBuffer(g_cmd, 0, g_fr_vb, g_fr_vbytes ? g_fr_vbytes : 16);
+    dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, g_fr_ib);
+    g_st_valid = 0;
+    if (cur) apply_state(cur);
+}
+
+/* one blur pass, src's top-left sw x sh into dst's dw x dh; dir in source texels (0: a linear copy) */
+static void blur_pass(const PpImg* s, float sw, float sh, const PpImg* d, float dw, float dh, float dirx, float diry, float mode) {
+    bar(DkBarrier_Fragments, DkInvalidateFlags_Image);
+    pp_target(&d->view);
+    float px[4] = {0, 0, dw, dh}, uv[4] = {0, 0, sw / s->w, sh / s->h};
+    float col[4] = {dirx / s->w, diry / s->h, 1, mode}, shape[4] = {0, 0, (sw - 0.5f) / s->w, (sh - 0.5f) / s->h};
+    pp_quad(&g_q_blur, s, SAMP_LIN, PB_OPAQUE, DkColorMask_RGBA, dw, dh, px, uv, col, shape);
+}
+
+/* bloom and grading on the EFB, right after the last 3D draw before a picture (the HUD stays as drawn) */
+static void post_process(int in_race, const GxUniforms* cur) {
+    float bloom = in_race && !AB_NOBLOOM ? (float)g_settings.bloom / 100.0f : 0.0f;  /* menus with lit models went white (GL) */
+    int grade = grade_wanted() && !AB_NOGRADE;
+    if (bloom <= 0.0f && !grade) return;
+    g_ab_posts++;
+    pt_mark(PT_START);
+    /* bloom and grading together: one pass draws both (vk_bloom_grade.frag) instead of the bloom mix + grading */
+    int combined = bloom > 0.0f && grade && !AB_OLDPP;
+    float bw[2] = {0, 0}, bh[2] = {0, 0};
+    uint32_t uw = XSC(EFB_WIDTH), uh = SC(EFB_HEIGHT);  /* the EFB's used part */
+    if (uw > (uint32_t)EFB_W) uw = EFB_W;
+    if (uh > (uint32_t)EFB_H) uh = EFB_H;
+    if (!g_post_logged) {
+        g_post_logged = 1;
+        rt_log("[deko3d] picture options: bloom %d%%, colour %+d/%d/%d/%+d", g_settings.bloom, g_settings.grade_bright,
+               g_settings.grade_contrast, g_settings.grade_sat, g_settings.grade_warm);
+    }
+    pp_efb_desc();
+    float px[4] = {0, 0, (float)uw, (float)uh};
+    if (bloom > 0.0f) {
+        for (int i = 0; i < 4; i++) pp_img(&g_pp_bl[i], BL_W(i >> 1), BL_H(i >> 1), 0);
+        for (int l = 0; l < 2; l++) {  /* the same look at every internal resolution */
+            bw[l] = floorf((float)EFB_WIDTH * g_k / (float)(4 << l));
+            bh[l] = floorf((float)EFB_HEIGHT / (float)(4 << l));
+        }
+        /* bright pass: the EFB's used part into level 0 */
+        bar(DkBarrier_Fragments, DkInvalidateFlags_Image);
+        pp_target(&g_pp_bl[0].view);
+        float bpx[4] = {0, 0, bw[0], bh[0]}, uv[4] = {0, 0, (float)uw / EFB_W, (float)uh / EFB_H};
+        float step[4] = {(float)uw / bw[0] / EFB_W / 4.0f, (float)uh / bh[0] / EFB_H / 4.0f, 0, 0};
+        float clampuv[4] = {0, 0, ((float)uw - 0.5f) / EFB_W, ((float)uh - 0.5f) / EFB_H};
+        pp_quad(&g_q_bright, &g_pp_efb, SAMP_LIN, PB_OPAQUE, DkColorMask_RGBA, bw[0], bh[0], bpx, uv, step, clampuv);
+        pt_mark(PT_BRIGHT);
+        for (int l = 0; l < 2; l++) {
+            const PpImg* t = &g_pp_bl[2 * l];
+            if (l) blur_pass(&g_pp_bl[0], bw[0], bh[0], t, bw[1], bh[1], 0, 0, AB_OLDPP ? 0.0f : 1.0f);  /* the 1/8 level from the 1/4 */
+            if (!AB_OLDPP) {  /* both rounds in one (the 9-tap blur twice = their 17-tap convolution) */
+                blur_pass(&t[0], bw[l], bh[l], &t[1], bw[l], bh[l], 1, 0, 2.0f);
+                blur_pass(&t[1], bw[l], bh[l], &t[0], bw[l], bh[l], 0, 1, 2.0f);
+                continue;
+            }
+            for (int k = 0; k < 2; k++) {  /* two rounds: wider glow */
+                blur_pass(&t[0], bw[l], bh[l], &t[1], bw[l], bh[l], 1, 0, 0.0f);
+                blur_pass(&t[1], bw[l], bh[l], &t[0], bw[l], bh[l], 0, 1, 0.0f);
+            }
+        }
+        pt_mark(PT_BLUR);
+    }
+    if (bloom > 0.0f && !combined) {
+        /* both levels onto the EFB with a screen blend, RGB only (the EFB alpha is kept) */
+        bar(DkBarrier_Fragments, DkInvalidateFlags_Image);
+        pp_target(&g_efb_view);
+        if (!AB_OLDPP) {  /* both levels in one pass (vk_bloom_mix.frag): the same picture */
+            const PpImg* t0 = &g_pp_bl[0];
+            const PpImg* t1 = &g_pp_bl[2];
+            float luv[4] = {0, 0, bw[0] / t0->w, bh[0] / t0->h};
+            float col[4] = {(bw[1] / t1->w) / luv[2], (bh[1] / t1->h) / luv[3], bloom * 0.72f, 0};
+            float shape[4] = {(bw[1] - 0.5f) / t1->w, (bh[1] - 0.5f) / t1->h, (bw[0] - 0.5f) / t0->w, (bh[0] - 0.5f) / t0->h};
+            dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 1, dkMakeTextureHandle(t1->slot, SAMP_LIN));
+            pp_quad(&g_q_mix, t0, SAMP_LIN, PB_SCREEN, DkColorMask_RGB, EFB_W, EFB_H, px, luv, col, shape);
+        } else for (int l = 0; l < 2; l++) {
+            const PpImg* t = &g_pp_bl[2 * l];
+            float luv[4] = {0, 0, bw[l] / t->w, bh[l] / t->h};
+            float col[4] = {0, 0, bloom * 0.72f, 0}, shape[4] = {0, 0, (bw[l] - 0.5f) / t->w, (bh[l] - 0.5f) / t->h};
+            pp_quad(&g_q_blur, t, SAMP_LIN, PB_SCREEN, DkColorMask_RGB, EFB_W, EFB_H, px, luv, col, shape);
+        }
+        pt_mark(PT_MIX);
+    }
+    if (grade) {  /* a copy of the picture, graded back into the EFB (with the bloom when combined) */
+        pp_img(&g_pp_scene, EFB_W, EFB_H, 1);
+        bar(DkBarrier_Fragments, 0);
+        DkImageRect r = {0, 0, 0, uw, uh, 1};
+        dkCmdBufCopyImage(g_cmd, &g_efb_view, &r, &g_pp_scene.view, &r, 0);
+        bar(DkBarrier_Full, DkInvalidateFlags_Image);
+        pp_target(&g_efb_view);
+        float uv[4] = {0, 0, (float)uw / g_pp_scene.w, (float)uh / g_pp_scene.h};
+        float g[4] = {exp2f((float)g_settings.grade_bright / 100.0f), (float)g_settings.grade_contrast / 100.0f,
+                      (float)g_settings.grade_sat / 100.0f, (float)g_settings.grade_warm / 50.0f * 0.16f};
+        if (combined) {
+            const PpImg* t0 = &g_pp_bl[0];
+            const PpImg* t1 = &g_pp_bl[2];
+            float shape[4] = {(bw[0] / t0->w) / uv[2], (bh[0] / t0->h) / uv[3], (bw[1] / t1->w) / uv[2], (bh[1] / t1->h) / uv[3]};
+            static float ext[8];
+            ext[0] = (bw[0] - 0.5f) / t0->w, ext[1] = (bh[0] - 0.5f) / t0->h;
+            ext[2] = (bw[1] - 0.5f) / t1->w, ext[3] = (bh[1] - 0.5f) / t1->h;
+            ext[4] = bloom * 0.72f, ext[5] = ext[6] = ext[7] = 0;
+            dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 1, dkMakeTextureHandle(t0->slot, SAMP_LIN));
+            dkCmdBufBindTexture(g_cmd, DkStage_Fragment, 2, dkMakeTextureHandle(t1->slot, SAMP_LIN));
+            g_pp_ext = ext;
+            pp_quad(&g_q_bgrade, &g_pp_scene, SAMP_NEAR, PB_OPAQUE, DkColorMask_RGB, EFB_W, EFB_H, px, uv, g, shape);
+        } else
+            pp_quad(&g_q_grade, &g_pp_scene, SAMP_NEAR, PB_OPAQUE, DkColorMask_RGB, EFB_W, EFB_H, px, uv, g, NULL);
+        pt_mark(PT_GRADE);
+    }
+    bar(DkBarrier_Fragments, DkInvalidateFlags_Image);
+    gx_rebind(cur);
+}
+
+/* FSR 1 present: the EFB's src rect onto the screen image fv at dst. EASU into g_pp_fsr when the picture is
+ * bigger than the source (else a linear stretch), then RCAS onto the screen. 0 when off (the caller blits). */
+static int fsr_present(const DkImageRect* src, const DkImageView* fv, const DkImageRect* dst) {
+    if (g_settings.sharpness <= 0 || AB_NOFSR || !src->width || !src->height || !dst->width || !dst->height) return 0;
+    uint32_t sx = src->x, sy = src->y, sw = src->width, sh = src->height, dw = dst->width, dh = dst->height;
+    if (!g_fsr_logged) {
+        g_fsr_logged = 1;
+        rt_log("[deko3d] FSR 1 on the presented picture: %ux%u -> %ux%u, sharpness %d%%", sw, sh, dw, dh, g_settings.sharpness);
+    }
+    pp_efb_desc();
+    pp_img(&g_pp_fsr, FB_W, FB_H, 0);
+    pt_mark(PT_FSR0);
+    bar(DkBarrier_Fragments, DkInvalidateFlags_Image);
+    pp_target(&g_pp_fsr.view);
+    float opx[4] = {0, 0, (float)dw, (float)dh};
+    if ((dw > sw || dh > sh) && !g_scaled_down) {
+        float kx = (float)sw / (float)dw, ky = (float)sh / (float)dh;
+        float con[4] = {kx, ky, 0.5f * kx - 0.5f, 0.5f * ky - 0.5f};
+        float s[4] = {(float)sx, (float)sy, (float)(sx + sw - 1), (float)(sy + sh - 1)};
+        pp_quad(&g_q_easu, &g_pp_efb, SAMP_NEAR, PB_OPAQUE, DkColorMask_RGBA, (float)FB_W, (float)FB_H, opx, opx, con, s);
+    } else {  /* a smaller picture: a linear copy (vk_blur with no direction) */
+        float uv[4] = {(float)sx / EFB_W, (float)sy / EFB_H, (float)(sx + sw) / EFB_W, (float)(sy + sh) / EFB_H};
+        float col[4] = {0, 0, 1, AB_OLDPP ? 0.0f : 1.0f}, shape[4] = {0, 0, uv[2], uv[3]};
+        pp_quad(&g_q_blur, &g_pp_efb, SAMP_LIN, PB_OPAQUE, DkColorMask_RGBA, (float)FB_W, (float)FB_H, opx, uv, col, shape);
+    }
+    pt_mark(PT_FSR_COPY);
+    bar(DkBarrier_Fragments, DkInvalidateFlags_Image);
+    pp_target(fv);
+    /* 100% = AMD's strongest; each 50% less halves it */
+    float px[4] = {(float)dst->x, (float)dst->y, (float)(dst->x + dw), (float)(dst->y + dh)};
+    float sharp[4] = {exp2f(-(float)(100 - g_settings.sharpness) / 50.0f), 0, 0, 0};
+    float last[4] = {0, 0, (float)(dw - 1), (float)(dh - 1)};
+    pp_quad(&g_q_rcas, &g_pp_fsr, SAMP_NEAR, PB_OPAQUE, DkColorMask_RGBA, (float)FB_W, (float)FB_H, px, opx, sharp, last);
+    pt_mark(PT_FSR_END);
+    return 1;
+}
+
 /* ---- EFB copies and presentation ---- */
 static int g_fb_slot = -1;
 
 /* Self-captures for hardware testing (off unless SR_SHOTS=1, e.g. in env.txt): presented frames
- * k_shots[] (or the frames listed in SR_SHOTS=a,b,c) are saved to the SD card as shot_<frame>.bmp;
+ * k_shots[] (or the frames listed in SR_SHOTS=a,b,c) are saved to the SD card as shot_<frame>.png;
  * each causes a visible hitch. */
 static const unsigned k_shots[] = {300, 900, 1800, 3000, 4500, 6000, 7200};
 static unsigned g_presented;
@@ -529,7 +931,7 @@ static void shot_request(DkImageView const* fv) {
         for (size_t i = 0; i < sizeof k_shots / sizeof k_shots[0]; i++) want |= k_shots[i] == n;
     if (!want) return;
     if (!g_shot_mem) g_shot_mem = block(FB_W * FB_H * 4, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-    dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+    bar(DkBarrier_Full, 0);
     DkCopyBuf dst = {dkMemBlockGetGpuAddr(g_shot_mem), 0, 0};
     DkImageRect r = {0, 0, 0, FB_W, FB_H, 1};
     dkCmdBufCopyImageToBuffer(g_cmd, fv, &r, &dst, 0);
@@ -537,7 +939,7 @@ static void shot_request(DkImageView const* fv) {
 }
 
 /* The capture is copied out of the uncached GPU buffer in one memcpy (byte reads there made a save
- * take 7-10 s), then converted and written to the SD card by a thread of its own: no hitch. */
+ * take 7-10 s), then written to the SD card by a thread of its own: no hitch. */
 typedef struct { uint8_t* px; unsigned frame; } Shot;
 
 static int shot_thread(void* arg) {
@@ -546,28 +948,24 @@ static int shot_thread(void* arg) {
     rt_thread_lower_priority();
     uint64_t t0 = armGetSystemTick();
     char path[96];
-    snprintf(path, sizeof path, "sdmc:/switch/sonicriders/shot_%u.bmp", sh->frame);
-    FILE* f = fopen(path, "wb");
-    if (f) {
-        uint32_t row = FB_W * 3, size = 54 + row * FB_H;
-        uint8_t h[54] = {'B', 'M'};
-        memcpy(h + 2, &size, 4);
-        h[10] = 54; h[14] = 40;
-        int32_t w = FB_W, hh = FB_H;
-        memcpy(h + 18, &w, 4); memcpy(h + 22, &hh, 4);
-        h[26] = 1; h[28] = 24;
-        uint8_t* img = malloc((size_t)size);
-        memcpy(img, h, 54);
-        for (int y = FB_H - 1, oy = 0; y >= 0; y--, oy++) {  /* BMP rows go bottom-up */
+    snprintf(path, sizeof path, "sdmc:/switch/sonicriders/shot_%u.png", sh->frame);
+    /* PNG rows run top-down like the capture, so only the channels are packed: stb reads comp bytes
+     * per pixel and uses the stride only between rows, so the alpha cannot be skipped in place. */
+    uint8_t* out = malloc((size_t)FB_W * FB_H * 3);
+    int saved = 0;
+    if (out) {
+        for (int y = 0; y < FB_H; y++) {
             const uint8_t* s = sh->px + (size_t)y * FB_W * 4;
-            uint8_t* line = img + 54 + (size_t)oy * row;
-            for (int x = 0; x < FB_W; x++) { line[3 * x] = s[4 * x + 2]; line[3 * x + 1] = s[4 * x + 1]; line[3 * x + 2] = s[4 * x]; }
+            uint8_t* d = out + (size_t)y * FB_W * 3;
+            for (int x = 0; x < FB_W; x++) { d[3 * x] = s[4 * x]; d[3 * x + 1] = s[4 * x + 1]; d[3 * x + 2] = s[4 * x + 2]; }
         }
-        fwrite(img, 1, size, f);
-        free(img);
-        fclose(f);
-        rt_log("[deko3d] saved %s in the background (%.0f ms)", path, armTicksToNs(armGetSystemTick() - t0) / 1e6);
+        saved = stbi_write_png(path, FB_W, FB_H, 3, out, FB_W * 3);
+        free(out);
     }
+    if (saved)
+        rt_log("[deko3d] saved %s in the background (%.0f ms)", path, armTicksToNs(armGetSystemTick() - t0) / 1e6);
+    else
+        rt_log("[deko3d] could not write %s", path);
     free(sh->px);
     free(sh);
     return 0;
@@ -587,8 +985,10 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
     g_st_valid = 0;  /* binds state of its own */
     uint32_t x = c->copy[0], y = c->copy[1], w = c->copy[2], h = c->copy[3];
     DkImageRect src = {XSC(x), SC(y), 0, XSC(x + w) - XSC(x), SC(h), 1};
-    dkCmdBufBarrier(g_cmd, DkBarrier_Primitives, 0);  /* everything drawn so far, before the 2D engine reads */
-    if (c->copy[4]) {  /* to the XFB: into the swapchain image, letterboxed to 4:3 */
+    bar(DkBarrier_Primitives, 0);  /* everything drawn so far, before the 2D engine reads */
+    int limit = c->copy[4] ? gx_online_picture_limit(0) : 0;
+    if (c->copy[4]) g_render_counts_fps = limit != 0;
+    if (c->copy[4] && gx_take_display_copy(limit)) {  /* to the XFB: into the swapchain image */
         if (g_fb_slot < 0) g_fb_slot = dkQueueAcquireImage(g_queue, g_swap);
         DkImageView fv;
         dkImageViewDefaults(&fv, &g_fb[g_fb_slot]);
@@ -602,7 +1002,7 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
         dkCmdBufBindColorWriteState(g_cmd, &cw);
         float black[4] = {0, 0, 0, 1};
         dkCmdBufClearColor(g_cmd, 0, DkColorMask_RGBA, black);
-        dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, 0);
+        bar(DkBarrier_Fragments, 0);
         /* at the chosen aspect (settings.h), centred */
         float aspect = g_k > 1.0f ? 4.0f / 3.0f * g_k : settings_display_aspect();
         if (c->copy[11]) {  /* online: this player's part of a split screen (gx_render.c), same scale both ways */
@@ -610,14 +1010,25 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
             src.height = SC(c->copy[11] & 0xFFFF);
             aspect *= (float)h / (float)(c->copy[11] & 0xFFFF);
         }
+        if (c->copy[12]) {
+            uint32_t sx = x + (c->copy[12] >> 16), sw = c->copy[12] & 0xFFFF;
+            src.x = XSC(sx);
+            src.width = XSC(sx + sw) - XSC(sx);
+            aspect *= (float)sw / (float)w;
+        }
         uint32_t dw = FB_W, dh = FB_H;
         if ((float)FB_W > FB_H * aspect) dw = (uint32_t)(FB_H * aspect + 0.5f);
         else dh = (uint32_t)(FB_W / aspect + 0.5f);
         DkImageRect dst = {(FB_W - dw) / 2, (FB_H - dh) / 2, 0, dw, dh, 1};
-        dkCmdBufBlitImage(g_cmd, &g_efb_view, &src, &fv, &dst, DkBlitFlag_FilterLinear, 0);
-        DkImageView const* efb_targets[1] = {&g_efb_view};
-        dkCmdBufBindRenderTargets(g_cmd, efb_targets, 1, &g_efb_depth_view);
-    } else if ((int)c->copy[8] >= 0) {  /* to a texture */
+        if (fsr_present(&src, &fv, &dst)) {
+            bar(DkBarrier_Fragments, DkInvalidateFlags_Image);
+            gx_rebind(u);  /* the EFB as the target again, GX shaders and vertex state */
+        } else {
+            dkCmdBufBlitImage(g_cmd, &g_efb_view, &src, &fv, &dst, DkBlitFlag_FilterLinear, 0);
+            DkImageView const* efb_targets[1] = {&g_efb_view};
+            dkCmdBufBindRenderTargets(g_cmd, efb_targets, 1, &g_efb_depth_view);
+        }
+    } else if (!c->copy[4] && (int)c->copy[8] >= 0) {  /* to a texture */
         int id = (int)c->copy[8];
         tex_prepare(id);
         DkTex* t = tex_slot(id);
@@ -628,7 +1039,7 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
             dkCmdBufBlitImage(g_cmd, &g_efb_view, &src, &tv, &dst, DkBlitFlag_FilterLinear, 0);
             uint32_t exec = c->copy[9];
             if ((((exec >> 4) & 7) | ((exec >> 3) & 1) << 3) == 4) {  /* RGB565 target: no alpha, it samples as 1 */
-                dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+                bar(DkBarrier_Full, 0);
                 DkImageView const* tt[1] = {&tv};
                 dkCmdBufBindRenderTargets(g_cmd, tt, 1, NULL);
                 DkScissor fs = {0, 0, t->w, t->h};
@@ -639,7 +1050,7 @@ static void efb_copy(const GxCmd* c, const GxUniforms* u) {
                 dkCmdBufBindRenderTargets(g_cmd, efb_targets, 1, &g_efb_depth_view);
                 if (u) apply_state(u);  /* the scissor (and the rest) of the draws that follow */
             }
-            dkCmdBufBarrier(g_cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+            bar(DkBarrier_Primitives, DkInvalidateFlags_Image);
         }
     }
     if (c->copy[5]) {  /* clear the copied rectangle */
@@ -665,7 +1076,7 @@ static void draw_overlay(uint8_t* cpu, DkGpuAddr gpu) {
     static int up_box[4];  /* what the overlay texture holds: content inside, transparent outside */
     const uint8_t* img = overlay_image(&version, box);
     if (!img) return;
-    dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);  /* after the blit into the picture */
+    bar(DkBarrier_Full, DkInvalidateFlags_Image);  /* after the blit into the picture */
     DkImageView ov;
     dkImageViewDefaults(&ov, &g_ov_image);
     if (version != g_ov_version) {
@@ -691,7 +1102,7 @@ static void draw_overlay(uint8_t* cpu, DkGpuAddr gpu) {
             DkCopyBuf src = {gpu + so, 0, 0};
             DkImageRect r = {(uint32_t)u[0], (uint32_t)u[1], 0, uw, uh, 1};
             dkCmdBufCopyBufferToImage(g_cmd, &src, &ov, &r, 0);
-            dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+            bar(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
             g_stage_off = (g_stage_off + bytes + 255) & ~255u;
             g_ov_version = version;
             memcpy(up_box, box, sizeof up_box);
@@ -780,13 +1191,23 @@ static void execute(GxFrame* f) {
         g_ab_fs[m] += fs;
         g_ab_pr[m] += pr;
         g_ab_n[m]++;
+        {  /* the passes' marks: each one's time since the previous mark, by its label */
+            volatile uint64_t* pt = (volatile uint64_t*)dkMemBlockGetCpuAddr(g_ts) + (1024 + g_slot * 1024) / 8;
+            for (unsigned i = 1; i < g_pt_n[g_slot]; i++) {
+                int lab = g_pt_lab[g_slot][i];
+                if (lab == PT_START || lab == PT_FSR0 || pt[i * 2 + 1] < pt[i * 2 - 1]) continue;
+                g_pt_ms[m][lab] += dkTimestampToNs(pt[i * 2 + 1] - pt[i * 2 - 1]) / 1e6;
+            }
+            g_pt_frames[m]++;
+        }
         double ms = g_gpu_frame_ns / 1e6;
         g_gpu_ms_avg = g_gpu_ms_avg < 0 ? ms : g_gpu_ms_avg * 0.9 + ms * 0.1;
         g_gpu_ns_sum += g_gpu_frame_ns;
         if (g_gpu_frame_ns > g_gpu_ns_max) g_gpu_ns_max = g_gpu_frame_ns;
         g_gpu_n++;
     }
-    g_s = settings_internal_scale();
+    g_pt_n[g_slot] = 0;
+    g_s = race_scale(settings_internal_scale(), f->in_race, have ? g_gpu_frame_ns / 1e6 : -1.0);
     g_s_sum += g_s;
     settings_set_window_aspect((float)FB_W / (float)FB_H);  /* the fit mode: the screen's */
     g_k = f->wide_k > 1.0f ? (f->wide_k < WIDE_K_MAX ? f->wide_k : WIDE_K_MAX) : 1.0f;
@@ -796,33 +1217,39 @@ static void execute(GxFrame* f) {
     dkCmdBufClear(g_cmd);
     dkCmdBufAddMemory(g_cmd, mem, 0, SLOT_CMD);
     if (g_ab_on < 0) {
-        g_ab_on = getenv("SR_GPU_AB") && atoi(getenv("SR_GPU_AB")) != 0;
-        if (g_ab_on) rt_log("[gpu-ab] GPU cost test on: %d modes of %d frames each", AB_MODES, AB_FRAMES);
+        g_ab_on = getenv("SR_GPU_AB") ? atoi(getenv("SR_GPU_AB")) : 0;
+        if (g_ab_on < 0 || g_ab_on > 4) g_ab_on = 1;
+        g_ab_count = g_ab_on == 2 || g_ab_on == 3 ? AB_MODES : 2;
+        if (g_ab_on) rt_log("[gpu-ab] GPU cost test %d on: %d modes of %d frames each", g_ab_on, g_ab_count, AB_FRAMES);
     }
     if (g_ab_on) {
-        g_ab_mode = (int)((g_ab_frame++ / AB_FRAMES) % AB_MODES);
+        static int fix = -2;  /* SR_GPU_AB_FIX=<mode>: that mode only (picture comparisons) */
+        if (fix == -2) fix = getenv("SR_GPU_AB_FIX") ? atoi(getenv("SR_GPU_AB_FIX")) : -1;
+        g_ab_mode = (int)((g_ab_frame++ / AB_FRAMES) % (unsigned)g_ab_count);
+        if (fix >= 0 && fix < g_ab_count) g_ab_mode = fix;
         if (g_ab_frame % AB_LOG == 0) {
-            for (int m = 0; m < AB_MODES; m++)
+            for (int m = 0; m < g_ab_count; m++)
                 if (g_ab_n[m])
-                    rt_log("[gpu-ab] %-29s GPU %6.2f ms/frame, %6.0f vertex shader runs, %8.0f fragment shader runs, %6.0f primitives per frame",
-                           k_ab_names[m], g_ab_ms[m] / g_ab_n[m], g_ab_vs[m] / g_ab_n[m], g_ab_fs[m] / g_ab_n[m], g_ab_pr[m] / g_ab_n[m]);
+                    rt_log("[gpu-ab] %-31s GPU %6.2f ms/frame, %6.0f vertex shader runs, %8.0f fragment shader runs, %6.0f primitives per frame",
+                           g_ab_on == 4 ? k_ab_names4[m] : g_ab_on == 3 ? k_ab_names3[m] : g_ab_on == 2 ? k_ab_names2[m] : k_ab_names1[m], g_ab_ms[m] / g_ab_n[m], g_ab_vs[m] / g_ab_n[m], g_ab_fs[m] / g_ab_n[m], g_ab_pr[m] / g_ab_n[m]);
             memset(g_ab_ms, 0, sizeof g_ab_ms);
             memset(g_ab_vs, 0, sizeof g_ab_vs);
             memset(g_ab_fs, 0, sizeof g_ab_fs);
             memset(g_ab_pr, 0, sizeof g_ab_pr);
             memset(g_ab_n, 0, sizeof g_ab_n);
+            rt_log("[gpu-ab] bloom/grading passes run %.2f times per frame", g_ab_posts / (double)AB_LOG);
+            for (int m = 0; m < g_ab_count; m++) pt_log(m, g_ab_on == 4 ? k_ab_names4[m] : "");
+            g_ab_posts = 0;
         }
     }
     g_ts_mode[g_slot] = g_ab_mode;
+    if (g_ab_on == 3) dkCmdBufTiledCacheOp(g_cmd, AB_TILED ? DkTiledCacheOp_Enable : DkTiledCacheOp_Disable);
     for (int k = 0; k < 4; k++) dkCmdBufReportCounter(g_cmd, k_counters[k], ts_gpu + k * 32);
     g_vtx_off = g_stage_off = 0;
 
     /* vertices */
-    uint32_t vbytes = f->nverts * (uint32_t)sizeof(GxVertex);
-    if (vbytes > SLOT_VTX) {
-        rt_log("[deko3d] frame has %u vertices, more than the buffer holds; truncated", f->nverts);
-        vbytes = SLOT_VTX / sizeof(GxVertex) * sizeof(GxVertex);
-    }
+    const uint32_t npoints = gx_points_fit(f, SLOT_VTX);
+    uint32_t vbytes = npoints * (uint32_t)sizeof(GxVertex);
     memcpy(cpu + SLOT_CMD, f->verts, vbytes);
     /* the index lists, after the vertices (draws past what fits are dropped) */
     uint32_t ioff = (SLOT_CMD + vbytes + 255) & ~255u;
@@ -834,7 +1261,7 @@ static void execute(GxFrame* f) {
     uint32_t xoff = SLOT_CMD + SLOT_VTX + SLOT_UBO + SLOT_STAGE;
     uint32_t xbytes = f->nxchunks * GX_XFM_CHUNK * 4;
     if (xbytes > SLOT_XFM) xbytes = SLOT_XFM;
-    if (g_ab_on > 0) memcpy(cpu + xoff, f->xchunks, xbytes);  /* the old shader's chunk pool */
+    if (g_ab_on == 1) memcpy(cpu + xoff, f->xchunks, xbytes);  /* the old shader's chunk pool */
     uint32_t xioff = xoff + SLOT_XFM, nximg = f->nxtabs < SLOT_XFI / XF_IMAGE_BYTES ? f->nxtabs : SLOT_XFI / XF_IMAGE_BYTES;
     if (nximg < f->nxtabs) {
         static int warned;
@@ -855,11 +1282,11 @@ static void execute(GxFrame* f) {
         if (f->cmds[i].type == GXC_DRAW)
             for (int m = 0; m < 8; m++)
                 if (f->cmds[i].tex[m] >= 0) tex_prepare(f->cmds[i].tex[m]);
-    dkCmdBufBarrier(g_cmd, DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    bar(DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
 
     DkImageView const* targets[1] = {&g_efb_view};
     dkCmdBufBindRenderTargets(g_cmd, targets, 1, &g_efb_depth_view);
-    DkShader const* shaders[2] = {g_ab_mode == 1 ? &g_vsh_ssbo : &g_vsh, &g_fsh};
+    DkShader const* shaders[2] = {ab_vsh(), &g_fsh};
     dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, shaders, 2);
     g_fsh_bound = &g_fsh;
     dkCmdBufBindImageDescriptorSet(g_cmd, dkMemBlockGetGpuAddr(g_desc), MAX_IMAGES);
@@ -881,7 +1308,8 @@ static void execute(GxFrame* f) {
     dkCmdBufBindVtxBufferState(g_cmd, &vb, 1);
     dkCmdBufBindVtxBuffer(g_cmd, 0, gpu + SLOT_CMD, vbytes ? vbytes : 16);
     dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint32, gpu + ioff);
-    if (g_ab_mode == 1) dkCmdBufBindStorageBuffer(g_cmd, DkStage_Vertex, 0, gpu + xoff, xbytes ? xbytes : 256);
+    if (AB_SSBO) dkCmdBufBindStorageBuffer(g_cmd, DkStage_Vertex, 0, gpu + xoff, xbytes ? xbytes : 256);
+    g_fr_cpu = cpu, g_fr_gpu = gpu, g_fr_vb = gpu + SLOT_CMD, g_fr_ib = gpu + ioff, g_fr_vbytes = vbytes;  /* gx_rebind */
 
     /* the register blocks and chunk tables, uploaded once each at the uniform buffer alignment;
      * STATE commands bind them by index */
@@ -899,7 +1327,31 @@ static void execute(GxFrame* f) {
     }
     const GxUniforms* cur = NULL;
     uint32_t cur_regs = ~0u, cur_xtab = ~0u;
+    /* bloom / grading (post_process): after the last 3D draw before each picture (XFB copy), as render_gl.c */
+    static uint32_t* post_at;
+    static uint32_t post_cap;
+    uint32_t npost = 0, ipost = 0;
+    if (post_wanted() && ubo_ok) {
+        int64_t last3d = -1;
+        uint32_t ureg = ~0u;
+        for (uint32_t i = 0; i < f->ncmds; i++) {
+            const GxCmd* c = &f->cmds[i];
+            if (c->type == GXC_STATE) ureg = c->a;
+            else if (c->type == GXC_DRAW && ureg < f->nunis && f->unis[ureg].xfr[0x26] == 0) last3d = i;
+            else if (c->type == GXC_COPY && c->copy[4]) {
+                if (last3d >= 0) {
+                    if (npost == post_cap) post_at = realloc(post_at, (post_cap = post_cap ? post_cap * 2 : 8) * sizeof *post_at);
+                    post_at[npost++] = (uint32_t)last3d;
+                }
+                last3d = -1;
+            }
+        }
+    }
     for (uint32_t i = 0; i < f->ncmds; i++) {
+        if (ipost < npost && i > post_at[ipost]) {
+            ipost++;
+            post_process(f->in_race, cur);
+        }
         const GxCmd* c = &f->cmds[i];
         switch (c->type) {
         case GXC_STATE: {
@@ -908,7 +1360,7 @@ static void execute(GxFrame* f) {
                 cur_xtab = c->b;
                 uint32_t t = c->b < nximg ? c->b : nximg - 1;
                 if (nximg) dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 1, gpu + xioff + (DkGpuAddr)t * XF_IMAGE_BYTES, XF_IMAGE_BYTES);
-                if (g_ab_mode == 1)
+                if (AB_SSBO)
                     dkCmdBufBindUniformBuffer(g_cmd, DkStage_Vertex, 2, gpu + xoff_ubo + c->b * xstride, (uint32_t)sizeof(GxXTab));
             }
             if (c->a == cur_regs) break;
@@ -930,12 +1382,16 @@ static void execute(GxFrame* f) {
             break;
         }
         case GXC_DRAW:
-            if (!cur || c->a + c->b > ncopy || vbytes < f->nverts * (uint32_t)sizeof(GxVertex)) break;
+            if (!cur || c->a + c->b > ncopy || !gx_draw_fits(f, c, npoints)) break;
             bind_textures(c, cur);
             dkCmdBufDrawIndexed(g_cmd, c->prim == GXP_TRIANGLES ? DkPrimitive_Triangles
                                        : c->prim == GXP_LINES   ? DkPrimitive_Lines
                                                                 : DkPrimitive_Points,
                                 c->b, 1, c->a, 0, 0);
+            break;
+        case GXC_PRESENT:  /* the end of every frame; a picture only for the pre-boot Online screen (copy[4]). The */
+            /* others have no copy target: as an EFB copy they wrote into texture 0 each frame (#42) */
+            if (c->copy[4]) efb_copy(c, NULL);
             break;
         case GXC_COPY:
             if (cur) {
@@ -964,9 +1420,9 @@ static void execute(GxFrame* f) {
             dkImageViewDefaults(&sv, &s->image);
             dkImageViewDefaults(&dv, &d->image);
             DkImageRect sr = {0, 0, 0, sw, sh, 1}, dr = {0, 0, 0, dw, dh, 1};
-            dkCmdBufBarrier(g_cmd, DkBarrier_Primitives, 0);
+            bar(DkBarrier_Primitives, 0);
             dkCmdBufBlitImage(g_cmd, &sv, &sr, &dv, &dr, sw == dw && sh == dh ? 0 : DkBlitFlag_FilterLinear, 0);
-            dkCmdBufBarrier(g_cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+            bar(DkBarrier_Primitives, DkInvalidateFlags_Image);
             break;
         }
         default: break;
@@ -978,7 +1434,7 @@ static void execute(GxFrame* f) {
         /* screenshots show what the screen shows (the menu's own "Save screenshot" closes it first) */
         DkImageView fv;
         dkImageViewDefaults(&fv, &g_fb[g_fb_slot]);
-        dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, 0);
+        bar(DkBarrier_Fragments, 0);
         shot_request(&fv);
     }
     for (int k = 0; k < 4; k++) dkCmdBufReportCounter(g_cmd, k_counters[k], ts_gpu + k * 32 + 16);
@@ -1017,6 +1473,7 @@ static void execute(GxFrame* f) {
                "%.0f fragment shader runs, %.0f primitives",
                g_gpu_ns_sum / n / 1e6, g_gpu_ns_max / 1e6, g_s_sum / 120, g_cnt_sum[0] / n, g_cnt_sum[1] / n, g_cnt_sum[2] / n);
         g_cnt_sum[0] = g_cnt_sum[1] = g_cnt_sum[2] = 0;
+        if (!g_ab_on) pt_log(0, "");
         g_gpu_ns_sum = g_gpu_ns_max = 0;
         g_gpu_n = 0;
         g_s_sum = 0.0f;

@@ -7,9 +7,13 @@
 # Gecko code for GXEE8P (Dolphin wiki, Sonic Riders), which multiplies by 0.6666667f then by 2.
 decl extern volatile double g_aspect_scale;
 # projection setup (fn_800645DC): f1 is the aspect ratio on entry
-800645DC before { double k = g_aspect_scale; if (k != 1.0) { double v = to_single(c->f[1].ps0 * k); c->f[1].ps0 = v; c->f[1].ps1 = v; } }
-# race camera (REL text 0x14115C, originally 0x8053CF18): the aspect ratio computed by this fmadds
-81941218 after { double k = g_aspect_scale; if (k != 1.0) { double v = to_single(c->f[1].ps0 * k); c->f[1].ps0 = v; c->f[1].ps1 = v; } }
+decl void settings_note_projection(double base, double k);
+800645DC before { double k = g_aspect_scale; settings_note_projection(c->f[1].ps0, k); if (k != 1.0) { double v = to_single(c->f[1].ps0 * k); c->f[1].ps0 = v; c->f[1].ps1 = v; } }
+# Player Entry 81941218 computes the model's X translation in its card. Leave
+# the original slot positions intact; the wide projection already sets its scale.
+decl void gx_entry_preview(unsigned active);
+81941020 before { if (seats_compact_entry()) { c->r[3] = 1; return; } gx_entry_preview(1); }
+81941518 before gx_entry_preview(0);
 
 # ---- Diagnostics
 decl void rt_log(const char* fmt, ...);
@@ -20,6 +24,11 @@ decl void rt_log(const char* fmt, ...);
 decl void dbg_event(int kind, uint32_t a, uint32_t b);
 80010B08 before { dbg_event(1, c->r[3], c->lr); }
 80010D90 before { dbg_event(2, c->r[3], c->lr); }
+
+# ---- Idle: the game's idle spin in SelectThread (loop 80010574-8001057C: run queue bits == 0) sleeps until an
+# interrupt is pending instead of busy-waiting a whole core (runtime/src/sched.c sched_idle_wait; iPad heat, 2026-12-18)
+decl void sched_idle_wait(Cpu* c);
+80010574 before { sched_idle_wait(c); }
 
 # ---- SR_DETCLOCK (online play groundwork, runtime/src/vi.c): the frame end's 30 fps mode busy-waits on
 # the retrace count (loop 800061C8-800061D0, no calls); mark it so a retrace is handed over exactly there
@@ -56,3 +65,981 @@ decl extern volatile int g_det_lspin;
 81959D1C before { g_det_lspin = (int)ld32(0x800000E4u); vi_det_loop_point(); }
 81959D44 before { g_det_lspin = 0; }
 81959DA4 before { g_det_lspin = 0; }
+# ---- Ring cap (settings.c g_ring_cap: 999 by default, 100 = the original). The game holds a racer's rings
+# in a word at racer + 0xB98 (racers 0x1080 apart from 0x81A0D740) and caps it at 100 in five places:
+decl extern volatile int g_ring_cap;
+# g_ring_hold: the cap itself (100 when the player switched "999 rings" off but kept the other Rebuilt rules, #55)
+decl extern volatile int g_ring_hold;
+decl extern volatile int g_keep_level;
+# three copies of the per-frame racer loop: `if (rings > 100) rings = 100` (r3 + r6 = the ring word, r5 the
+# value stored): with another cap the stored value is min(rings, cap)
+81831A78 after { int32_t v = (int32_t)ld32(c->r[3] + c->r[6]); c->r[5] = (uint32_t)(v > g_ring_hold ? g_ring_hold : v); }
+8182B828 after { int32_t v = (int32_t)ld32(c->r[3] + c->r[6]); c->r[5] = (uint32_t)(v > g_ring_hold ? g_ring_hold : v); }
+81835F28 after { int32_t v = (int32_t)ld32(c->r[3] + c->r[6]); c->r[5] = (uint32_t)(v > g_ring_hold ? g_ring_hold : v); }
+# a branchless min(rings, 100) (li 100, then rings - 100): both constants become the cap
+81815CA8 after { c->r[0] = (uint32_t)g_ring_hold; }
+81815CB0 after { c->r[4] = c->r[5] - (uint32_t)g_ring_hold; }
+# the HUD's rolling ring counter counts up toward min(rings, 100) (rings in r0, from racer r21 / r21 / r26)
+8182BC20 after { uint32_t v = ld32(c->r[21] + 0xB98u); c->r[0] = v > (uint32_t)g_ring_hold ? (uint32_t)g_ring_hold : v; }
+81830628 after { uint32_t v = ld32(c->r[21] + 0xB98u); c->r[0] = v > (uint32_t)g_ring_hold ? (uint32_t)g_ring_hold : v; }
+81831CF8 after { uint32_t v = ld32(c->r[26] + 0xB98u); c->r[0] = v > (uint32_t)g_ring_hold ? (uint32_t)g_ring_hold : v; }
+# a hit (an opponent boosting into the racer, fn 81849394) sets the rings to 0 (r0, stored at 81849410; r30 = the
+# rings before, also the count of rings scattered, at most 8): with the 999 cap a hit takes 100 rings, not all
+81849404 after { if (g_ring_cap != 100) { int32_t v = (int32_t)c->r[30] - 100; c->r[0] = (uint32_t)(v > 0 ? v : 0); } }
+# the 100-ring capsule (item switch case 8188A0E8, stored at 8188A0F0) sets the rings to 100, which with the
+# original cap is the same as +100; with the 999 cap it adds 100 (up to the cap) so it never sets a racer back
+decl int capsule_fair_block(uint32_t racer);
+decl uint32_t capsule_fair_timer(uint32_t three_seconds);
+8188A0E8 after { if (g_ring_cap != 100) { uint32_t v = ld32(c->r[21] + 0xB98u) + (capsule_fair_block(c->r[21]) ? 0u : 100u); c->r[0] = v > (uint32_t)g_ring_hold ? (uint32_t)g_ring_hold : v; } }
+# the gold 100-ring capsule (and the max-air one): the capsule update (fn 8188043C, task state byte +0x14) reads
+# its kind from work +0x50 (0x10 normal, 0x11 gold) when a racer touches it; 0x11 goes to state 0 (gone for the
+# race), 0x10 to state 4 with the respawn timer (work +0x40). With the 999 cap the gold one takes the 0x10 path
+818805C4 after { if (g_ring_cap != 100 && c->r[0] == 0x11u) c->r[0] = 0x10u; }
+# its respawn timer (180 x the frame step = 3 s, stored at 8188060C) becomes 25 s for the gold one, against abuse
+8188060C after { if (g_ring_cap != 100 && ld32(c->r[30] + 0x50u) == 0x11u) st32(c->r[30] + 0x40u, capsule_fair_timer(c->r[3])); }
+# dash panels (object kind 0x83E in the collision handler fn 81888D64): the panel stores its own speed (work +0x3C,
+# e.g. 0.926 = 200 km/h) as the racer's speed (+0xAAC, stored at 81889800), which slows a faster racer down. With
+# the 999 cap: the higher of the panel's speed and the racer's own + 25 km/h (x216 = km/h)
+81889800 before { if (g_ring_cap != 100) { union { uint32_t u; float f; } cur_; cur_.u = ld32(c->r[21] + 0xAACu); double v_ = (double)cur_.f + 25.0 / 216.0; if (v_ > c->f[0].ps0) { float s_ = (float)v_; c->f[0].ps0 = s_; c->f[0].ps1 = s_; } } }
+# speed shoes (item type 6, case at 8188A010): the speed is set to 200 km/h (rodata, f0) at 8188A018. With the 999
+# cap: the higher of 200 km/h and the racer's own + 80 km/h
+8188A018 before { if (g_ring_cap != 100) { union { uint32_t u; float f; } cur_; cur_.u = ld32(c->r[21] + 0xAACu); double v_ = (double)cur_.f + 80.0 / 216.0; if (v_ > c->f[0].ps0) { float s_ = (float)v_; c->f[0].ps0 = s_; c->f[0].ps1 = s_; } } }
+# drift dash (racer r29): 818DF63C adds the level block's drift-dash speed (+0x30) to the speed (+0xAAC), then
+# 818DF648-818DF684 clamp it to the constant at r31+0x60 (f0 = min, f3 = after the add). With Riders Rebuilt: no clamp,
+# the dash adds to the racer's own speed (user request 2026-11-16)
+818DF684 before { if (g_ring_cap != 100) { c->f[0].ps0 = c->f[3].ps0; c->f[0].ps1 = c->f[3].ps0; } }
+# falling off the course: the respawn (fn 81817264) stores 0 (r6, which also clears other fields after it) as the
+# rings; with the 999 cap a fall takes 100 rings like a hit (the old count kept before the store, rewritten after)
+81817A58 before int32_t ring_before = (int32_t)ld32(c->r[25] + 0xB98u);
+81817A58 after if (g_ring_cap != 100) st32(c->r[25] + 0xB98u, (uint32_t)(ring_before > 100 ? ring_before - 100 : 0));
+# ---- Gear levels 4 and 5 (game_levels.c; with the 999 ring cap): the three per-frame racer loops, just before
+# the game's own level update (racer in r8 / r9 / r8)
+# "Keep gear level" (#55, offline option): the game lowers a racer's level when the rings fall under the level's
+# threshold, in the three per-frame racer loops and in the player's own update. With the option the comparison
+# never finds the rings too low (ring count read as very high / threshold read as 0). Chaos Emerald riders are
+# left alone: their rings are their air.
+decl int lv_keep_level(uint32_t racer);
+8182B8A0 after { if (lv_keep_level(c->r[8])) c->r[7] = 0x7FFFFFFFu; }
+81831AF0 after { if (lv_keep_level(c->r[9])) c->r[8] = 0x7FFFFFFFu; }
+81835FA0 after { if (lv_keep_level(c->r[8])) c->r[6] = 0x7FFFFFFFu; }
+818369A0 after { if (lv_keep_level(c->r[31])) c->r[0] = 0; }
+decl void lv_racer_update(uint32_t racer);
+decl void lv_race_reset(void);
+decl void lv_racer_reset(uint32_t racer);
+818EE43C before lv_race_reset();
+818F2008 before lv_racer_reset(c->r[3]);
+# Starting fuel for ring-powered gear, before the native stat constructor stores it.
+decl uint32_t lv_starting_fuel(uint32_t racer, uint32_t original);
+818F2524 before c->r[0] = lv_starting_fuel(c->r[3], c->r[0]);
+# Ring-powered fuel is clamped before conversion back to rings. Super keeps his own max-air
+# denominator (and per-ring cost); only the ceiling is extended, never the stat's resource scale.
+decl uint32_t lv_super_air_cap(uint32_t racer, uint32_t air, uint32_t max_air, uint32_t original);
+# Ring Replenish (game_levels.c, Riders Rebuilt option): Super Sonic keeps the step's air rewards (+0x988, thrown
+# away for ring-powered gear at 81815EEC), and the fuel before the step's gains is noted (both branches) so the
+# clamps below keep only part of a gain
+decl uint32_t lv_super_rewards(uint32_t racer, uint32_t rewards, uint32_t original);
+decl void lv_super_gain_start(uint32_t racer, uint32_t air);
+81815EEC before c->r[0] = lv_super_rewards(c->r[29], c->r[3], c->r[0]);
+81815F70 before lv_super_gain_start(c->r[29], c->r[5]);
+81816098 before lv_super_gain_start(c->r[29], c->r[4]);
+81815FEC before c->r[0] = lv_super_air_cap(c->r[29], c->r[6], ld32(c->r[3] + 0x1Cu), c->r[0]);
+818160C8 before c->r[0] = lv_super_air_cap(c->r[29], c->r[6], ld32(c->r[3] + 0x1Cu), c->r[0]);
+8182B864 before lv_racer_update(c->r[8]);
+81831AB4 before lv_racer_update(c->r[9]);
+81835F64 before lv_racer_update(c->r[8]);
+# the racer's own level-up/down (fn 81835F14 region, racer in r31): this one runs for the player and plays
+# the game's level-up for Lv. 4 / 5
+decl void lv_player_update(uint32_t racer);
+decl int lv_super_player_update(uint32_t racer);
+# Super bypasses the native ability guards and enters ONLY the feedback branch: no level/air/speed writes.
+81836024 before if (lv_super_player_update(c->r[31])) goto sr_super_levelup_fx;
+818360E4 before sr_super_levelup_fx: ;
+81836054 before lv_player_update(c->r[31]);
+# the HUD's level-digit cell pointer while a racer is at Lv. 4 / 5 (1P HUD fn_1_31670, entries 0x12 + level,
+# racer r26: steady r16, on a change r3; split-screen HUD fn_1_2B3B8, entries 0x87 + level,
+# racer r21: steady r4, on a change r3). Keep the alternate HUD fn_1_2FE30 hooks too.
+decl uint32_t lv_hud_cell(uint32_t racer, uint32_t cell, int kind);
+8182D528 after c->r[4] = lv_hud_cell(c->r[21], c->r[4], 0);
+8182D5F8 after c->r[3] = lv_hud_cell(c->r[21], c->r[3], 0);
+81833204 after c->r[16] = lv_hud_cell(c->r[26], c->r[16], 1);
+81833300 after c->r[3] = lv_hud_cell(c->r[26], c->r[3], 1);
+81831148 after c->r[9] = lv_hud_cell(c->r[21], c->r[9], 0);
+81831178 after c->r[9] = lv_hud_cell(c->r[21], c->r[9], 0);
+# ---- Charge jump (game_levels.c; with the 999 ring cap, "Riders Rebuilt"): the slowdown while A charges a jump
+# starts 0.45 s after the charge does. fn_1_6D5D4, racer r30: count at entry (after mr r30, r3), then the
+# slowdown's t/50 in f0 just before it is squared (fmuls f0, f0, f0; then speed += -0.009259 * f0)
+decl void jump_charge_step(uint32_t racer);
+decl double jump_charge_scale(uint32_t racer, double orig);
+8186D6AC before jump_charge_step(c->r[30]);
+8186D750 before { double s_ = jump_charge_scale(c->r[30], c->f[0].ps0); c->f[0].ps0 = s_; c->f[0].ps1 = s_; }
+# ---- Hold to boost (boost_hold.c, Gameplay option): the boost tick fn 81896C9C (racer r31, once per racer per
+# game step while boosting) has just counted the timer +0x8AC down; a held boost may put it back before the test
+decl void boost_hold_tick(uint32_t racer);
+81896CC0 before boost_hold_tick(c->r[31]);
+# ---- Spin scenes (game_levels.c, Riders Rebuilt): a counted stick turn (+0xA04 bit 31 just set, racer r3) also
+# fills Super Sonic's ring fuel
+decl void lv_super_spin_turn(uint32_t racer);
+818A78EC before lv_super_spin_turn(c->r[3]);
+# ---- Cheats (cheats.c, F1 > Cheats, offline only): "Infinite air" / "Infinite rings" refill a local player's air
+# (+0x984) and rings (+0xB98) at the end of the racer's fuel step (fn 81815C2C, racer r29), after the fuel and
+# ring clamps and the ring-gear mirror, before the state handler. Nothing changes while both are off.
+decl void cheats_fuel_step(uint32_t racer);
+81816108 before cheats_fuel_step(c->r[29]);
+# ---- Wrong way (cheats.c, Game rules "No wrong-way fall", on by default, offline; also hides the sign): the racer update
+# fn 81810A20 (racer r30) counts racer +0xFEC while the racer faces the wrong way (+0xBA8 bit 0x10000000) and at
+# 81812BF4 compares it (r3) with 5 seconds of steps (r0): at or above it the racer falls (state 3, rings lost,
+# respawn). With the option the count is held just under the limit, so the native "not yet" path runs.
+decl int ww_no_fall(uint32_t racer);
+decl int ww_no_sign(uint32_t racer);
+81812BF4 before { if (ww_no_fall(c->r[30]) && c->r[3] >= c->r[0]) { c->r[3] = c->r[0] - 1u; st32(c->r[30] + 0xFECu, c->r[3]); } }
+# the turn-around sign: both race HUDs test the same bit (and r0 = bit, cr0) and skip the sign when it is clear
+818232C4 after { if (ww_no_sign(c->r[22])) c->cr[2] = 1; }
+81821628 after { if (ww_no_sign(c->r[29])) c->cr[2] = 1; }
+# a charge right after a boost: the decay above top speed (racer r24; f3 = speed, f0 = speed - decay, stored
+# by stfs f0, 0xaac(r24)) waits during the same 0.45 s
+decl int jump_charge_grace(uint32_t racer);
+81815ABC before { if (jump_charge_grace(c->r[24])) { c->f[0].ps0 = c->f[3].ps0; c->f[0].ps1 = c->f[3].ps0; } }
+# ---- Super Sonic in constant flight (super_flight.c, Riders Rebuilt): an object's playing animation +0x764 is set from
+# its queue (+0x78C, 16-byte entries, count +0x7CC) at three places; a Super Sonic's riding animations become the
+# flying one there
+decl uint32_t super_flight_anim(uint32_t obj, uint32_t anim);
+# ---- The load gate (netplay.c): in an in-game online session the loader's "done" flag (81A9419C) reads as done on
+# the same frame on every machine. Job starts: the two stores of the flag before the loader is woken. Polls: the four
+# reads of it.
+decl void load_gate_job(void);
+decl uint32_t load_gate(uint32_t done);
+8194BE84 before load_gate_job();
+8194BF58 before load_gate_job();
+8194BFC4 after c->r[0] = load_gate(c->r[0]);
+8194D0DC after c->r[0] = load_gate(c->r[0]);
+8194D54C after c->r[0] = load_gate(c->r[0]);
+8194D990 after c->r[0] = load_gate(c->r[0]);
+decl void running_slide_push(Cpu* c);
+818B6704 before running_slide_push(c);
+818B6748 before running_slide_push(c);
+818B66CC before c->r[4] = super_flight_anim(c->r[3], c->r[4]);
+818B6790 before c->r[4] = super_flight_anim(c->r[3], c->r[4]);
+818B6D24 before c->r[3] = super_flight_anim(c->r[26], c->r[3]);
+
+# ---- rr-anim (rr_anim.c, render only): the player draw tasks f_8180F738 (1P, racer r25) and f_8180ED78 (split
+# screen, racer r28) turn the racer's pose into matrices (nnCalcMatrixListTRSList 80070CD0: out, obj, trs) and
+# draw it (nnDrawObjectExt 8004F4C8 / Ltd 800501D4: obj, palette); the override lasts to the task's return (the
+# model's later passes in the same task, e.g. parts of the shoes, need it) and ends there or at the next racer's
+# draw: the palette buffer is shared with everything drawn later (other racers, the stage)
+decl void rr_anim_trs(uint32_t racer, uint32_t out, uint32_t obj, uint32_t trs);
+decl void rr_anim_draw(uint32_t racer, uint32_t obj, uint32_t palette);
+decl void rr_anim_draw_end(void);
+decl void rr_anim_native_feet_begin(uint32_t obj);
+decl void rr_anim_race_hands(uint32_t obj, uint32_t status);
+decl void rr_anim_native_feet_end(void);
+8180FAA0 before rr_anim_trs(c->r[25], c->r[3], c->r[4], c->r[5]);
+8180FE9C before { rr_anim_draw(c->r[25], c->r[3], c->r[4]); rr_anim_native_feet_begin(c->r[3]); rr_anim_race_hands(c->r[3], c->r[5]); }
+8180FE9C after rr_anim_native_feet_end();
+8180FEB4 before { rr_anim_draw(c->r[25], c->r[3], c->r[4]); rr_anim_native_feet_begin(c->r[3]); rr_anim_race_hands(c->r[3], c->r[5]); }
+8180FEB4 after rr_anim_native_feet_end();
+8180FF5C before rr_anim_draw_end();
+8180F1F4 before rr_anim_trs(c->r[28], c->r[3], c->r[4], c->r[5]);
+8180F60C before { rr_anim_draw(c->r[28], c->r[3], c->r[4]); rr_anim_native_feet_begin(c->r[3]); rr_anim_race_hands(c->r[3], c->r[5]); }
+8180F60C after rr_anim_native_feet_end();
+8180F624 before { rr_anim_draw(c->r[28], c->r[3], c->r[4]); rr_anim_native_feet_begin(c->r[3]); }
+8180F624 after rr_anim_native_feet_end();
+8180F734 before rr_anim_draw_end();
+# the Player Entry preview (f_81941020): its node matrices (r22, obj r24, player r27) right after its motion
+# filled them; with Sonic's Shoes the running style replaces the gear type's (skating) preview
+decl void rr_anim_menu(uint32_t player, uint32_t matlist, uint32_t obj);
+819413CC before rr_anim_menu(c->r[27], c->r[22], c->r[24]);
+# the draw is queued: the GPU gets the matrices later, through the matrix cache (func_800526D8): GXLoadPosMtxImm
+# 80034320 (src r3), then the entry's inverse-transpose from a temp with GXLoadNrmMtxImm 80034370 / GXLoadTexMtxImm
+# 800343F4. The hooks mark the XF write that follows (gx_fifo.c load_xf) for our matrix.
+decl void rr_anim_gx_pos(uint32_t src);
+decl void rr_anim_gx_nrm(uint32_t src);
+decl void rr_anim_gx_tex(uint32_t src);
+80034320 before rr_anim_gx_pos(c->r[3]);
+80034370 before rr_anim_gx_nrm(c->r[3]);
+800343F4 before rr_anim_gx_tex(c->r[3]);
+
+# ---- Riders Rebuilt reward sources (game_levels.c lv_reward_site): every place the game adds to a racer's step air rewards
+# (+0x988). For a player's Super Sonic each gain is scaled by its kind (tricks by rank, flying, objects...); SR_BOOSTLOG
+# logs every site and amount. Sites found by their store (stw rB, 0x988(rA)).
+decl uint32_t lv_reward_site(uint32_t site, uint32_t racer, uint32_t value);
+81836088 before c->r[0] = lv_reward_site(0x81836088u, c->r[31], c->r[0]);
+81879C20 before c->r[0] = lv_reward_site(0x81879C20u, c->r[31], c->r[0]);
+81879C64 before c->r[0] = lv_reward_site(0x81879C64u, c->r[31], c->r[0]);
+8187A270 before c->r[0] = lv_reward_site(0x8187A270u, c->r[31], c->r[0]);
+8187A2B4 before c->r[0] = lv_reward_site(0x8187A2B4u, c->r[31], c->r[0]);
+8187AC90 before c->r[0] = lv_reward_site(0x8187AC90u, c->r[31], c->r[0]);
+8187BCAC before c->r[0] = lv_reward_site(0x8187BCACu, c->r[31], c->r[0]);
+81889FD0 before c->r[0] = lv_reward_site(0x81889FD0u, c->r[21], c->r[0]);
+81889FEC before c->r[0] = lv_reward_site(0x81889FECu, c->r[21], c->r[0]);
+8188A008 before c->r[0] = lv_reward_site(0x8188A008u, c->r[21], c->r[0]);
+81892338 before c->r[0] = lv_reward_site(0x81892338u, c->r[28], c->r[0]);
+81892580 before c->r[0] = lv_reward_site(0x81892580u, c->r[29], c->r[0]);
+818929C4 before c->r[0] = lv_reward_site(0x818929C4u, c->r[31], c->r[0]);
+818970D4 before c->r[0] = lv_reward_site(0x818970D4u, c->r[28], c->r[0]);
+81897114 before c->r[0] = lv_reward_site(0x81897114u, c->r[29], c->r[0]);
+818CE9F0 before c->r[0] = lv_reward_site(0x818CE9F0u, c->r[3], c->r[0]);
+818D2528 before c->r[0] = lv_reward_site(0x818D2528u, c->r[3], c->r[0]);
+818FBF08 before c->r[0] = lv_reward_site(0x818FBF08u, c->r[27], c->r[0]);
+818FBF1C before c->r[0] = lv_reward_site(0x818FBF1Cu, c->r[28], c->r[0]);
+818FC1B4 before c->r[3] = lv_reward_site(0x818FC1B4u, c->r[30], c->r[3]);
+818FC34C before c->r[0] = lv_reward_site(0x818FC34Cu, c->r[29], c->r[0]);
+8191F9F8 before c->r[0] = lv_reward_site(0x8191F9F8u, c->r[28], c->r[0]);
+8191FB1C before c->r[0] = lv_reward_site(0x8191FB1Cu, c->r[28], c->r[0]);
+8191FD94 before c->r[0] = lv_reward_site(0x8191FD94u, c->r[27], c->r[0]);
+8191FEB8 before c->r[0] = lv_reward_site(0x8191FEB8u, c->r[27], c->r[0]);
+81952028 before c->r[0] = lv_reward_site(0x81952028u, c->r[29], c->r[0]);
+8195204C before c->r[0] = lv_reward_site(0x8195204Cu, c->r[29], c->r[0]);
+8195206C before c->r[0] = lv_reward_site(0x8195206Cu, c->r[29], c->r[0]);
+8195208C before c->r[0] = lv_reward_site(0x8195208Cu, c->r[29], c->r[0]);
+819520A0 before c->r[0] = lv_reward_site(0x819520A0u, c->r[29], c->r[0]);
+81983DE4 before c->r[7] = lv_reward_site(0x81983DE4u, c->r[3], c->r[7]);
+819A58BC before c->r[0] = lv_reward_site(0x819A58BCu, c->r[25], c->r[0]);
+
+# ---- Anyone can be anyone (built in, the user 2026-11-20): Player Entry keeps one "taken" byte per character id
+# (work + 0x20 + id; set to 1 when a player confirms a character at 8193DF8C / 8193E118 / 8193E8AC / 8193EA88, back to
+# 0 on cancel). The player's side reads it in five places: the cursor skips a taken tile (f_819417DC, the notes'
+# fn_1_141720; REL .text starts at 0x818000BC), a cursor resting on a tile someone just took is pushed off
+# (8193DEA8, 8193E7E0), and the random pick re-rolls a taken character (8193E0A0, 8193EA10). Each read is made to
+# see "free", so several players can pick the same character (several Super Sonics). The bytes themselves are
+# still written, and CPU racers choose their characters elsewhere.
+81941918 after c->r[8] = 0;
+8193DEA8 after c->r[0] = 0;
+8193E7E0 after c->r[0] = 0;
+8193E0A0 after c->r[0] = 0;
+8193EA10 after c->r[0] = 0;
+
+# Standard race Player Entry indexes each slot by port (mode byte +0x48 = 0).
+# In large rooms take the native empty-slot join path without injecting A
+# into the pad used for character and gear confirmation.
+decl int netplay_extra_seats(void);
+# The borrowed first view draws its camera target at full detail. The
+# viewport index itself must stay in range of the game's four view tables.
+decl int seats_camera_owns(unsigned view, unsigned racer);
+decl uint32_t seats_camera_mode(uint32_t mode, uint32_t racer);
+8180161C after { if (netplay_extra_seats()) c->r[0] = seats_camera_mode(c->r[0], c->r[30]); }
+8180EFB0 after { if (netplay_extra_seats()) c->cr[2] = seats_camera_owns(c->r[22], c->r[23]); }
+8180F490 after { if (netplay_extra_seats()) c->cr[2] = seats_camera_owns(c->r[22], c->r[23]); }
+decl unsigned seats_entry_count(uint32_t work);
+decl int seats_entry_ready(uint32_t work);
+# Mode Select: add a stop between Normal Race and Story without changing
+# the native action table. Keep the original navigation and sound callbacks.
+decl void mode_online_move(uint32_t work, int down);
+decl uint32_t mode_online_accept(Cpu* c, uint32_t work, uint32_t buttons);
+# These two race seeds normally come from OSGetTick. Native rooms entered
+# at different offline ticks must seed from the shared simulation frame.
+decl uint32_t online_race_seed(uint32_t ticks);
+819BC3F0 before c->r[3] = online_race_seed(c->r[3]);
+8183BCF8 before c->r[3] = online_race_seed(c->r[3]);
+decl void mode_online_draw(uint32_t work, unsigned part);
+81913CA8 before mode_online_move(c->r[31], 0);
+81913D04 before mode_online_move(c->r[31], 1);
+81913D34 before c->r[3] = mode_online_accept(c, c->r[31], c->r[3]);
+decl void mode_row_place(uint32_t item);
+81917AC0 before mode_row_place(c->r[30]);
+81917B54 before mode_online_draw(c->r[31], (ld8(c->r[30] + 0x37u) ? 3 : 1) | (ld8(c->r[30]+0x61u)<<4));
+81917B58 before mode_online_draw(0, 0);
+81916F88 before mode_online_draw(c->r[31], 4 | (ld8(c->r[31]+0x0Du)<<4));
+81916F8C before mode_online_draw(0, 0);
+
+decl void seats_card_begin(Cpu* c, uint32_t obj);
+decl void seats_card_end(Cpu* c);
+decl int seats_compact_entry(void);
+decl void gx_entry_card(unsigned tag);
+# The stat stars have their own loop and four floats at +0x10. The extra
+# floats follow the preview pointers. Keep the original 2x2 coordinates
+# here and apply the same projection as the rest of the panel.
+8193FCC4 after { if (seats_entry_count(c->r[24])) { unsigned i = c->r[22]; if (i >= 4) { uint32_t b = ld32(c->r[24]+0x34) + 0x100; c->r[26] = b + i - 4 - c->r[24]; c->r[29] = b + 0x10 + (i - 4) * 4; } gx_entry_card(i+1); } }
+8193FD74 after { if (c->r[22] >= 4) c->r[20] = (c->r[22] & 2) ? 131 : 0; c->r[20] += char_slots_card_dy(); }
+8193FE54 before { if (seats_entry_count(c->r[24])) gx_entry_card(0); }
+8193FE5C after { if (c->r[22] >= 4 && c->r[22] < seats_entry_count(c->r[24])) c->cr[0] = 1; }
+818F9444 before seats_card_begin(c, c->r[27]);
+818F9448 before seats_card_end(c);
+# Use the native character portrait alongside the confirmed gear in compact cards.
+81940B28 after { if (c->r[0] >= 4 && seats_compact_entry()) c->r[0] = 1; }
+81940C54 after { if (c->r[0] >= 4 && seats_compact_entry()) c->r[0] = 1; }
+# Grow the existing allocation (work + 0x34). Eight 32-byte records, then
+# the second bank of four slot arrays and four preview pointers.
+8193D52C after { if (seats_entry_count(c->r[19])) c->r[4] = 0x130; }
+8193D58C after { if (seats_entry_count(c->r[19])) c->r[5] = 0x130; }
+8193EE8C after { if (c->r[26] >= 4 && c->r[26] < seats_entry_count(c->r[19])) c->cr[0] = 1; }
+8193E594 after { if (c->r[26] >= 4) { uint32_t bank = ld32(c->r[19] + 0x34) + 0x100; c->r[25] = bank - 0x38 + c->r[26] - 4; c->r[24] = bank + 0x10 + (c->r[26] - 4) * 4; } }
+# Only the original slots contribute to the menu's view count and its
+# four-card ready animation. Hold it until every extra seat has picked.
+# During the ready countdown, dispatch extra confirmed slots as locked
+# too. Keep state 4 in storage so host cancellation unlocks them again.
+8193E5AC after { if (c->r[26] >= 4 && c->r[0] == 4 && ld8(c->r[19] + 15)) c->r[0] = 5; }
+8193E5F8 after { if (c->r[26] >= 4) c->r[0] = 0; }
+8193E69C before { if (c->r[26] >= 4) c->r[0] = c->r[3]; }
+8193E968 before { if (c->r[26] >= 4) c->r[0] = c->r[3]; }
+8193ED88 before { if (c->r[0] == 4 && !seats_entry_ready(c->r[19])) c->r[0] = 3; }
+# No model resources for the new slots until their cards are drawn.
+8193F8B4 before { if (c->r[4] >= 4 && netplay_extra_seats()) return; }
+8193F560 after { if (c->r[21] >= 4 && netplay_extra_seats()) c->r[0] = 0; }
+8193F5BC before { if (c->r[17] > 4 && netplay_extra_seats()) c->r[17] = 4; }
+8193E5E8 after { if (seats_entry_count(c->r[19])) c->r[0] |= 1u; }
+
+# ---- Online races have no CPU racers (user, 2026-11-22; netplay.c netplay_no_cpus = the online rules, the same on
+# every machine and in recordings made with them). Player Entry (fn_1_13D2F0) sets the racer count 8021B8C0 when the
+# race starts: 8 with 1-2 players, else 4 (li r0 8 / li r0 4, r17 = the human players). Online it becomes r17, so the
+# game creates only the players' racers. Offline it is unchanged. The runtime reads 8021B8C0 through GAME_MODE().
+# Since 2026-12-10 CPU racers are a room rule (default on, netplay_online_cpus): with it every online race has 8
+# racers, also with 3-4 players (natively 4: the split screen's limit; online each device draws one view), so CPU
+# racers fill the places in a full room too (user, 2026-12-10). Without it only the players race.
+decl int netplay_no_cpus(void);
+decl int netplay_online_cpus(void);
+# Online room rule "100-ring capsules" off (user, 2026-12-11): the capsule update (fn 8188043C) is about to read the
+# task's state byte; a 100-ring capsule (type 12) goes to state 0 (gone for the race). game_levels.c capsule_check
+decl void capsule_check(uint32_t task);
+81880458 before { capsule_check(c->r[4]); }
+8193F6DC before { int rbtest_racers(void); if (rbtest_racers()) c->r[0] = rbtest_racers(); else if (netplay_no_cpus()) c->r[0] = netplay_online_cpus() ? 8 : c->r[17]; }
+
+
+# ---- Super Sonic's invisible ring magnet (game_levels.c lv_magnet_*): the Magnetic Barrier item's task kept on for him,
+# its 600-step timer held, its drawing skipped. 81815EF0: his fuel step (racer r29, stack r1); 818F0D38: the task's
+# timer test (task r8); 818F0DD8: the task's "draw now?" word (r0 != 0 skips the bubble).
+decl void lv_magnet_spawn(Cpu* c, uint32_t sp, uint32_t racer);
+decl void lv_magnet_keep(uint32_t task);
+decl int lv_magnet_hide(uint32_t task);
+81815EF0 before lv_magnet_spawn(c, c->r[1], c->r[29]);
+# State sync (SR_SS, statesync.inc, research): a boost attack between racers of different machines. The collision
+# code's call of the attack routine (81896E54: attacker r3, victim r4, kind r5) is skipped where the attacker belongs
+# to another machine, and a hit that machine reported happens in the victim's step (fn 81815C2C, racer r29) right after
+# its own collision pass (the call at 81816280), where the game's own hits happen. Both do nothing without SR_SS.
+decl int ss_hit_gate(uint32_t att, uint32_t vic, uint32_t kind);
+decl void ss_hit_tick(Cpu* c, uint32_t sp, uint32_t racer);
+8188B13C before if (ss_hit_gate(c->r[3], c->r[4], c->r[5])) goto L_8188BC04;
+81816298 before ss_hit_tick(c, c->r[1], c->r[29]);
+# State sync (statesync.inc): the game's lap routines (course object r3, racer r4). A pass of the line that would be
+# the finish of a racer owned by another machine is not run here; its owner decides, and it runs here when it says so.
+decl int ss_lap_gate(uint32_t path, uint32_t racer);
+818A06DC before { if (ss_lap_gate(c->r[3], c->r[4])) return; }
+818A021C before { if (ss_lap_gate(c->r[3], c->r[4])) return; }
+# State sync, a check kept until one crash is explained (docs/notes/state-sync.md): the racer step around its state
+# routine. Both return at once unless SR_SS is on.
+decl void ss_state_pre(uint32_t racer, uint32_t sp);
+decl void ss_state_post(Cpu* c);
+81816108 before ss_state_pre(c->r[29], c->r[1]);
+81816128 before ss_state_post(c);
+# State sync, measuring (SR_SS_EVLOG=1, docs/notes/state-sync.md): what the collision pass (fn 81888D3C, racer r21)
+# does to a racer, logged on every machine so the test can compare them. Each returns at once unless the switch is on.
+# State sync (statesync.inc): item boxes and rings. Their own tasks (item box fn 8188043C, ring fn 81848604; task
+# r31 / r30) see a racer touch them and go to "taken"; the racer's collision pass gives it the item or the ring.
+# A racer owned by another machine does neither here; its owner says which object it took, and that object's task
+# then runs its own "taken" code (the jump). All return 0 at once unless SR_SS is on.
+decl int ss_pick_gate(uint32_t toucher, uint32_t task);
+decl int ss_pick_force(uint32_t task);
+decl int ss_pick_copy(uint32_t racer);
+81880464 before { if (ss_pick_force(c->r[31])) goto L_818805C4; }
+818805C4 before { if (ss_pick_gate(c->r[3], c->r[31])) goto L_81880614; }
+8184863C before { if (ss_pick_force(c->r[30])) goto L_818488CC; }
+818488CC before { if (ss_pick_gate(c->r[3], c->r[30])) goto L_81848968; }
+81889C4C before { if (ss_pick_copy(c->r[21])) goto L_8188BC04; }
+81889668 before { if (ss_pick_copy(c->r[21])) goto L_8188BC04; }
+# State sync (statesync.inc): a bump. In the pass of racer r21 the stronger of two touching racers pushes the other
+# (r23): the push goes into r23 +0x5B8 through fn 8188D8DC(r23 + 0x5B8, r4 = direction, f1, f2), then fn 8188D838 and
+# the bump sound. 1 = not on this machine (the racer that pushes belongs to another machine, which tells us).
+decl int ss_bump(uint32_t pusher, uint32_t victim, uint32_t vec, uint32_t consts);
+8188957C before { if (ss_bump(c->r[21], c->r[23], c->r[4], c->r[30])) goto L_8188BC04; }
+decl void ss_event(uint32_t racer, uint32_t kind, uint32_t a, uint32_t b);
+81889C7C before ss_event(c->r[21], 2010, c->r[3], c->r[15]);
+81889668 before ss_event(c->r[21], 2100, 0, 0);
+8188B054 before ss_event(c->r[21], 2020, 0, 0);
+81889204 before ss_event(c->r[15], 1, c->r[16], 0);
+818F0D38 before lv_magnet_keep(c->r[8]);
+818F0DD8 after { if (lv_magnet_hide(c->r[8])) c->r[0] = 1; }
+
+decl int netplay_solo_count(uint32_t n);
+# Select solo HUD task registration on every three- and four-player online peer (one picture per player). Preserve r21
+# (human player count) for the remaining race setup, including its per-player loop.
+8183C644 after { if (netplay_solo_count(c->r[21])) c->cr[2] = 1; }
+# Online cameras retain their native viewport and frustum. Use the solo racer's
+# squared distance cutoffs (60 units vs 40) and near-test distance (30 vs 20).
+# Read the corresponding solo constants from the same native table.
+8180F0B0 after { if (netplay_no_cpus()) c->f[0].ps0 = c->f[0].ps1 = ldf32(c->r[19] + 0x1134); }
+8180F0D4 after { if (netplay_no_cpus()) c->f[1].ps0 = c->f[1].ps1 = ldf32(c->r[19] + 0x1130); }
+# Status 3 is returned only by the native EFB depth peek. The port has no
+# guest-readable depth there (mmio_read returns zero). Submit the racer to
+# the real depth test. Preserve camera/sector rejection and the far cutoff.
+8180F0E8 after { if (netplay_no_cpus() && c->r[3] == 3) c->r[3] = 0; }
+8180F100 after { if (netplay_no_cpus()) c->f[0].ps0 = c->f[0].ps1 = ldf32(c->r[19] + 0x1134); }
+# Keep the multiplayer scene renderer and its viewport setup alongside the solo HUD.
+8183C664 before { if (netplay_solo_count(c->r[21])) c->r[3] = 0x8180ED78u; }
+# Retain the multiplayer finish controller, which creates a card per finisher.
+8183C6C4 before { if (netplay_solo_count(c->r[21])) c->r[3] = 0x818201C8u; }
+decl void online_hud_register(Cpu* c);
+decl void online_hud_gauge_task(uint32_t task);
+decl uint32_t online_hud_begin(uint32_t base, int group);
+decl uint32_t online_hud_racer(uint32_t base);
+decl void online_hud_end(void);
+8183C55C after { if (netplay_solo_count(c->r[21])) online_hud_gauge_task(c->r[3]); }
+8183C6E4 after { if (netplay_solo_count(c->r[21])) online_hud_register(c); }
+81831740 after c->r[8] = online_hud_begin(c->r[8], 0);
+decl uint32_t online_hud_view(uint32_t base, uint32_t stride);
+# The racer tag loop (8183377C) runs over the racers as the game wrote it, from racer 0 (it used to start at the
+# seat's racer: on a seat other than 1 the tag of racer 0 was missing, one past the last racer was read and the
+# labels and per-racer tables were one place off; PC 4P test 2026-12-20). Its "is this racer 0, i.e. me" tests
+# see racer 0 and this seat's racer swapped (online_tag_index, its own inverse), just around each test.
+decl uint32_t online_tag_index(uint32_t index);
+818338B4 before c->r[31] = online_tag_index(c->r[31]);
+818338B4 after c->r[31] = online_tag_index(c->r[31]);
+81833A10 before c->r[31] = online_tag_index(c->r[31]);
+81833A10 after c->r[31] = online_tag_index(c->r[31]);
+81833B8C before c->r[31] = online_tag_index(c->r[31]);
+81833B8C after c->r[31] = online_tag_index(c->r[31]);
+81833BE8 before c->r[31] = online_tag_index(c->r[31]);
+81833BF8 after c->r[31] = online_tag_index(c->r[31]);
+81833CB8 before c->r[31] = online_tag_index(c->r[31]);
+81833CB8 after c->r[31] = online_tag_index(c->r[31]);
+81833F44 before c->r[31] = online_tag_index(c->r[31]);
+81833F44 after c->r[31] = online_tag_index(c->r[31]);
+81834028 before c->r[31] = online_tag_index(c->r[31]);
+81834028 after c->r[31] = online_tag_index(c->r[31]);
+# its racer tags: the seat's own view's camera position (81A05D08 + view * 12) and projection (81A05A80 + view * 0x40)
+818337E8 after c->r[6] = online_hud_view(c->r[6], 12u);
+818337F0 after c->r[5] = online_hud_view(c->r[5], 0x40u);
+81833774 after online_hud_end();
+81826020 after c->r[27] = online_hud_begin(c->r[27], 1);
+# The native constructor seeds the three blank record fields with the starting
+# rank (always zero in solo). Keep both actual rank fields for the place display.
+decl void online_hud_init_record(uint32_t work);
+818260F0 after online_hud_init_record(c->r[30]);
+81827E58 after online_hud_end();
+# The gauge task has native layouts for one, two and four players. Each scheduled
+# instance draws its own racer using the single-player positions and loop count.
+81829424 after { if (netplay_solo_count(c->r[15])) c->r[15] = 1; }
+# Its state 1 picks the split-screen sequence (states 6-7) when 8021BB74 is set (multiplayer races), and that
+# sequence draws the air fill at split-screen size: in the one-picture view a full Lv 2 tank showed half (S23,
+# family play 2026-12-01; PC: each seat's bar at ~0.5 of its air). Take the single-player sequence (states 4-5).
+81829614 after { if (netplay_solo_count(ld32(0x8021B8C8u))) c->r[0] = 0; }
+81829438 after c->r[5] = online_hud_begin(c->r[5], 2);
+818294A8 after c->r[24] = online_hud_racer(c->r[24]);
+8182A200 after c->r[24] = online_hud_racer(c->r[24]);
+8182A83C after c->r[20] = online_hud_racer(c->r[20]);
+# Its second loop draws every racer's low-air warning at a split-screen corner (x 82 / 554, y 138 / 365). In the
+# one-picture view the main gauge already shows the tank and DANGER!!: the corner ones floated as red bars down
+# the left edge (OLED + S23, 2026-11-29). Skip the loop there (r16 = the racer's draw flag, 0 = skip).
+8182A860 after { if (netplay_solo_count(ld32(0x8021B8C8u))) c->r[16] = 0; }
+8182AD60 after online_hud_end();
+# Trick rank (task 8181F020, one per racer: work +0x0C = racer index). Its draws carry the racer's seat in the
+# one-picture view, so each machine shows only its own player's rank (2026-11-30: ranks of the others showed).
+decl void online_trick_begin(uint32_t work);
+8181F050 after online_trick_begin(c->r[31]);
+8181FDD4 before online_hud_end();
+# Separate full-screen effects also run for the other racers. Use the racer
+# pointer already resolved by each task, independent of the local camera slot.
+decl void online_overlay_begin(uint32_t racer);
+# Trick names (work +0x13), rotation readout (+0x12), air gain (+0x13).
+8192FCE4 after online_overlay_begin(c->r[3]);
+81930078 before online_hud_end();
+8181C6E0 after online_overlay_begin(c->r[9]);
+8181C958 before online_hud_end();
+81817D70 before online_overlay_begin(c->r[26]);
+81817D70 after online_hud_end();
+# The multiplayer scene renderer 818201C8 draws each racer's action icons (auto path / spin, item capsule, wrong
+# way) at that racer's split-screen spot in two racer loops (r29 = racer). Tag each pass with the racer's seat so
+# the one-picture view shows only this machine's own icons (2026-11-30: the S23 player's icons on the OLED).
+decl void online_racer_tag(uint32_t racer);
+818203A0 before online_racer_tag(c->r[29]);
+8182066C before online_hud_end();
+81820720 before online_racer_tag(c->r[29]);
+818209E4 after online_hud_end();
+81820A08 before online_racer_tag(c->r[29]);
+818210B8 before online_hud_end();
+81821278 before online_racer_tag(c->r[29]);
+81821F7C before online_hud_end();
+81821FB4 before online_hud_end();
+# The rear-view icons (faces of the racers close behind, on the ruler at the bottom middle of a view) are three
+# sprite calls in the racer tag code's racer loop, in the solo HUD's (8183377C) and the split-screen HUDs' (8182DAC8).
+# Their draws carry a flag so the one-picture online views and the wide screen modes keep them on the ruler
+# (netplay.c hud_rear_icon; in every race, offline too).
+decl void hud_rear_icon(int on);
+81834718 before hud_rear_icon(1);
+81834718 after hud_rear_icon(0);
+818347DC before hud_rear_icon(1);
+818347DC after hud_rear_icon(0);
+81834938 before hud_rear_icon(1);
+81834938 after hud_rear_icon(0);
+8182EC78 before hud_rear_icon(1);
+8182EC78 after hud_rear_icon(0);
+8182ED3C before hud_rear_icon(1);
+8182ED3C after hud_rear_icon(0);
+8182EEA4 before hud_rear_icon(1);
+8182EEA4 after hud_rear_icon(0);
+# Choose the original solo map position when the map task initializes. Its
+# separate racer iteration still receives the actual field size for the markers.
+81818B50 after { if (netplay_solo_count(c->r[3])) c->r[3] = 1; }
+decl uint32_t online_trail_quad(uint32_t quad, uint32_t racer, unsigned views);
+818A914C after c->r[26] = online_trail_quad(c->r[26], c->r[28], c->r[27]);
+818A9190 before online_hud_end();
+# Parent work +0x20 and child work +0x10 carry the racer's index. Select the
+# original solo card geometry at construction and tag both pieces while drawing.
+# The final standings callback draws whole shared rows, including their glyphs.
+decl void gx_shared_standings(unsigned active);
+819291E4 before { if (netplay_no_cpus()) gx_shared_standings(1); }
+81929D44 before { if (netplay_no_cpus()) gx_shared_standings(0); }
+# The row ends at x+586. The final quad is a separate 640x2 black strip from
+# there to x+1226. Omit just that draw in the renderer, including solo results.
+# The row helper has other callers. Its saved return address (8192C980)
+# identifies the standings loop at 81929CC8 without changing guest state.
+8192CF80 before if (ld32(c->r[1] + 0x1A4u) == 0x81929CCCu) gx_shared_standings(2);
+8192CF84 before if (ld32(c->r[1] + 0x1A4u) == 0x81929CCCu) gx_shared_standings(netplay_no_cpus() ? 1 : 0);
+decl void online_result_begin(unsigned racer_index);
+81820D8C after { if (netplay_solo_count(c->r[0])) c->r[0] = 1; }
+819311A4 after online_result_begin(ld8(c->r[30] + 0x20));
+81931754 after { if (netplay_solo_count(c->r[0])) c->r[0] = 1; }
+81931DC8 after { if (netplay_solo_count(c->r[0])) c->r[0] = 1; }
+81931F94 after online_hud_end();
+8192DEA0 after online_result_begin(ld8(c->r[31] + 0x10));
+8192EF30 after online_hud_end();
+
+# ---- Sonic's Shoes (runtime/src/shoes_gear.c): the SDK's path lookup (DVDConvertPathToEntrynum, r3 = the name).
+# A racer file named after the shoes' model number (P<letter><NN>[M]) is served from Sonic's default model.
+decl void shoes_path(Cpu* cpu);
+decl void super_shadow_path(Cpu* c);
+80012EA8 before { super_shadow_path(c); shoes_path(c); char_slots_path(c); }
+# Use Shadow's native character and preview letter when he selects the Chaos Emerald.
+decl uint32_t super_shadow_sonic_gear(uint32_t racer, uint32_t gear);
+8193F478 after c->r[0] = super_shadow_sonic_gear(c->r[15], c->r[0]);
+8193F904 after c->r[0] = super_shadow_sonic_gear(c->r[31], c->r[0]);
+# Shoes enter the ordinary ground state when the race director signals GO. Skip the run-up, mount pose,
+# and launch-line speed bonus for shoes. Keep the race director and track flags in charge of everyone else.
+decl int shadow_shoes_racer(uint32_t racer);
+decl int shoes_racer_on(uint32_t racer);
+decl void shoes_start_reset(uint32_t racer);
+decl int shoes_start_step(uint32_t racer);
+decl int shoes_finish_start(Cpu* c, uint32_t racer);
+81872AC0 before shoes_start_reset(c->r[29]);
+decl void shoes_charge_sound(Cpu* c, uint32_t racer);
+81872BC8 before shoes_charge_sound(c, c->r[29]);
+81872BC8 before { int start = shoes_start_step(c->r[29]); if (start == 1) goto L_81872DB4; if (start == 2) goto L_81872C80; }
+# Take the same transition at GO while leaving the actual lap count to the track gate.
+81872C80 after if (shoes_racer_on(c->r[29]) || shadow_shoes_racer(c->r[29])) c->r[0] = 1;
+81872CB8 after if (shoes_racer_on(c->r[29]) || shadow_shoes_racer(c->r[29])) c->r[4] = 1;
+81872CF0 before if (shoes_finish_start(c, c->r[29])) goto L_81872DB4;
+# #59: a per-gear word list at 81A86DD4 (bss) holds the game's own gears only; the Shoes' ids read past it, and the
+# computer driving a Shoes racer (after the finish line) left the course. Read the entry of the skate gear the Shoes
+# were cloned from. PC: CPU-driven Sonic's and Shadow's Shoes stay on the track (2026-12-11).
+decl uint32_t shoes_side_gear(uint32_t gear);
+81816D90 after c->r[5] = shoes_side_gear(c->r[5]);
+# Filter horizontal input when the game copies it to the Shoes racer's ground-control state.
+decl uint32_t rr_stationary_steering(uint32_t racer, uint32_t raw);
+818A69C4 after c->r[0] = rr_stationary_steering(c->r[3], c->r[0]);
+# Supply the native Power bit only to breakable-object checks and keep their normal collision rules.
+decl uint32_t shoes_obstacle_types(uint32_t racer, uint32_t types, uint32_t site);
+81859578 after c->r[0] = shoes_obstacle_types(c->r[31], c->r[0], 0x81859578u);
+8188A510 after c->r[0] = shoes_obstacle_types(c->r[21], c->r[0], 0x8188A510u);
+8188A844 after c->r[0] = shoes_obstacle_types(c->r[21], c->r[0], 0x8188A844u);
+8188AA24 after c->r[0] = shoes_obstacle_types(c->r[21], c->r[0], 0x8188AA24u);
+8188B550 after c->r[0] = shoes_obstacle_types(c->r[21], c->r[0], 0x8188B550u);
+8188B6B8 after c->r[0] = shoes_obstacle_types(c->r[21], c->r[0], 0x8188B6B8u);
+819BC854 after c->r[0] = shoes_obstacle_types(c->r[3], c->r[0], 0x819BC854u);
+# the ten other Power checks: the barriers and gates of the Power type's own ways (user, 2026-12-24: Sonic's boost
+# breaks everything a Power type can)
+8185FF5C after c->r[0] = shoes_obstacle_types(c->r[31], c->r[0], 0x8185FF5Cu);
+818601A8 after c->r[3] = shoes_obstacle_types(c->r[31], c->r[3], 0x818601A8u);
+8185ACEC after c->r[0] = shoes_obstacle_types(c->r[31], c->r[0], 0x8185ACECu);
+8185AF38 after c->r[3] = shoes_obstacle_types(c->r[31], c->r[3], 0x8185AF38u);
+8185C4F8 after c->r[0] = shoes_obstacle_types(c->r[31], c->r[0], 0x8185C4F8u);
+8185C744 after c->r[3] = shoes_obstacle_types(c->r[31], c->r[3], 0x8185C744u);
+8185ECD0 after c->r[0] = shoes_obstacle_types(c->r[31], c->r[0], 0x8185ECD0u);
+8185EF1C after c->r[3] = shoes_obstacle_types(c->r[31], c->r[3], 0x8185EF1Cu);
+8188C314 after c->r[0] = shoes_obstacle_types(c->r[3], c->r[0], 0x8188C314u);
+8188C454 after c->r[0] = shoes_obstacle_types(c->r[3], c->r[0], 0x8188C454u);
+# ---- Sonic's Shoes: a boost on a grind rail (shoes_gear.c): once per step of a grind (racer r31), before the rail is
+# followed at the racer's speed
+decl void shoes_grind_step(uint32_t racer);
+8187B944 before shoes_grind_step(c->r[31]);
+# the game's own law of the rail's speed (faster below its target, slower above it) sees his speed without the boost's
+# share, which is put back after it
+decl void shoes_grind_law(uint32_t racer, int after);
+8187B418 before shoes_grind_law(c->r[31], 0);
+8187B44C before shoes_grind_law(c->r[31], 1);
+
+# A motion without a valid event table has nothing to scan backwards at the race finish.
+decl int motion_event_table_valid(uint32_t motion);
+8189E21C before if (!motion_event_table_valid(c->r[29])) { st16(c->r[25] + 0x10u, 1); goto L_8189E410; }
+
+# After the native fuel update, before the racer-state dispatch and its empty-tank fallback.
+# Running Gear: more of every stat and of the air it uses (running_shoes.h RS_STAT_PERCENT / RS_AIR_PERCENT): the end of the stat
+# constructor (r8 = racer + 0x8DC) and the step's steady drain
+# The small achievement list beside the pause menu (achievements.c): its cursor sound, from the pause task itself
+decl void ach_pause_sound(Cpu* c);
+819363BC before ach_pause_sound(c);
+decl void rs_stats_built(uint32_t racer);
+818F2604 before rs_stats_built(c->r[8] - 0x8DCu);
+decl uint32_t rs_air_drain(uint32_t racer, uint32_t drain);
+81815FB8 before c->r[4] = rs_air_drain(c->r[29], c->r[4]);
+decl void shoes_energy_floor(uint32_t racer);
+818160CC before shoes_energy_floor(c->r[29]);
+# Sonic and Shadow on their Shoes keep their speed after a boost (shoes_gear.c)
+decl void shoes_momentum_note(uint32_t racer);
+decl float shoes_momentum_ease(uint32_t racer, float before, float after);
+818160CC before shoes_momentum_note(c->r[29]);
+# Running Gear's boosts also hit in the air, in flight, on rails, and rivals who are jumping or grinding.
+decl void shoes_hit_step(Cpu* c, uint32_t racer);
+818160CC before shoes_hit_step(c, c->r[29]);
+81815ABC before c->f[0].ps0 = c->f[0].ps1 = shoes_momentum_ease(c->r[24], (float)c->f[3].ps0, (float)c->f[0].ps0);
+decl void shoes_penalty_step(Cpu* c, uint32_t racer);
+818160CC before shoes_penalty_step(c, c->r[29]);
+
+# Player Entry: the shoes as a native gear card. The game's picture, name and description tables hold 40 gears plus
+# the 17 default gears (index gear - 1), so the shoes' id would read Sonic's default entries: these three reads get
+# the shoes' own sprites and text, which shoes_gear.c appends to the loaded menu data (texture list, sprite list,
+# font strings).
+decl void shoes_card_browse(Cpu* c, uint32_t obj, uint32_t gear, uint32_t* pic, uint32_t* name);
+decl void shoes_card_confirmed(Cpu* c, uint32_t obj, uint32_t gear, uint32_t* name);
+decl void char_slots_gear_card(Cpu* c, uint32_t obj, uint32_t gear, uint32_t* pic, uint32_t* name);
+decl void shoes_card_text(uint32_t gear, uint32_t* text);
+81940898 before { shoes_card_browse(c, c->r[30], c->r[27], &c->r[12], &c->r[4]); char_slots_gear_card(c, c->r[30], c->r[27], &c->r[12], &c->r[4]); }
+81940274 before { shoes_card_confirmed(c, c->r[30], c->r[10], &c->r[0]); char_slots_gear_card(c, c->r[30], c->r[10], NULL, &c->r[0]); }
+81940418 after shoes_card_text(c->r[7], &c->r[30]);
+decl void shoes_card_tick(uint32_t obj);
+81940928 before shoes_card_tick(c->r[30]);
+# Boost attack (fn 81896E54, attacker r28, victim r29): the attack entry byte +0x24 (table 819E73E4, by attack type
+# 81A17304[racer*2+1] and level) picks the pass-through branch (attacker keeps boost and speed, victim still hit at the
+# shared tail 818972B8) over the stopping attack (attacker state 21, animation 34). The Shoes pass through like Super Sonic.
+# An added character's own type (character.ini type) instead of its base's when the racer's type flags (+0xBD0) are
+# set up from the character info row (char_slots.c).
+# The racer's line from the voice archive (index = line + character x 51): never the base's for an added character.
+# The results list's name of a racer: its rectangle in the names sheet (table r26 + base id x 16).
+decl uint32_t char_slots_name_rect(uint32_t racer, uint32_t table, uint32_t rect);
+8192AB50 after c->r[4] = char_slots_name_rect(c->r[30], c->r[26], c->r[4]);
+decl int char_slots_added_racer(uint32_t racer);
+# fn 8199E914 (r3 = line range and chance, r4 = racer or -1): for an added racer nothing is played (returns 0). Jumping
+# past the character's offset instead played the same line of character 0 (user, 2026-12-24: a voice in the countdown).
+decl int voice_archive_skip(uint32_t racer, uint32_t line);
+# The walk to the start line (animation 86): the spoken line of the character in the scene's work (+0x1C), file byte +6
+# of its 9-byte row at 819EA180. An added character has its own line (voice_bank.c), never its base's.
+decl int voice_walk_line_skip(uint32_t character);
+818D09A0 before { if (voice_walk_line_skip(ld8(c->r[5] + 0x1Cu))) goto L_818D09CC; }
+# the archive's player (r5 = file index): research log, SR_VOICELOG=5 or 9
+decl void voice_stream_probe(Cpu* c);
+8009A600 before voice_stream_probe(c);
+8199E984 before if (voice_archive_skip(c->r[3], c->r[30])) goto L_8199EA58;
+decl int voice_line_request(Cpu* c);
+8199EA78 before { if (voice_line_request(c)) return; }
+decl uint32_t char_slots_type(uint32_t racer, uint32_t type);
+818F2458 after c->r[9] = char_slots_type(c->r[3], c->r[9]);
+decl uint32_t char_slots_gear_types(uint32_t racer, uint32_t flags);
+818F2470 after c->r[6] = char_slots_gear_types(c->r[3], c->r[6]);
+decl uint32_t shoes_attack_pass(uint32_t racer, uint32_t flag);
+decl uint32_t shoes_attack_entry(uint32_t racer, uint32_t victim, uint32_t entry);
+decl uint32_t shoes_knock_hold(uint32_t victim, uint32_t attacker, uint32_t keep_flag);
+decl uint32_t shoes_knock_type(uint32_t victim, uint32_t type);
+818C8918 before c->r[4] = shoes_knock_hold(c->r[27], c->r[28], c->r[4]);
+81897034 before c->r[5] = shoes_attack_entry(c->r[28], c->r[29], c->r[5]);
+81897094 after c->r[0] = shoes_attack_pass(c->r[28], c->r[0]);
+# Skip native boost sprite objects on each boost-start path. Continue at the gameplay update.
+818960BC before if (shadow_shoes_racer(c->r[28])) goto L_818961E4;
+81896274 before if (shadow_shoes_racer(c->r[28])) goto L_8189639C;
+81896B20 before if (shadow_shoes_racer(c->r[28])) goto L_81896C48;
+# Skip the two extra boost effects selected in the native setup for particular types.
+81897524 before if (shadow_shoes_racer(c->r[25])) goto L_81897554;
+81897584 before if (shadow_shoes_racer(c->r[25])) goto L_81897614;
+# The boost effect task at 818976F8 draws the level-specific attack art; the actual hit is handled above.
+# Preserve the sound and prior setup, then return the normal boost result without spawning this task.
+818976C0 before if (shadow_shoes_racer(c->r[25])) { c->r[3] = c->r[26]; goto shadow_no_attack_art; }
+81897718 before shadow_no_attack_art: ;
+# State 22 selects its update and pose from the attacker's type independently of the stored entry.
+81891710 after c->r[0] = shoes_knock_type(c->r[31], c->r[0]);
+8180F234 after c->r[0] = shoes_knock_type(c->r[28], c->r[0]);
+8180FAE0 after c->r[0] = shoes_knock_type(c->r[25], c->r[0]);
+
+# ---- Right-stick look (cam_presets.c, SR_CAMERA=on): both camera apply steps (race scene 81802434, other
+# scenes 818B5900) have just built the viewport's view matrix (0x81A0583C + viewport * 0x30) from its camera; turn
+# it there, before the frustum, the Ninja view and every model-view are derived from it.
+decl void cam_look_view(uint32_t view);
+decl void seats_draw_begin(void);
+81802904 before { seats_draw_begin(); cam_look_view(c->r[26]); }
+818B5A40 before { seats_draw_begin(); cam_look_view(c->r[25]); }
+
+# ---- Sonic's Shoes: drop the skate gear's level-2 spin-dash boost sound (shoes_gear.c shoes_sound_drop).
+# A dropped request returns -3, the game's own "not played" result.
+decl int shoes_sound_drop(uint32_t id, uint32_t lr);
+decl int vote_sound_drop(void);
+decl void se_probe(Cpu* c);
+decl int voice_request(Cpu* c);
+decl int shoes_loop_drop(Cpu* c);
+# Skip both wheel loops (racer +0xF44 / +0xF48) before either starts on the Shoes.
+# Online keep the existing sound handles in synced memory and mute only the host mix.
+# (A state-sync race keeps no sound handles in step: there both are skipped as offline. The push sounds were never muted
+# online, so everyone on Running Gear sounded as on skates; maintainer, 2026-12-28.)
+decl int netplay_in_session(void);
+decl int netplay_sounds_free(void);
+8181633C before if ((shoes_racer_on(c->r[29]) || shadow_shoes_racer(c->r[29])) && netplay_sounds_free()) goto L_81816448;
+# The skate motion also starts alternating push sounds (AE010100, handles +F60/+F64)
+# independently of the wheel loops. Keep the normal animation update after each sound block.
+818B6DDC before if ((shoes_racer_on(c->r[26]) || shadow_shoes_racer(c->r[26])) && netplay_sounds_free()) goto L_818B7378;
+818B6F44 before if ((shoes_racer_on(c->r[26]) || shadow_shoes_racer(c->r[26])) && netplay_sounds_free()) goto L_818B704C;
+decl void ax_voice_watch(int phase, int mute);
+81816364 before { if (shoes_racer_on(c->r[29]) || shadow_shoes_racer(c->r[29])) ax_voice_watch(0, 0); }
+81816368 before { if (shoes_racer_on(c->r[29]) || shadow_shoes_racer(c->r[29])) ax_voice_watch(1, 1); }
+818163E8 before { if (shoes_racer_on(c->r[29]) || shadow_shoes_racer(c->r[29])) ax_voice_watch(0, 0); }
+818163EC before { if (shoes_racer_on(c->r[29]) || shadow_shoes_racer(c->r[29])) ax_voice_watch(1, 1); }
+80089120 before { se_probe(c); if (voice_request(c) || vote_sound_drop() || shoes_loop_drop(c) || shoes_sound_drop(c->r[3], c->lr)) { c->r[3] = 0xFFFFFFFDu; return; } }
+# Super Shadow on his skates model: the draw flag the model was loaded with (rr_anim.c shadow_on_skates)
+decl int shadow_on_skates(uint32_t racer);
+8180FDD8 after { if (shadow_on_skates(c->r[25])) c->r[9] = 70; }
+8180F548 after { if (shadow_on_skates(c->r[28])) c->r[3] = 70; }
+# Super Shadow's authored card stance: the chosen hand shapes (rr_anim.c rr_anim_menu_hands)
+decl void rr_anim_menu_hands(uint32_t obj, uint32_t status);
+decl void rr_anim_menu_air_shoes(uint32_t racer, uint32_t palette, uint32_t view);
+decl void rr_anim_menu_draw(uint32_t obj, uint32_t palette);
+decl void rr_anim_menu_draw_end(void);
+81941434 before { rr_anim_menu_draw(c->r[3], c->r[4]); rr_anim_menu_hands(c->r[3], c->r[5]); rr_anim_native_feet_begin(c->r[3]); }
+81941434 after rr_anim_native_feet_end();
+8194144C before { rr_anim_menu_draw(c->r[3], c->r[4]); rr_anim_menu_hands(c->r[3], c->r[5]); rr_anim_native_feet_begin(c->r[3]); }
+8194144C after rr_anim_native_feet_end();
+81941450 before { rr_anim_menu_air_shoes(c->r[31], c->r[21], c->r[1] + 0x3Cu); rr_anim_menu_draw_end(); }
+# ---- Custom boost sound (boost_sfx.c): the game asks for its own boost sound at 8186E648 (bl 80089120, racer r30,
+# id r3). Nothing is changed here (online peers stay equal): the runtime only notes which voice that request starts,
+# so the host can leave it out of what this device plays while the custom sound plays instead.
+decl void boost_sfx_request(int phase, uint32_t racer, uint32_t id);
+8186E648 before boost_sfx_request(0, c->r[30], c->r[3]);
+8186E64C before boost_sfx_request(1, c->r[30], 0);
+# ---- Online, one picture per player (3-4 players): the empty-air warning task 818185F4 (work r29, +0x0B = player
+# index) draws its red blinking tank for every player at the same spot. Tag its draws with that player's seat, so
+# each machine shows only its own (netplay.c online_air_warning_begin). Presentation only.
+decl void online_air_warning_begin(uint32_t work);
+81818618 before online_air_warning_begin(c->r[29]);
+81818A44 before online_hud_end();
+
+# ---- Four views and eight racers (3-4 players online with CPU racers, room rule since 2026-12-10): the racer update
+# (fn 81812264 area, racer r30, its index = racer +0x1029) keeps three per-view zone tables of 4 entries (17B48 u32,
+# 17B44 u8, 17B24 u32: what each viewport's camera can see) next to the per-racer zone table 17B58. The game never had
+# more racers than views with 3-4 views, so racers 5-8 wrote entries 4-7 past those tables: 17B48[4] is 17B58[0],
+# and player 1's view then drew only the far backdrop (no track). Racers 5-8 have no view: skip those writes, only
+# with 3-4 views (8 racers there come only from the online room rule), so 1-2 player races stay the game's own.
+# During the panorama the director sets the human count to one. Keep protecting all three
+# tables using the room size, even when the first table is absent (branch at 818129FC).
+decl int netplay_intro_zones(void);
+decl int story_pick_many(void);
+818129EC before if (ld8(c->r[30] + 0x1029u) >= 4 && (netplay_intro_zones() || story_pick_many())) goto L_81812AC0;
+# Retain the previous guard at its original location for older recordings.
+81812A00 before if (ld8(c->r[30] + 0x1029u) >= 4 && ld32(0x8021B8C8u) >= 3) goto L_81812AC0;
+
+# ---- Story Mode: race as the character and gear you choose (#102, runtime/src/story_pick.c). The story screen
+# task (fn 8193B84C) copies the race's racer list into the racers in the loop 8193BD28-8193BDD0 (r26 = entry,
+# r24 = entry pointer, r25 = racer); 8193BD2C sign-extends entry r26's character in r4: entry 0 is the player.
+decl uint32_t story_pick_char(uint32_t entry, uint32_t list_char);
+decl uint32_t story_pick_after(uint32_t header, uint32_t count);
+decl uint32_t story_pick_opponent(uint32_t index);
+decl uint32_t story_pick_judge(uint32_t racer);
+8193BD2C before { c->r[4] = story_pick_char(c->r[26], c->r[4]); }
+8193BDD4 before { c->r[26] = story_pick_after(c->r[27], c->r[26]); }
+# split screen: the main opponent's racer number, and the racer the win check looks at (any player)
+8193BE04 after { c->r[4] = story_pick_opponent(c->r[4]); }
+8193BE28 before { uint32_t q = story_pick_judge(c->r[4]); if (!q) goto L_8193CA60; c->r[4] = q; }
+# two-player HUD (fn 818201C8): no pause menu over the story's FAILED / Retry? (r5 = one of its conditions)
+decl int story_pick_dialog(void);
+8182202C before { if (story_pick_dialog()) c->r[5] = 0; }
+# Four views: race setup (8183BF34 loop, racer index r18) gives every racer past the players "not a CPU" (+0xBD = 0),
+# so CPU finishers counted as players (81A16CB4) and the clock stopped at the fourth. Racers 5-8 stay CPUs in story.
+8183BF70 after { if (c->r[18] >= 4 && (story_pick_many() || netplay_cpu_racer(c->r[18]))) c->r[0] = 1; }
+# The same in an online room of four or more: the racers past the players are CPUs (netplay.c netplay_cpu_racer).
+decl int netplay_cpu_racer(uint32_t racer);
+# The picker: the Story menu's A sends the menu to Player Entry (0x18) instead of the fade-out (0); the menu's
+# story exit case (exit kind 3, after the racer swap loop) hands Player Entry's pick to story_pick_set.
+decl uint32_t story_pick_menu(uint32_t screen, uint32_t task, uint32_t menu_work);
+decl void story_pick_exit(void);
+81914208 before { c->r[0] = story_pick_menu(c->r[0], c->r[30], c->r[31]); }
+819152C0 before { story_pick_exit(); }
+decl void story_pick_entry_done(uint32_t humans);
+8193F6C0 before { story_pick_entry_done(c->r[17]); }
+# Player Entry's Back goes to Track Select (0x16, r3; r31 = menu work): back to the Story menu instead
+decl uint32_t story_pick_back(uint32_t screen, uint32_t menu_work);
+81914B48 before { c->r[3] = story_pick_back(c->r[3], c->r[31]); }
+# Before every chapter's race: after a story race's results (818AFF98 restarts the story manager) go back to
+# the menu instead (818AFFB4, the game's path after the last race); the menu task's dispatch (819130F8, screen
+# in r0, task r30, work r31) turns the Story menu into Player Entry; story_pick_exit restores the story step.
+decl int story_pick_after_race(void);
+decl uint32_t story_pick_resume(uint32_t screen, uint32_t task, uint32_t menu_work);
+818AFF98 before if (story_pick_after_race()) goto L_818AFFB4;
+819130F8 before { c->r[0] = story_pick_resume(c->r[0], c->r[30], c->r[31]); }
+# The place task (fn 818105A0) stops ranking when the finished count reaches the view count
+# (8021B8C8, at most 4). In a 5-8 player room it must wait for every player (netplay.c netplay_finish_ranks).
+decl int netplay_finish_ranks(void);
+decl int netplay_ports(void);
+818109D8 after { if (netplay_finish_ranks()) c->r[0] = (uint32_t)netplay_ports(); }
+
+# The race task (81838714) ends timing on state 7 -> 8. Keep the clock running
+# until the last online racer finishes. Older recordings keep the four-view test.
+decl int netplay_finish_clock(void);
+81839E58 after { if (netplay_finish_clock()) c->r[0] = (uint32_t)netplay_ports(); }
+
+# ---- Online: controller transfers start at once (SITransfer 80045B48: chan r3, out r4, outBytes r5, in r6, inBytes r7,
+# callback r8, delay r9:r10). The library asks an empty controller port for its type again and again, with a 65
+# microsecond delay after the port's last transfer. Game time (online, recordings) stands almost still within a frame,
+# so whether that delay had passed depended on where the last transfer was made: after a transfer from the library's
+# own timer the delay had never passed and the next one went through the timer again; after one from the game's
+# pad read it had always passed. Both patterns keep themselves going. A machine on game time since start-up (Time
+# Attack uploads on) ran the timer pattern, one that switched at the room's start the other; the timer's interrupt
+# at the frame's hand-over made chained disc reads finish a frame later, and the stage load took 242 frames against
+# 221: the user's PC host + OLED guest desynced as every race loaded (2026-12-17, reproduced with two PC copies).
+# In a session the delay is zero, so every machine transfers at once.
+decl void si_session_delay(Cpu* c);
+80045B48 before si_session_delay(c);
+
+# ---- Voices of added characters (voice_bank.c): research probe on the game's voice player (SR_VOICELOG=2)
+decl void voice_probe(Cpu* c);
+80088D7C before voice_probe(c);
+
+# Character slots (runtime/src/char_slots.c): added characters have their own Player Entry page (R / L slides the
+# grid to it): the grid object's update builds and slides it, the cursor moves on it, and the cursor badge sits on the
+# added character's cell. Page 1 is the game's own.
+decl int char_slots_cursor(Cpu* c);
+819417DC before { if (char_slots_cursor(c)) return; }
+# the character's own "selected" line instead of its base's (the id is fetched just before, char_id_seen notes who)
+# a trick landed (the rank display's work gets its rank): added characters' success line from rank A up
+decl void char_slots_trick_landed(uint32_t racer, uint32_t rank);
+81877538 after char_slots_trick_landed(c->r[31], c->r[28]);
+decl int char_slots_mute_select(void);
+8193FA1C before { if (char_slots_mute_select()) return; }
+decl uint32_t char_slots_set_id(uint32_t racer, uint32_t id);
+8193FB08 before c->r[4] = char_slots_set_id(c->r[3], c->r[4]);
+decl void char_slots_grid(Cpu* c, uint32_t obj);
+81938B8C before char_slots_grid(c, c->r[3]);
+# the stat stars are drawn at fixed screen places (8193FD74: r20 = the card row's y): they follow the cards
+decl uint32_t char_slots_card_dy(void);
+decl void char_slots_obj_place(uint32_t obj);
+818F84F8 before char_slots_obj_place(c->r[3]);
+decl void char_slots_layout(uint32_t last);
+8194000C before char_slots_layout(c->r[3]);
+decl uint32_t char_slots_highlight(uint32_t seat, uint32_t value);
+81940DBC after c->r[31] = char_slots_highlight(c->r[6], c->r[31]);
+# ... and the character card (f_81940A9C, after its picture and name sprites are stored) shows the added character's
+# own picture (card.png in its folder) instead of the base's.
+decl void char_slots_card(Cpu* c, uint32_t obj, uint32_t seat);
+81940BA0 after char_slots_card(c, c->r[30], c->r[3]);
+# ... and the gear cards' name plates (same per-id table): the added character's own plate
+decl void char_slots_name_plate(uint32_t obj, uint32_t slot);
+81940224 after char_slots_name_plate(c->r[30], 0x88);
+# results rows: an added character's own face (a free cell of the face sheet, painted by the renderer)
+decl uint32_t char_slots_face_rect(uint32_t racer, uint32_t rect);
+8192C874 after c->r[15] = char_slots_face_rect(c->r[30], c->r[15]);
+# The rear-view icons (faces on the ruler at the bottom of a view) take their two rectangles from the same sheet:
+# 819D80B4 + (5 + id) x 16 and + (0x16 + id) x 16, read with the base's id for an added character (Silver showed
+# Shadow's face, Blaze Wave's; maintainer, 2026-12-26). Both become the added character's own cell. Solo HUD
+# (racer r30), split-screen HUDs (racer r27). Drawing only.
+81834564 after c->r[15] = char_slots_face_rect(c->r[30], c->r[15]);
+81834574 after c->r[20] = char_slots_face_rect(c->r[30], c->r[20]);
+8182EAC0 after c->r[15] = char_slots_face_rect(c->r[27], c->r[15]);
+8182EAD0 after c->r[14] = char_slots_face_rect(c->r[27], c->r[14]);
+819408A0 after char_slots_name_plate(c->r[30], 0x8A);
+# ... and their type word: both types when the Running Shoes add one (Speed over Power, Speed over Fly)
+decl void char_slots_type_word(uint32_t obj, uint32_t slot, uint32_t gear);
+# the card's stars: an added character's own row
+decl uint32_t char_slots_star_row(uint32_t racer, uint32_t row);
+8193FD54 after c->r[5] = char_slots_star_row(c->r[23], c->r[5]);
+81940BAC after char_slots_type_word(c->r[30], 0x8C, 0xFF);
+819408A8 after char_slots_type_word(c->r[30], 0x8C, c->r[27]);
+81940248 after char_slots_type_word(c->r[30], 0x8A, c->r[10]);
+# Added gears (char_slots.c, gear/<Name>/gear.ini): the gear cycler wraps after the last gear id in the moved table
+# (imm.txt's 42 is the Shoes' last), and racer files named after an added gear's number read its stats_from gear's.
+decl void char_slots_path(Cpu* c);
+decl int char_slots_gear_last(void);
+# The cycler's two steps go through char_slots_gear_step: the game's ring of gear ids (next id, wrapping after the
+# last; previous id, wrapping below 0), with the added gears that ask for it (gear.ini list = first) put before the
+# game's own for the characters that ride them. 81941594: the gear byte the cycler starts from (0xFF = a list opens).
+# The compares after each step are set so that the game's own wrap is passed over.
+decl void char_slots_gear_begin(uint32_t racer, uint32_t gear);
+decl uint32_t char_slots_gear_step(uint32_t racer, int32_t cur, int dir);
+81941594 after char_slots_gear_begin(c->r[28], c->r[3]);
+819415DC after { c->r[3] = char_slots_gear_step(c->r[28], (int32_t)c->r[3] - 1, 1); cr_set_s_m(c, 0, 0, 0, 2); }
+819415EC after { c->r[3] = char_slots_gear_step(c->r[28], (int32_t)c->r[3] + 1, -1); cr0_rc_m(c, 0, 1); }
+819415F4 after c->r[3] = (uint32_t)char_slots_gear_last();
+# an added gear's rider list (riders = <names>): decided by the racer's real character
+decl uint32_t char_slots_gear_rider(uint32_t racer, uint32_t gear, uint32_t bit);
+81941728 after c->r[0] = char_slots_gear_rider(c->r[28], c->r[3], c->r[0]);
+# an added character is never locked: the save's character byte the game reads here is its base's (Player Entry:
+# the A press on a character 8193DF38 / 8193E858, the card 8193FCF0 / 81940B58), and a new save has most racers locked
+decl uint32_t char_slots_unlocked(uint32_t racer, uint32_t status);
+8193DF38 after c->r[0] = char_slots_unlocked(c->r[14], c->r[0]);
+8193E858 after c->r[0] = char_slots_unlocked(c->r[14], c->r[0]);
+8193FCF0 after c->r[0] = char_slots_unlocked(c->r[23], c->r[0]);
+81940B58 after c->r[0] = char_slots_unlocked(c->r[5], c->r[0]);
+# ---- Our own achievements (runtime/src/own_ach.c): only told, nothing is changed
+decl void own_ach_smash(uint32_t player);
+decl void own_ach_hit(uint32_t attacker);
+decl void own_ach_start(uint32_t racer);
+# an obstacle smashed with Power (r3 the player), a rival knocked down by a boost (r28 the attacker), the perfect start
+8188B6F4 before own_ach_smash(c->r[3]);
+818972C0 before own_ach_hit(c->r[28]);
+81872D48 before own_ach_start(c->r[29]);
+
+# ---- Running Gear's bar is a boost gauge, not an air tank (shoes_gear.c shoes_low_air): never low, so no red blinking, DANGER!!,
+# alarm or shaking. Each line is the game's own read of the low mark (the price of one boost).
+decl uint32_t shoes_low_air(uint32_t racer, uint32_t price);
+81829874 after c->r[0] = shoes_low_air(c->r[24], c->r[0]);
+8182A2E0 after c->r[0] = shoes_low_air(c->r[24], c->r[0]);
+8182A87C after c->r[0] = shoes_low_air(c->r[20], c->r[0]);
+81828B6C after c->r[0] = shoes_low_air(c->r[4], c->r[0]);
+8182D8F0 after c->r[0] = shoes_low_air(c->r[21], c->r[0]);
+818335E0 after c->r[0] = shoes_low_air(c->r[26], c->r[0]);
+818D80B8 after c->r[4] = shoes_low_air(c->r[27], c->r[4]);
+818DBF90 after c->r[4] = shoes_low_air(c->r[29], c->r[4]);
+818DC2CC after c->r[4] = shoes_low_air(c->r[29], c->r[4]);
+818DC840 after c->r[4] = shoes_low_air(c->r[28], c->r[4]);
+# The bar's red tail (what was just spent) follows at once for them.
+818297B4 before if (!shoes_low_air(c->r[24], 1)) st32(c->r[18], ld32(c->r[1] + 0x10u));
+8182A378 after if (!shoes_low_air(c->r[24], 1)) c->r[5] = ld32(c->r[29] + 0x10u);
+8182A3F4 after if (!shoes_low_air(c->r[24], 1)) c->r[0] = ld32(c->r[29] + 0x10u);
+
+# ---- Hold to boost on Running Gear, as in Sonic Frontiers (shoes_gear.c, boost_hold.c): what the bar must hold to start (and for the
+# HUD to show the button), what starting takes (nothing), and a held button that carries an interrupted boost on.
+decl uint32_t shoes_boost_gate(uint32_t racer, uint32_t price);
+decl uint32_t shoes_boost_charge(uint32_t racer, uint32_t price);
+decl uint32_t shoes_boost_pressed(uint32_t racer, uint32_t pressed);
+818A6D60 after c->r[6] = shoes_boost_pressed(c->r[3], c->r[6]);
+818A6D8C after c->r[5] = shoes_boost_gate(c->r[3], c->r[5]);
+8186E52C after c->r[0] = shoes_boost_charge(c->r[30], c->r[0]);
+8186E5B4 after c->r[29] = shoes_boost_charge(c->r[30], c->r[29]);
+8182D2A4 after c->r[0] = shoes_boost_gate(c->r[21], c->r[0]);
+81831048 after c->r[3] = shoes_boost_gate(c->r[21], c->r[3]);
+81833030 after c->r[0] = shoes_boost_gate(c->r[26], c->r[0]);
+
+# ---- Turbulence by button (turb_button.c, Gameplay option): the three copies of the game's turbulence entry (a
+# racer has touched the stream's surface, type 24: fn 818616B8 with the racer in r3, and the type 24 cases of the
+# surface functions 8185BB4C / 8185E1A8, racer r31). A player who is not holding Y is left out of it: the
+# function returns / the case goes to its function's common end, as for a surface with nothing to do.
+decl int turb_button_gate(uint32_t racer);
+# once a step for each racer: who went into a stream keeps that choice until back on the track
+decl void turb_button_step(uint32_t racer);
+818160CC before turb_button_step(c->r[29]);
+# The racer's step (fn 81810A20, racer r30) asks the streams first (fn 818BFB44): a hit (+0x6BC) takes the place of
+# the track's own collision for that step, and a second question (result on the stack, r1+0x160, hit at +0x10)
+# starts the pull towards the stream (rumble, speed). For a player kept out both answers become "no hit", so the
+# step goes on with the plain track. The three entry sites below stay as a second lock.
+81811224 before if (ld16(c->r[30] + 0x6BCu) && turb_button_gate(c->r[30])) st16(c->r[30] + 0x6BCu, 0);
+81811818 before if (ld16r(c->r[1] + 0x170u) && turb_button_gate(c->r[30])) st16r(c->r[1] + 0x170u, 0);
+818616B8 before if (turb_button_gate(c->r[3])) return;
+8185CD20 before if (turb_button_gate(c->r[31])) goto L_8185D5DC;
+8185F4A4 before if (turb_button_gate(c->r[31])) goto L_8185FD5C;
+
+# ---- The course map's marker of an added character (char_slots.c char_slots_map_cell): the sprite-table entry the map
+# takes for a racer (entry 0x58 + its id) becomes the character's own rectangle when it brought a picture.
+decl uint32_t char_slots_map_cell(uint32_t racer, uint32_t cell);
+818193AC after c->r[18] = char_slots_map_cell(c->r[19], c->r[18]);
+81819C04 after c->r[15] = char_slots_map_cell(c->r[19], c->r[15]);
+
+# ---- One-tap grind (one_tap_grind.c, Game rules option, off by default): the racer's step (r29) tests "A was pressed
+# in the air" once before it asks for a rail (fn 8187C7D4, its only caller); a player with the option is asked for on every
+# step of a jump, as in Zero Gravity, and from a little farther away
+decl uint32_t one_tap_grind_gate(uint32_t racer, uint32_t game);
+decl double one_tap_grind_reach(uint32_t racer, double reach);
+decl void one_tap_grind_caught(uint32_t racer);
+decl int one_tap_grind_skip(uint32_t rail);
+decl double one_tap_grind_again(uint32_t racer);
+decl void one_tap_grind_done(uint32_t racer, uint32_t caught);
+818161B0 after c->r[0] = one_tap_grind_gate(c->r[29], c->r[0]);
+8187C820 before c->f[1].ps0 = c->f[1].ps1 = one_tap_grind_reach(c->r[31], (double)c->f[1].ps0);
+8186565C before if (one_tap_grind_skip(c->r[27])) c->r[3] = 0;
+8187C824 before { double again = one_tap_grind_again(c->r[31]); if (again > 0.0) { c->r[3] = c->r[30]; c->r[4] = ld32(0x81A17088u); c->r[5] = c->r[31] + 0x1E4u; c->r[6] = c->r[31] + 0x358u; c->r[7] = 1; c->f[1].ps0 = c->f[1].ps1 = again; f_818655CC(c); } }
+8187C8A0 before one_tap_grind_caught(c->r[3]);
+8187C8E8 before one_tap_grind_done(c->r[31], c->r[29]);
+
+# Extras > Audio Room (fn 81994F68): the song numbers of Main Theme, Event BGM and Others are three short lists at
+# 819D56F8 / 56FC / 5700, which the code reaches from the gear selector's address (+0x100 / 104 / 108). moves.txt puts
+# the selector elsewhere and the lists stayed: every song of the three lists read 0, Metal City (a player, 2026-12-26).
+# This function uses that address for nothing else: the old place.
+81994F98 after c->r[28] = 0x819D55F8u;

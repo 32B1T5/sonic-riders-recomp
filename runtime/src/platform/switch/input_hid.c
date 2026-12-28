@@ -45,11 +45,19 @@ static const GcPad k_neutral = {0, 0x80, 0x80, 0x80, 0x80, 0, 0};
 
 void input_init(void) {
     padConfigureInput(PLAYERS, HidNpadStyleSet_NpadStandard);
+    hidInitializeTouchScreen();  /* handheld: fingers work the open menu / online lobby (touch_menu) */
     /* single Joy-Cons are held sideways (only matters once the user splits a pair) */
+#ifndef __SWITCH2__
     hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
+#endif
     /* player 1's controller and handheld mode are read separately: one combined PadState reported
      * a sideways single Joy-Con on No1 as "handheld", and it got the two-handed mapping */
+#ifdef __SWITCH2__
+    /* Match SR2Diag: a connected neutral No1 must not mask handheld input. */
+    padInitializeDefault(&g_pad[0]);
+#else
     padInitialize(&g_pad[0], HidNpadIdType_No1);
+#endif
     padInitialize(&g_handheld, HidNpadIdType_Handheld);
     padInitialize(&g_pad[1], HidNpadIdType_No2);
     padInitialize(&g_pad[2], HidNpadIdType_No3);
@@ -99,7 +107,9 @@ static GcPad read_player(int i, unsigned* ov) {
         if (l && !r) single_left = 1;
         if (r && !l) single_right = 1;
     }
-    if (!handheld && !(style & HidNpadStyleTag_NpadFullKey) && (single_left || single_right)) {
+    const int sideways = !handheld && !(style & HidNpadStyleTag_NpadFullKey) && (single_left || single_right);
+    if (i == 0) overlay_chat_use_plus(sideways && !single_left);
+    if (sideways) {
         /* a single Joy-Con held sideways */
         int left = single_left;
         HidAnalogStickState s = padGetStickPos(pad, left ? 0 : 1);
@@ -171,11 +181,37 @@ static GcPad read_player(int i, unsigned* ov) {
                    !handheld && !(style & HidNpadStyleTag_NpadFullKey) && (single_left || single_right) ? " (single Joy-Con, sideways)" : "");
         else rt_log("[input] player %d: disconnected", i + 1);
     }
+    if (p.buttons & B_Y) o |= OV_CHAT_SPACE;
+    if (p.buttons & B_X) o |= OV_CHAT_BACKSPACE | OV_GAME_X;
+    if ((p.buttons & B_START) && !(o & OV_MENU)) o |= OV_CHAT_SEND;
     *ov = o;
     return p;
 }
 
+/* Handheld touch screen on the open menu or online lobby: the panel reports 1280 x 720, the overlay's own size
+ * (OVERLAY_W x OVERLAY_H), so a finger maps 1:1. Docked there are no touches. Same thread as overlay_input. */
+static void touch_menu(void) {
+    static int down;
+    static float lx, ly;
+    HidTouchScreenState t = {0};
+    int n = hidGetTouchScreenStates(&t, 1) ? t.count : 0;
+    /* also while the start-up tip shows: a tap closes it once it may be skipped (overlay_pointer) */
+    if (!overlay_menu_open() && !overlay_covers_screen()) { if (down) overlay_pointer(lx, ly, 0); down = 0; return; }
+    if (n > 0) {
+        lx = (float)t.touches[0].x * OVERLAY_W / 1280.0f;
+        ly = (float)t.touches[0].y * OVERLAY_H / 720.0f;
+        overlay_pointer(lx, ly, 1);
+        down = 1;
+    } else if (down) {
+        overlay_pointer(lx, ly, 0);
+        down = 0;
+    }
+}
+
 void input_pump(void) {
+#ifdef __SWITCH2__
+    uint64_t input_t0 = platform_now_ns();
+#endif
     if (overlay_take_controllers_request()) show_controller_applet();
     GcPad p[PLAYERS];
     unsigned ov = 0;
@@ -187,6 +223,9 @@ void input_pump(void) {
         if (i == 0) ov = o;
         if (i > 0) atomic_store(&g_connected[i], padIsConnected(&g_pad[i]) ? 1 : 0);
     }
+#ifdef __SWITCH2__
+    uint64_t pads_end = platform_now_ns();
+#endif
     /* after the console wakes (or the game gets focus back): the first button press goes to the log,
      * which tells a dead controller apart from a frozen picture (platform_switch.c sets the flag) */
     extern _Atomic int g_switch_log_input;
@@ -198,8 +237,20 @@ void input_pump(void) {
                 break;
             }
     /* the settings menu (overlay.h) is driven by player 1; while it is open every port is neutral */
+    ov |= input_script_menu();  /* SR_INPUT "M." steps (tests) */
     int menu = overlay_input(ov);
+    touch_menu();
+#ifdef __SWITCH2__
+    uint64_t overlay_end = platform_now_ns();
+#endif
     for (int i = 0; i < PLAYERS; i++) atomic_store(&g_state[i], pack(menu ? &k_neutral : &p[i]));
+#ifdef __SWITCH2__
+    uint64_t input_end = platform_now_ns();
+    if (input_end-input_t0 > 50000000ULL)
+        rt_log("[input2-time] ns=%llu pads_ms=%.2f overlay_ms=%.2f heartbeat_publish_ms=%.2f",
+               (unsigned long long)input_end, (pads_end-input_t0)/1e6,
+               (overlay_end-pads_end)/1e6, (input_end-overlay_end)/1e6);
+#endif
 }
 
 int input_connected(int chan) {

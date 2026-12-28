@@ -1,8 +1,12 @@
 /* Video Interface: a register model so the game's own VI library (VIInit, VIConfigure,
  * VIWaitForRetrace, retrace callbacks, __VIRetraceHandler) runs recompiled.
  * A host thread raises the retrace interrupt (DI0) at the NTSC field rate, 59.94 Hz. */
+#include <stdlib.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <stdlib.h>
+#endif
 #include <string.h>
 #include <threads.h>
 #include <time.h>
@@ -73,15 +77,25 @@ static uint32_t g_det_cur[8][2];
 static uint64_t g_det_other_since;  /* main asleep, another thread still running since then */
 volatile int g_det_spin;  /* set by code patches inside the frame end's retrace-count loop (patches.txt) */
 volatile int g_det_lspin;  /* the thread in the REL loader's disc-data poll loop, 0 = none (patches.txt) */
+static int g_det_handed;  /* a retrace was handed over in this frame end (see below) */
 static volatile int g_det_in_end;  /* the main thread is in the game's frame end (frame_pacing.c) */
 void vi_det_frame_end(uint32_t thread, int in) {
     mtx_lock(&g_det_lock);
     g_det_main = thread;
     g_det_in_end = in;
+    if (in) g_det_handed = 0;
     if (in) { g_det_waiting = 1; atomic_store(&g_det_last_wait, rt_ticks()); }  /* the frame end waits for retraces one way or another */
     else g_det_waiting = 0;
     mtx_unlock(&g_det_lock);
 }
+/* Online: one retrace per game frame. A guest's frame end can wait a long time for the host's inputs (netplay,
+ * inside the frame end, before the game's own retrace wait); retraces kept falling due meanwhile and two or three
+ * were handed over in one frame (user's PC host + OLED guest over the relay, 85 ms: the OLED's retrace count ran
+ * 4 for every 3 game frames, the PC's 1 for 1; traces of 2026-12-17). The game times its loading screens by that
+ * count, so the guest left the stage load about 24 frames before the host: every "desync as the race loads".
+ * A second one in the same frame end is handed over only to the game's own loop that polls for it (g_det_spin). */
+static unsigned g_det_src[3];  /* retraces handed over: to a frame wait, by an idle tick, at a marked wait loop */
+uint32_t vi_det_source(int i) { return g_det_src[i]; }
 static unsigned g_det_n[6];  /* [det] log: delivered, fallback, main running, disc, audio, polls */
 /* SR_DETCLOCK: a point where something from outside (a device completing, a retrace) can be handed to
  * the game without its timing showing: no interrupt handler is running, and either no game thread runs
@@ -90,6 +104,7 @@ static unsigned g_det_n[6];  /* [det] log: delivered, fallback, main running, di
 static _Thread_local int g_det_at_loop;  /* the game thread is in vi_det_loop_point */
 static int det_quiet(void) {
     extern _Atomic int g_irq_running;
+    extern volatile int g_core_preempt[3];
     if (atomic_load(&g_irq_running) || g_core_preempt[0]) return 0;
     uint32_t cur = ld32(0x800000E4u);
     if (cur == 0) return ld32(OS_CURRENT_CONTEXT) == OS_IDLE_CONTEXT;
@@ -104,6 +119,12 @@ static int det_quiet(void) {
 int di_det_busy(void); void di_det_poll(void);
 static void det_raise(void) {  /* under g_det_lock: hand one due retrace to the main thread, asleep in its wait */
     if (!g_det_due || !g_det_waiting) return;
+    {
+        int netplay_in_session(void);
+        static int many = -1;  /* SR_TEST_MULTIRETRACE=1 (tests): the old behaviour, to reproduce the desync */
+        { char* getenv(const char*); if (many < 0) many = getenv("SR_TEST_MULTIRETRACE") != NULL; }
+        if (!many && g_det_handed && !g_det_spin && netplay_in_session()) { g_det_n[2]++; return; }
+    }
     g_det_n[5]++;
     /* OSThread.state (u16 at +0x2C8) 4 = waiting: the main thread has gone to sleep in its retrace wait
      * and is passing through the scheduler with interrupts off (the OS may still name it current) */
@@ -156,6 +177,16 @@ static void det_raise(void) {  /* under g_det_lock: hand one due retrace to the 
     int ai_det_try_raise(void);
     if (ai_det_try_raise()) { g_det_n[4]++; return; }  /* this frame's audio interrupts first, one at a time */
     g_det_due--;
+    g_det_handed = 1;
+    g_det_src[g_det_at_loop ? 2 : 0]++;
+    {   /* SR_TEST_LPLOG=1 (tests): where each retrace was handed over */
+        static int lp = -1;
+        if (lp < 0) { char* getenv(const char*); lp = getenv("SR_TEST_LPLOG") != NULL; }
+        if (lp) {
+            rt_log("[lp] n=%u %s thread %08X fn %08X lr %08X spin %d lspin %d", g_det_src[0] + g_det_src[2], g_det_at_loop ? "loop" : "wait",
+                   ld32(0x800000E4u), g_ppc_cur_fn, g_ppc_cur_lr, g_det_spin, ld32(0x800000E4u) == (uint32_t)g_det_lspin);
+        }
+    }
     g_det_n[0]++;
     g_det_other_since = 0;
     {   /* diagnostics: which thread runs when a retrace is handed over (0 = all asleep) */
@@ -189,6 +220,7 @@ static int det_idle_tick(void) {  /* game thread (sched.c det_idle via vi_det_id
      * comes at the same point in the game every run. */
     int di_det_busy(void); int gx_det_pending(void);
     size_t gx_gp_backlog(void);
+    extern volatile int g_core_preempt[3];
     int idle = ld32(OS_CURRENT_THREAD) == 0 && det_quiet() && ld32(OS_RUNQUEUE_BITS) == 0 && !di_det_busy() &&
                !gx_gp_backlog() && !gx_det_pending() && !g_core_preempt[0];
     if (!idle) return 0;
@@ -199,6 +231,7 @@ static int det_idle_tick(void) {  /* game thread (sched.c det_idle via vi_det_id
         if (g_det_due) g_det_due--;
         mtx_unlock(&g_det_lock);
         vi_pending = 0;
+        g_det_src[1]++;
         g_det_n[0]++;
         if (g_vi[0x30 >> 1] & 0x1000) {
             g_vi[0x30 >> 1] |= 0x8000;
@@ -247,6 +280,7 @@ void vi_det_keepalive(void) { atomic_store(&g_det_last_tick, rt_ticks()); }
  * While the CPU idles only the game thread hands things over, in one order; the retrace thread just
  * counts retraces due. 1: something was handed over or game time moved. */
 int vi_det_idle(void) {
+    extern volatile int g_core_preempt[3];
     if (g_det_waiting) {
         mtx_lock(&g_det_lock);
         det_raise();
@@ -275,9 +309,33 @@ void vi_det_frame_wait(uint32_t thread) {
 static int vi_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+#ifdef _WIN32
+    const int trace = getenv("SR_PACE_TRACE") != NULL;
+    const int coarse = getenv("SR_VI_COARSE") != NULL;
+    /* Like the audio clock, this short task has a deadline. It blocks between checks. */
+    if (!coarse) rt_thread_raise_priority();
+    uint64_t delay_sum = 0, delay_max = 0;
+    unsigned late_fields = 0;
+#endif
     g_field_start = rt_ticks();
     for (;;) {
-        uint64_t next = g_field_start + TICKS_PER_FIELD;
+        /* A lagging receiver can service more retraces per wall second.
+         * Keep every guest retrace, pad sample and checksum in sequence. */
+        int netplay_catch_up(void);
+        int netplay_backlog(void);
+        /* 80 retraces a second while it is a little behind, 120 while it is more than a second and a half behind
+         * (a slow stage load, a console that could not keep 60 in a busy stretch): the pictures it leaves out
+         * meanwhile (gx_render.c efb_copy) are what lets its steps run faster than its screen */
+        uint64_t period = !netplay_catch_up() ? TICKS_PER_FIELD : netplay_backlog() > 90 ? TICKS_PER_FIELD / 2 : TICKS_PER_FIELD * 3 / 4;
+        static int test_speed = -1;  /* SR_TESTSPEED=<n>: scripted offline runs up to n times faster; only with SR_DETCLOCK */
+        int netplay_in_session(void);
+        if (test_speed < 0) { const char* e = getenv("SR_TESTSPEED"); int ppc_detclock(void); test_speed = e && ppc_detclock() ? atoi(e) : 0; }
+        if (test_speed > 1 && !netplay_in_session()) period = TICKS_PER_FIELD / (uint64_t)test_speed;
+        uint64_t next = g_field_start + period;
+        static unsigned fields;
+        if (++fields == 300) rt_clock_gap_arm();
+        uint64_t skipped = rt_clock_take_skipped_ns();
+        if (skipped) rt_log("[clock] the process was frozen %.1f s (sleep or suspension): taken out of the game's time", skipped / 1e9);
         /* far behind (the console slept, or the process was held): carry on from now instead of
          * replaying every missed retrace */
         if ((int64_t)(rt_ticks() - next) > (int64_t)(TICKS_PER_FIELD * 30)) {
@@ -300,12 +358,41 @@ static int vi_thread(void* arg) {
                 mtx_unlock(&g_det_lock);
             }
             if (left <= 0) break;
-            struct timespec ts = {0, (long)(left * 2000 / 81)};
             int ai_det_pending(void);
             long cap = g_det_waiting && ai_det_pending() ? 100000 : 2000000;  /* audio interrupts owed: check often */
+#ifdef _WIN32
+            /* The Windows threads.h wrapper rounds every sleep up to a millisecond.
+             * Recheck the deadline after servicing any pending interrupts. */
+            if (!coarse) {
+                /* When the guest is idle only det_idle can deliver audio.
+                 * Leave that to the direct wake below instead of polling at 10 kHz. */
+                if (cap == 100000 && !ld32(OS_CURRENT_THREAD)) cap = 2000000;
+                int64_t remaining = (int64_t)(next - rt_ticks());
+                if (remaining <= 0) break;
+                uint64_t ns = (uint64_t)remaining * 2000 / 81;
+                platform_sleep_ns(ns < (uint64_t)cap ? ns : (uint64_t)cap);
+                continue;
+            }
+#endif
+            struct timespec ts = {0, (long)(left * 2000 / 81)};
             if (ts.tv_nsec > cap) ts.tv_nsec = cap;
             thrd_sleep(&ts, NULL);
         }
+#ifdef _WIN32
+        if (trace) {
+            int64_t ticks = (int64_t)(rt_ticks() - next);
+            uint64_t us = ticks > 0 ? (uint64_t)ticks * 2 / 81 : 0;
+            delay_sum += us;
+            if (us > delay_max) delay_max = us;
+            if (us > 1000) late_fields++;
+            if (us > 5000) rt_log("[vi-late] field %u by %llu us", g_fields + 1, (unsigned long long)us);
+            if ((g_fields + 1) % 120 == 0) {
+                rt_log("[vi-time] field %u, mean %llu us, max %llu us, over 1 ms %u/120",
+                       g_fields + 1, (unsigned long long)(delay_sum / 120), (unsigned long long)delay_max, late_fields);
+                delay_sum = delay_max = late_fields = 0;
+            }
+        }
+#endif
         g_field_start = next;
         g_fields++;
         { void gx_tl(char type, uint32_t a); gx_tl('V', g_fields); }
@@ -332,6 +419,10 @@ static int vi_thread(void* arg) {
          * while the render thread creates its GL context), and no game time passes meanwhile */
         { size_t gx_gp_backlog(void);
           if (gx_gp_backlog()) { atomic_store(&g_det_last_tick, rt_ticks()); } }
+        /* nor while a disc read is copied or waits to complete: the Switch replaying a PC recording fired the
+         * backstop during a 159 ms SD card read, and the replay no longer matched (2026-11-07) */
+        { int di_det_in_progress(void);
+          if (di_det_in_progress()) atomic_store(&g_det_last_tick, rt_ticks()); }
         if (atomic_load(&g_det_last_tick) > det_active) det_active = atomic_load(&g_det_last_tick);
         int netplay_in_session(void);
         int session = netplay_in_session();  /* online: no host-clock backstop, the game just waits */
@@ -346,6 +437,7 @@ static int vi_thread(void* arg) {
                 extern volatile int g_det_bt_req;
                 g_det_bt_req = (int)ld32(0x800000E4u);  /* that thread logs its call chain (sched.c) */
                 int di_det_busy(void); int gx_det_pending(void); size_t gx_gp_backlog(void); int gx_det_parts(void);
+                extern volatile int g_core_preempt[3];
                 rt_log("[det] backstop: running thread %08X in %08X (lr %08X); main %08X state %u, waiting %d vwait %d end %d due %d; "
                        "ready %08X disc %d gp %d pe %d irq %d ctx %08X",
                        ld32(0x800000E4u), g_ppc_cur_fn, g_ppc_cur_lr, g_det_main, g_det_main ? ld16(g_det_main + 0x2C8) : 0,
@@ -356,8 +448,15 @@ static int vi_thread(void* arg) {
         if (ppc_detclock() && (rt_ticks() - det_active < det_limit || session)) {
             mtx_lock(&g_det_lock);
             if (g_det_due < 2) g_det_due++;
-            if (ld32(0x800000E4u) != 0) det_raise();  /* idle: sched.c det_idle hands it over */
+            int idle = ld32(OS_CURRENT_THREAD) == 0;
+            if (!idle) det_raise();  /* idle: sched.c det_idle hands it over */
             mtx_unlock(&g_det_lock);
+#ifdef _WIN32
+            if (idle && !coarse) {
+                void sched_det_wake(void);
+                sched_det_wake();
+            }
+#endif
             continue;
         }
         /* DI0: the retrace interrupt VIInit configures (enable bit 0x1000, status bit 0x8000) */
@@ -375,3 +474,7 @@ void vi_init(void) {
     atomic_store(&g_det_last_tick, rt_ticks());  /* SR_DETCLOCK: the backstop's grace period starts at boot */
     rt_thread_start(vi_thread, NULL);
 }
+
+/* SR_RBTEST (rbtest.c): this device's host-side state, saved and put back */
+#include "rb_io.h"
+size_t vi_rb_io(uint8_t* p, int put) { RB_BEGIN; RB_IO(g_vi); RB_IO(g_field_start); RB_IO(g_fields); RB_IO(g_det_due); RB_IO(g_det_cur); RB_IO(g_det_handed); RB_END; }

@@ -1,41 +1,78 @@
-# State of the `vita` branch (2026-12-28)
+# State (2026-12-28, v0.16.5 · Smooth online races is the release)
 
-Read this at the start of every session. Rewrite it in place at the end of each session (never append). Stories
-behind each line: `grep` the date or topic in [docs/HISTORY.md](docs/HISTORY.md). Durable facts (addresses, `SR_*`
-variables, procedures): [docs/REFERENCE.md](docs/REFERENCE.md) (index of `docs/notes/`).
+**PS Vita port (this fork): read [docs/notes/vita-state.md](docs/notes/vita-state.md) instead.** What follows is the original project's state, as merged.
 
-**This branch is only for the PS Vita.** It left `main` on 2026-11-06; for the PC, Switch, Android and online play read `main`'s
-STATE.md, which is newer than anything that stood here.
+**v0.16.5 is RELEASED (2026-12-28, tag at 7d6a0979; No-PC apps a27abdce, code 64).** Online number still **80**: races with v0.16.3 and v0.16.4.
+Online: two-player HUD flicker, the host's steering from a Grand Prix's second race on, a Grand Prix that waited for A, leaving during the results, skate
+sounds, Shadow's added boards parting a room (HISTORY 12-27 night, 12-28); PS5 finds gear/ and characters/; Turbulence with Y off by default.
+**Run:** a whole online Grand Prix on the maintainer's PC + PS5 (3cc21f02, "it works" but for the wait for A); two PC copies for that one;
+clean installs in Windows Sandbox from the zips, PC and Android.
+**Not run:** No-PC apps, Switch, PS5 from its zip, Linux, Mac, iPhone / iPad (all compiled). **Switch 2: not compiled.**
+**Open:** players kicked from rooms of about five on v0.16.3, no log (ON-53); a guest's lost sounds on a home network (ON-50; its flicker is likely
+ON-56, fixed); an Adreno 618 player's missing rings / boards / turbulence (AN-12, waits for the player); levels 4 / 5 end online with the first
+finish; Blaze missing in a race (not reproduced); Time Attack runs on tracks whose race phase is not 0xE may not be saved (time_trial.c).
+**Next release may take in** Sonic's Chaos Emerald ability (`claude/dhedge-flight`), Super Shadow after Super Sonic is balanced: ask first.
 
-## Rules for this branch (the fork owner)
+**v0.16.4 (2026-12-27, tag at e9d9673d):** requests to the online server are repeated; the boost bar with a texture pack.
 
-- Before every commit and push: no game file in the change, and none in the repository (CLAUDE.md rules 1-2). Whole history of `main` and
-  `vita` checked 2026-12-28 (8,388 file versions against every file of the disc): none.
-- GitHub's own check (`no game data`) is red on every push here, as on the original repository: its `--history` step meets the author's
-  pictures (old versions, and `main`'s, which this branch's list does not know). This fork's own commits: 147 file versions, 0 refused.
-- Before any pull request to the author (none is planned; the port is for the owner's own use): merge the newer `main`, run
-  `tools/vita/check_separate.py` against it, build Switch and Android, build from a fresh clone, say that an agent wrote it.
-- The app (.vpk) holds game code and pictures: never published or shared.
-- The Vita is used only after the owner says yes, each round: test app files, open / close the app, fetch results. Captures stay local.
-- Vita code (graphics, controls, sound, saves, files) stays apart from game code, so that a decompilation could reuse it.
+**v0.16.3 (2026-12-26 night, tag at 1fdc437e):** slowdown reports, Blaze's model, character select, type gears, turbulence, HUD, cheats. Number 80.
 
-## Where it stands (PCH-1101, 3.65, CPU 500 / GPU 222; details: docs/notes/vita-research.md)
+**v0.16.2 (2026-12-26 evening, tag at 53a91cc5):** the host stuck after a race, Audio Room songs. Online number 79.
 
-- **Speed with the full picture, 30 fps mode: 75 % (1P demo, 22.5 fps) and 73 % (2P demo, 21.9 fps)** [tested 2026-12-28, one run; the run before
-  gave 71 / 77 %]. The game thread is the limit: 21.1 / 21.6 ms per step, 16.7 needed. Sending ~5-9 ms, GPU ~20-24 ms per frame.
-- **The Vita's code is apart** (2026-12-28): `VITA_PORT`, `runtime/src/vita/`, `gcrecomp.py --vita`. The other versions compile the author's text
-  (`tools/vita/check_separate.py`: 0 files differ); normal PC build: 11,306 RAM hashes and 74 captures identical [tested on the PC].
-- The fast recompiled code is the Vita build's default now (same files as the variant tested on the Vita). The site list is local.
-- Stages 1-5 (kept geometry, compact vertices, first picture): **done**.
-- Stage 6 (textures, materials): tested on the Vita. Constant alpha in two passes works; the gate (no shader compiled in a race) was missed by one
-  material at the end of the 2P race, now in the list. **Implemented, not run on the Vita**: the title menu's flicker (`flat_depth`) and the shaders
-  that were compiled again at every start (6.6 s).
-- App: name "Sonic Riders", icon and LiveArea from the player's disc: **implemented, not installed yet**.
+**v0.16.1 (2026-12-26 afternoon, tag at 5b35f547):** the Cheats page, Silver and Blaze from every installer.
+**Rule:** players may delete their Zero Gravity image; no later version may ask for it again.
 
-## Next
+**v0.16.0 is RELEASED (2026-12-26, tag at 3a6a5369; No-PC apps from 424d077c, app code 56).** Online number **78**: it cannot
+race with v0.15.7 or older. Guides, website (gh-pages) and v0.15.7's "newer version" line are updated. Older details of
+every feature: docs/HISTORY.md (dates below) and docs/notes/; the long STATE.md of before is in git at 679036e0.
 
-1. One Vita round (ask first; the owner installs the new .vpk): name, icon, LiveArea; menu frames 2100-2115 and 2400-2415 without holes; start-up
-   time; no "was not ready" line in the races (stage 6's gate).
-2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, controls, saves.
-3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
-4. Wishes of the owner: PlayStation button icons (the disc holds PS2 cross, triangle, circle), full-screen 16:9 and native 960x544.
+## What was run from the release (docs/HISTORY.md 2026-12-26, morning)
+
+- **Cold installs PASS:** Mac from the final zip; S23 No-PC app over an older one; Windows Sandbox PC + Android from e77c9219
+  (the release differs by the added boards' `trails` key and Black Shot II's files).
+- **PC + Mac + S23 + OLED Switch, real server, 3 races on state sync:** the same places on all four, no desync. Switch
+  handheld (CPU 1785 / GPU 614 / MEM 2133) 29-60 fps, median about 53; Mac and S23 median 59.9.
+- **Compiled only:** Switch 2, PS5 (from its zip), iPhone / iPad, 32-bit Android. Linux: an earlier commit started in WSL.
+- **Not tested:** Switch docked, eight players in one room, separate networks by hand, split screen with One-tap grind.
+
+## New in v0.16.0 (all **released**; "accepted" = the user played it and said so)
+
+- **Zero-Delay Online (state sync)** in Free Race, World Grand Prix, Tag Mode and Survival rooms; Story rooms and the menus stay
+  lockstep, `SR_SS=0` on the host = lockstep races. The original Switch is online again (rooms of up to four).
+  docs/notes/state-sync.md. Survival's hits and knock-outs untested.
+- **Silver and Blaze**, built from the player's Zero Gravity disc by the Windows launcher or the No-PC Android app; a room
+  where not everyone has them races without them. docs/notes/custom-characters.md.
+- **Black Shot and Black Shot II** for Shadow (accepted); gear.ini `trails` places an added board's trail lights.
+- **Running Gear:** hold to boost, boost bar, 10 % more of each stat, 20 % more air. docs/notes/running-shoes.md.
+- **Achievements** (own_ach.c; docs/notes/achievements-list.md): offline; the pictures come from the user, none ship yet.
+- **Turbulence with Y** (accepted; off by default since v0.16.5), **One-tap grind** (accepted on PC, off by default), rear-view icons online,
+  RecompLauncher support (tested with a script in its place only), the Steam start fix (not tried inside Steam).
+
+## Known problems
+
+- **PowerVR driver crash:** worked around in v0.16.2, not tried on such a phone. PC-11 (tracks load late): no log.
+- **Story rooms stay lockstep:** a lost story race left the machines at different places of the way back to the menu.
+- A six-player room lost every player at once (needs a guest's log); a fifth player falling off the map (not reproduced).
+- Other racers can move unevenly on a shaky line (no smoothing yet). Nothing checks what a machine says about its racer.
+- **Rare hang while booting** (2 of 200 starts with 8-11 copies on one PC): guest threads wait in `handoff()` (sched.c). [confirmed]
+- Humans 5-8 show as COM tags. Switch 2: online off until a hardware run.
+- PowerVR phones: start crash and picture size fixed (#45), races can be slow; no such phone here.
+- A replay's checksums differ from the recording for 278 frames from frame 6142 (never the racers). Not looked into.
+- `tools/test_online_room.py` cannot reach a session; use `SR_AUTO_ONLINE` rooms (`tools/test_online_start.py`).
+
+## Next tests and open work
+
+1. The tied-finish menu fault above, then smoother movement of other racers; Story rooms on state sync.
+2. Players' reports on v0.16.0 (Discord #bug-reports, `py -3 tools/gh_inbox.py`); #110 RecompLauncher is open.
+3. Hardware runs: Switch docked, Switch 2 online, PS5 (community tester), iPhone, a real Steam Deck, eight real players.
+4. A stand-in for rooms where not everyone has Silver and Blaze. Before each release open every settings page once
+   (`SR_TEST_MENU=<0-13>`): the Cheats crash was missed that way.
+5. #6 rare "Now Loading" hang after a race: the `[stuck]` log report should catch it (docs/notes/loading-hang.md).
+6. v1.0 scope: #37 volume sliders, music packs; docs/notes/architecture-roadmap.md.
+
+## Release build and test
+
+- `tools/make_release.py --version <v> --flavor <pc|android|switch|switch2|linux|ps5|mac|ios> --extras <content folder>`; the PS5
+  zip needs a clean tree and `--ps5-buildkit`. The content folder is local (142 files) and never in git.
+- PS5 alpha (community port by magatsu_): built each release, not run on hardware by the maintainer.
+- PC zips can be content-checked against the last release before upload; release assets are zips only.

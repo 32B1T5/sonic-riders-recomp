@@ -143,7 +143,7 @@ work. Run on hardware only (Vita3K is not a stand-in: it skips DRAM latency and 
 ## Probe V1a results (2026-11-04, the maintainer's PCH-2000) [confirmed]
 
 Code: branch `vita` (`configure.py --target vita --vitasdk <tools>/vitasdk/vitasdk`, VitaSDK snapshot 2026-10-15 +
-the kubridge package; `runtime/src/platform/vita/`). Installed as `SRNP00001` with vitacompanion `promote`; the
+the kubridge package; `vita/src/`). Installed as `SRNP00001` with vitacompanion `promote`; the
 user's own disc at `ux0:data/sonicriders/game.iso`; `env.txt` with `SR_PERFTEST=1`.
 
 - Clocks: the probe asked CPU 444 but got **CPU 500 / bus 222 / GPU 222 / xbar 166** (the user's lolita500 /
@@ -157,7 +157,7 @@ user's own disc at `ux0:data/sonicriders/game.iso`; `env.txt` with `SR_PERFTEST=
   0.3 = bythos14).
 
 Porting lessons (all fixed on `vita`):
-- VitaSDK newlib ships `threads.h` without its machine part: `runtime/include/compat_vita/threads.h` (pthreads).
+- VitaSDK newlib ships `threads.h` without its machine part: `vita/include/threads.h` (pthreads).
 - `timespec_get` is declared but missing: defined in platform_vita.c (CLOCK_REALTIME, the clock pthreads uses).
 - VitaSDK's pthread works only on threads it created: host threads via `pthread_create`, not
   `sceKernelCreateThread` (crash in `pte_osSemaphoreCancellablePend`).
@@ -217,7 +217,7 @@ plugins), `SR_PERFTEST=1`, probe without renderer. Run-to-run spread is ~5-10%.
 - **Hang found and fixed:** with the profiler thread on core 1 the game hung in 3 of 3 runs at a scene change:
   the null renderer stayed in `cnd_wait` after a broadcast (stall dump: GP thread "handing a frame to the
   renderer", renderer waiting, a frame pending). A lost wake-up in VitaSDK's pthread condition variable
-  [likely]. Fix: `cnd_wait` in compat_vita/threads.h wakes every 5 ms (callers re-check their condition);
+  [likely]. Fix: `cnd_wait` in vita/include/threads.h wakes every 5 ms (callers re-check their condition);
   r7 then ran through. Stall dumps now show the GP thread's phase, the decode helper and the null renderer.
 
 ## Per-thread CPU, uncached vertex arrays, grouped globals (2026-11-04, session 3)
@@ -236,7 +236,8 @@ setting: 1P 23.9 and 21.4 steps/s), so single A/B runs below are [uncertain].
 - **Uncached frame vertex arrays** (null_vita.c, default; `SR_VITA_UNCACHED=0` for the heap): what GPU vertex
   memory will be. A/B on one build: 1P 21.3 -> 23.9 steps/s, guest CPU 46.0 -> 40.9 ms/step; a repeat gave
   21.4 [uncertain]. A frame that outgrows its 64K vertices moves to the heap (logged).
-- **Grouped entry globals** (`g_ppc_hot` in ppc.h: cur_fn, cur_lr, trace, preempt): one address load per
+- **Grouped entry globals** (gone since the merge with v0.16.5, which keeps separate globals; `PPC_NO_ENTER` skips most of them)
+  (`g_ppc_hot` in ppc.h: cur_fn, cur_lr, trace, preempt): one address load per
   function entry instead of four (8 -> 2 instructions), code -0.8%. Speed change not measurable through the
   noise [uncertain]. PC perf test unchanged (full speed, 59.9 fps both demos; a first PC run at 27 fps 2P was the
   PC being busy: an older build gave 43.7 fps then, the repeat 59.9).
@@ -247,7 +248,7 @@ setting: 1P 23.9 and 21.4 steps/s), so single A/B runs below are [uncertain].
 
 ## Probe V1b results (2026-11-04) [confirmed]
 
-`tools/vita/gxmbench/` (own code, `python tools/vita/gxmbench/build.py --vitasdk <dir>`, title SRNP00002,
+`vita/tools/gxmbench/` (own code, `python vita/tools/gxmbench/build.py --vitasdk <dir>`, title SRNP00002,
 log `ux0:data/gxmbench/log.txt`). CPU 500 / GPU 222 / xbar 166. One scene of 7,000 draws, 8 vertices each, own
 vertex stream + two vec4 vertex uniforms per draw, shaders compiled on the device with libshacccg (SDK 3.0.0):
 
@@ -427,7 +428,7 @@ No renderer, CPU 500 / bus 222 / GPU 222 / xbar 166, `SR_PERFTEST=1`. Game threa
 
 ## Cheaper recompiled code for the game thread (2026-12-27, PCH-1101)
 
-**Where the instructions go** (tools/vita/codecost.py: block counts from a PC run of the 1P demo race x the Vita objects; game code
+**Where the instructions go** (vita/tools/codecost.py: block counts from a PC run of the 1P demo race x the Vita objects; game code
 only) [confirmed]: a drawn step runs 2.48 M PowerPC instructions, 5.6 ARM instructions each in the five hot files. The time is flat (top
 function 7 %), so no single rewrite helps. About 855,000 loads and stores per step only ever see cached RAM and 34,000 do not; each of
 them paid for the device test and the address mask.
@@ -473,7 +474,7 @@ them paid for the device test and the address mask.
 **Fault handler** (`fault_vita.c`, kubridge abort handler) [confirmed on the console: `SR_VITA_FAULTTEST=1`, 0 errors, 11 of 11 faults
 redone, 2.9 us each]. An unchecked access to a device or to the uncached mirror faults; the handler decodes the Thumb-2 load or store, does
 it through `ld32`/`st32` and goes on. The decoder agrees with the disassembler on 25,667 distinct instructions of the hot files
-(`tools/vita/fault_test.py`). No real access of the demo race has needed it yet.
+(`vita/tools/fault_test.py`). No real access of the demo race has needed it yet.
 - It only works where nothing is mapped: a wrong access must fault. With the window at 0x90000000 the uncached mirror fell on system blocks
   at 0xD0001000-0xD0040000 and passed silently; the window is now at **0x91000000**. kubridge cannot reserve the mirror's range
   (0x80024804), so `check_unmapped` looks at start (12 ms) and every 10 s and stops the program if something appears there.
@@ -527,7 +528,7 @@ Same program, runs 44-47 alternated, 30 fps mode, no renderer, CPU 500 / bus 222
 
 ## First picture: GXM renderer in plain colours (stage 5, 2026-12-27, PCH-1101) [confirmed in one run, 1P race]
 
-`runtime/src/platform/vita/gxm_vita.c`, on the render thread (core 1). Vertex or material colour times the average colour of the
+`vita/src/gxm_vita.c`, on the render thread (core 1). Vertex or material colour times the average colour of the
 draw's first texture; matrices, depth, blending and culling are the game's. The 640 x 528 picture is shown 4:3. Eleven shaders are
 compiled at start with `ur0:data/libshacccg.suprx` (1.1 s); without that file the app runs on without a picture.
 
@@ -590,18 +591,36 @@ one new one was met at the end of the 2P race (320 ms). Two causes found, **fixe
 
 ## Building it, and keeping it apart
 
-- `python configure.py --target vita ...` defines `VITA_PORT`: `runtime/src/vita/` takes the place of the shared files with the same name, small
+- `python configure.py --target vita ...` defines `VITA_PORT`: `vita/src/runtime/` takes the place of the shared files with the same name, small
   additions elsewhere stand under `#ifdef VITA_PORT`, `ppc.h` includes `ppc_vita.h`, and `gcrecomp.py --vita` writes its code to `build/gen_vita`.
 - `--target host --vita-port`: the PC program with the same code (`build/host-mingw-vita`), without `PPC_NO_ENTER`, so RAM hashes can be compared.
   For PC pictures with the Vita's opponents: `--gen-opt "2 -DPPC_NO_ENTER"`.
-- `python tools/vita/check_separate.py [<author's commit>]`: without the `VITA_PORT` blocks every shared runtime file must be the author's text.
-- Icon and LiveArea come from the title screen's file (`TSTS`) of the disc image in `baserom/`, made while building (`tools/vita/livearea.py`).
-  They, and any .vpk, are game data: never commit or share. The Vita accepts only 8-bit palette PNGs of the exact sizes.
+- `python vita/tools/check_separate.py [<author's commit>]`: without the `VITA_PORT` blocks every shared runtime file must be the author's text.
+- Icon and LiveArea come from the project's fan-made icon (`setup/icon.png`, credited in README), made while building (`vita/tools/livearea.py`).
+  Any .vpk holds game code: never commit or share. The Vita accepts only 8-bit palette PNGs of the exact sizes.
+
+### Merging the author's newer `main`
+
+- Merge into a test branch, with the real common commit as the base for the copies too: `git merge-file <ours in vita/src/runtime> <base> <theirs>`, base =
+  `git merge-base`. An older author commit as base silently drops our own lines.
+- New shared files compile for the Vita as they are; what they lack goes in `platform_vita.c` (`platform_restart_online`) or
+  `vita/include/` (`SDL.h`: text input, for menu.cpp).
+- Picture-level extras of the author (own view, wide HUD, boost and charge gauges, solo camera) work on full `GxVertex` arrays; `expand_compact`
+  rebuilds them on the PC, the Vita skips these extras. The Metal City colour lift (`GX_XR_GRADE`) is not in the Vita's shaders: the game's own colours.
+- Then: `check_separate.py` (set `BASE` to the merged commit), both PC builds over the demo route (RAM hashes, 74 captures; `SR_NOTIP=1`, or
+  the start-up tip covers the first captures by wall clock), the generated shaders (`SR_GENSHADER=1`), the Vita build.
 
 **Disc archives and button icons:** most files start with 0x80000001, the unpacked size (big-endian) and 24 zero bytes; then a bit stream: 0 + 8-bit
 literal, or 1 + 8-bit distance + 8-bit length. Every file unpacks exactly [confirmed]. The USA disc still holds the other consoles' button
 icons: the character-select sheet (`TSGME`) has PS2 cross, triangle, circle and Xbox A, Y beside the GameCube ones; the race HUD sheet
 (`GTSE`) has a PS2 circle and an Xbox B. No square found; not every picture was inspected.
+
+**Controls, for the stage that adds them:** the author's PS5 port already has the PlayStation layout (`ps5/src/input_ps5.c`, the same as `input_sdl.c`):
+Cross / Circle / Square / Triangle = A / B / X / Y, R1 = Z, L2 / R2 = L / R. The Vita's L and R = L and R. Z is not used by the original game (its manual, not checked in the
+code [likely]), only by extras of the author's, so it can go on Select, if the settings menu (held Back elsewhere) finds a place too. `ps5/` holds no
+button pictures. The author's two button prompts (`turb_y_icon.h`, `boost_b_icon.h`) are GameCube icons from Xelu's CC0 pack (README credits), and a setting
+for button icons per controller was never built (HISTORY.md). Decided 2026-12-28: the PlayStation icons will come from the same Xelu pack (check
+the licence in the pack itself when it is downloaded; credit in README as the author does).
 
 ## Extra round: texture lookups (2026-12-27, PCH-1101) [confirmed, three runs each]
 
@@ -649,7 +668,7 @@ Same build, runs alternated `SR_VCACHE=1` / `0`, `SR_PERFTEST=1`, CPU 500 / bus 
 ## Second Vita: first run (2026-12-27, PCH-1101, firmware 3.65) [confirmed, one run]
 
 Same probe (branch `vita`, no renderer), VitaSDK snapshot 2026-12-26 (GCC 15.2.0), granted clocks **CPU 444 / bus 222 /
-GPU 222 / xbar 166**, no overclock. The game loads from the user's ISO and both demo races finish.
+GPU 222 / xbar 166**, no overclock. The game loads from the ISO and both demo races finish.
 
 | | Game ms per step, mean / median / p95 | Steps/s | GP thread per drawn frame (busy race windows) |
 | --- | --- | --- | --- |

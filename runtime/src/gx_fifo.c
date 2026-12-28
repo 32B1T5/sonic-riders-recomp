@@ -15,6 +15,7 @@
  *    SR_GX_SYNC=1 parses on the game thread instead, as before (comparisons, debugging).
  *
  * Command formats follow YAGCD / Dolphin's OpcodeDecoding and VertexLoader (vertex sizes). */
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,13 +24,14 @@
 #include "gx.h"
 #include "gx_render.h"
 #include "runtime.h"
+#include "rr_anim.h"
+uint32_t g_ep_mtx[4][32][12];  /* Player Entry model matrices, by seat (rr_anim.c entry_view_measure) */
+_Atomic int g_ep_n[4];
 
 #define OS_INTERRUPT_PI_PE_TOKEN  18
 #define OS_INTERRUPT_PI_PE_FINISH 19
 
 GxState g_gx;
-/* what the GP thread is doing, for stall dumps (gx_gp_dump below) */
-volatile int g_gp_phase;
 
 /* ---- PI FIFO ---- */
 static uint32_t g_pi_base, g_pi_end, g_pi_wptr;  /* physical; wptr bit 26 = wrapped */
@@ -166,9 +168,7 @@ static void pe_finish(void) {
             if (d > atomic_load(&g_dd_max)) atomic_store(&g_dd_max, d);
         }
     }
-    g_gp_phase = 5;
     mtx_lock(&g_pe_lock);
-    g_gp_phase = 1;
     gx_tl('F', 0);
     int ppc_detclock(void);
     if (ppc_detclock()) {  /* SR_DETCLOCK: the status and the interrupt wait for gx_det_deliver */
@@ -185,9 +185,7 @@ static void pe_finish(void) {
 
 static void pe_token(uint16_t token, int irq) {
     gx_decode_sync();
-    g_gp_phase = 6;
     mtx_lock(&g_pe_lock);
-    g_gp_phase = 1;
     gx_tl('T', token | (unsigned)irq << 16);
     int ppc_detclock(void);
     if (ppc_detclock()) {  /* SR_DETCLOCK: the register, status and interrupt wait for gx_det_deliver */
@@ -275,17 +273,83 @@ static void load_bp(uint32_t v) {
 void gx_state_dirty(void);
 
 static void load_xf(uint32_t addr, const uint8_t* data, uint32_t n) {
+    if (addr == GX_XF_AIR_SHOE && (n == 13 || n == 25)) {
+        uint32_t matrix[12], bend[12];
+        for (int i = 0; i < 12; ++i) matrix[i] = rd32(data + 4 * i);
+        for (int i = 0; n == 25 && i < 12; ++i) bend[i] = rd32(data + 52 + 4 * i);
+        gx_draw_air_shoe(matrix, rd32(data + 48), n == 25 ? bend : NULL);
+        return;
+    }
+    if (addr == GX_XF_CUSTOM_POSE && n == 4 && rd32(data + 4) == 0xFFFFFFFFu) {  /* the racer's state and its clock */
+        void gx_custom_racer_state_set(unsigned racer, int state_id, uint32_t time_bits);
+        gx_custom_racer_state_set(rd32(data), (int)rd32(data + 8), rd32(data + 12));
+        return;
+    }
+    if (addr == GX_XF_CUSTOM_POSE && n >= 2 && n == 2 + rd32(data + 4) * 24u) {
+        void gx_custom_racer_pose_set(unsigned racer, unsigned nodes, const uint8_t* words);
+        gx_custom_racer_pose_set(rd32(data), rd32(data + 4), data + 8);
+        return;
+    }
+    if (addr == GX_XF_CUSTOM_RACER && n == 31) {
+        uint32_t matrix[24], w[5];
+        float v[5];  /* time, then the game's blend: phase of the current clip, phase of the next, weight of the next */
+        for (int i = 0; i < 24; i++) matrix[i] = rd32(data + 4 * i);
+        w[0] = rd32(data + 104); w[1] = rd32(data + 112); w[2] = rd32(data + 116); w[3] = rd32(data + 120);
+        memcpy(v, w, 4 * sizeof(float));
+        void gx_draw_custom_racer(const uint32_t* board, const uint32_t* ground, unsigned racer, int anim_id, float time,
+                                  int anim_from, float phase_from, float phase, float weight);
+        gx_draw_custom_racer(matrix, matrix + 12, rd32(data + 96), (int)rd32(data + 100), v[0], (int)rd32(data + 108), v[1], v[2], v[3]);
+        return;
+    }
+    if (addr == GX_XF_BOOST_AURA && n == 14) {
+        uint32_t matrix[12];
+        for (int i = 0; i < 12; i++) matrix[i] = rd32(data + 4 * i);
+        uint32_t style = rd32(data + 52);
+        gx_draw_boost_aura(matrix, rd32(data + 48), (style >> 2) & 7u, style & 3u, style >> 8);
+        return;
+    }
     int changed = 0;
+    uint32_t cw[12];
+    int cam = (n == 12 && addr < 0x78) || (n == 9 && addr >= 0x400 && addr < 0x460);
+    if (cam) {
+        for (uint32_t i = 0; i < n; i++) cw[i] = rd32(data + 4 * i);
+        unsigned seat = (g_gx.xf_reg[GX_XR_ENTRY_PREVIEW] & ~GX_ENTRY_PREVIEW_AIR_SHOES) >> GX_ENTRY_PREVIEW_SEAT_SHIFT;
+        if (n == 12 && addr < 0x78 && seat >= 1 && seat <= 4) {
+            unsigned player = seat - 1;
+            int count = g_ep_n[player];
+            if (count < 32) {
+                memcpy(g_ep_mtx[player][count], cw, sizeof cw);
+                g_ep_n[player] = count + 1;
+            }
+        }
+    }
     for (uint32_t i = 0; i < n; i++, addr++) {
-        uint32_t v = rd32(data + 4 * i);
+        uint32_t v = cam ? cw[i] : rd32(data + 4 * i);
         if (addr < 0x1000) {
             if (g_gx.xf_mem[addr] == v) continue;
             g_gx.xf_mem[addr] = v;
             g_gx.xfm_dirty |= 1u << ((addr >> 6) & 31);
             changed = 1;
-        } else if (addr < 0x1100 && (addr < 0x1000 + GX_XR_FOV || addr > 0x1000 + GX_XR_WIDE_FLAGS)) {
+        } else if (addr < 0x1100 && (addr < 0x1000 + GX_XR_ASPECT || addr > 0x1000 + GX_XR_WIDE_FLAGS)) {
             if (g_gx.xf_reg[addr - 0x1000] == v) continue;
             g_gx.xf_reg[addr - 0x1000] = v;
+            if (addr - 0x1000 == GX_XR_RACER && !v) { void gx_racer_draw_ended(void); gx_racer_draw_ended(); }
+            g_gx.regs_dirty = 1;
+            changed = 1;
+        }
+    }
+    /* a perspective projection the game built with an earlier screen setting: the current width
+     * (settings.c settings_projection_fix) */
+    uint32_t first = addr - n;
+    if (first <= 0x1020 && addr > 0x1022 && g_gx.xf_reg[0x26] == 0) {
+        float p0, p2;
+        memcpy(&p0, &g_gx.xf_reg[0x20], 4);
+        memcpy(&p2, &g_gx.xf_reg[0x22], 4);
+        float settings_projection_fix(float built);
+        float fx = p0 != 0.0f ? settings_projection_fix(fabsf(p2 / p0)) : 1.0f;
+        if (fx != 1.0f) {
+            p0 *= fx;
+            memcpy(&g_gx.xf_reg[0x20], &p0, 4);
             g_gx.regs_dirty = 1;
             changed = 1;
         }
@@ -297,13 +361,21 @@ static void load_xf(uint32_t addr, const uint8_t* data, uint32_t n) {
 /* SR_DFF (gx_dff.c): memory the GP reads, recorded with the frame */
 void gx_dff_memory(uint32_t addr, uint32_t size);
 extern int g_dff_active;
+/* stream positions (bytes ever written to the GP stream, as the game thread wrote them): rr_anim.c marks where a
+ * racer's override starts and ends; an indexed matrix load parsed between the two marks takes its matrices (the
+ * GP thread parses later than the game thread writes, so a flag set on the game thread would be wrong here) */
+static uint64_t g_stream_w;     /* game thread: bytes submitted to the GP parser */
+static uint64_t g_fed;          /* GP side: bytes fed to the parser */
+static uint64_t g_cmd_pos;      /* GP side: stream position of the top-level command being run */
+static uint64_t g_parse_base;   /* GP side: stream position of g_pend[0] */
 static void load_indexed(int array, uint32_t v) {
     uint32_t index = v >> 16, n = ((v >> 12) & 0xF) + 1, addr = v & 0xFFF;
     uint32_t base = g_gx.cp[0xA0 + 12 + array] & 0x3FFFFFFF, stride = g_gx.cp[0xB0 + 12 + array] & 0xFF;
     uint32_t src = 0x80000000u | (base + index * stride);
     if (g_dff_active) gx_dff_memory(src, n * 4);
     for (uint32_t i = 0; i < n && addr + i < 0x1000; i++) {
-        uint32_t w = ld32(src + 4 * i);
+        uint32_t w;
+        if (!rr_anim_read(g_cmd_pos, src + 4 * i, &w)) w = ld32(src + 4 * i);  /* rr_anim.c */
         if (g_gx.xf_mem[addr + i] == w) continue;
         g_gx.xf_mem[addr + i] = w;
         g_gx.xfm_dirty |= 1u << (((addr + i) >> 6) & 31);
@@ -335,6 +407,7 @@ static size_t parse(const uint8_t* p, size_t len, int depth) {
     while (i < len) {
         if (g_dff_active && depth == 0 && i > mark) gx_dff_cmd(p + mark, i - mark);
         mark = i;
+        if (depth == 0) g_cmd_pos = g_parse_base + i;
         uint8_t cmd = p[i];
         size_t left = len - i;
         if (cmd == 0x00) { i++; continue; }                             /* NOP */
@@ -402,7 +475,9 @@ unsigned long long g_pipe_stores, g_pipe_bytes;  /* for the [perf] line */
 
 static void gp_feed(const uint8_t* p, size_t n) {
     pend_push(p, n);
+    g_fed += n;
     if (g_pend_len < g_need) return;  /* the command being written is not complete yet */
+    g_parse_base = g_fed - g_pend_len;
     size_t used = parse(g_pend, g_pend_len, 0);
     if (used) {
         memmove(g_pend, g_pend + used, g_pend_len - used);
@@ -419,22 +494,15 @@ static size_t g_tail_seen;          /* the game thread's last look at g_ring_tai
 static mtx_t g_gp_lock;
 static cnd_t g_gp_cv, g_space_cv;
 static int g_gx_async = 1;
+uint64_t gx_render_wait_total(void);  /* gx_render.c: GP-thread ticks spent waiting for the render thread, ever */
+static _Atomic uint64_t g_gp_wait;     /* those waits, since the last gx_gp_wait_ticks() */
 uint64_t gx_gp_busy_ticks(void) { return atomic_exchange(&g_gp_busy, 0); }
+uint64_t gx_gp_wait_ticks(void) { return atomic_exchange(&g_gp_wait, 0); }
 static _Atomic uint64_t g_gp_busy_all;  /* never reset (frame_pacing.c measures it per frame) */
 uint64_t gx_gp_busy_total(void) { return atomic_load_explicit(&g_gp_busy_all, memory_order_relaxed); }
 /* FIFO bytes written but not yet processed by the GP thread (0 in synchronous mode) */
 size_t gx_gp_backlog(void) {
     return atomic_load_explicit(&g_ring_head, memory_order_relaxed) - atomic_load_explicit(&g_ring_tail, memory_order_relaxed);
-}
-
-/* what the GP thread is doing, for stall dumps (gx_gp_dump): 0 waiting for bytes, 1 parsing, 2 waiting
- * for the vertex decode helper (gx_render.c) */
-void gx_gp_dump(void) {
-    rt_log("[gx] GP ring: written %llu, parsed %llu (backlog %u), GP thread %s, sleeping flag %d, write-gather %d bytes",
-           (unsigned long long)atomic_load(&g_ring_head), (unsigned long long)atomic_load(&g_ring_tail), (unsigned)gx_gp_backlog(),
-           g_gp_phase == 0 ? "waiting for bytes" : g_gp_phase == 1 ? "parsing" : g_gp_phase == 2 ? "waiting for the decode helper" :
-           g_gp_phase == 3 ? "waiting for a free frame" : g_gp_phase == 4 ? "handing a frame to the renderer" : "waiting for the PE lock",
-           atomic_load(&g_gp_sleeping), g_wg_n);
 }
 
 #define KICK_BYTES 32768u
@@ -492,7 +560,6 @@ static int gp_thread(void* arg) {
         size_t tail = atomic_load_explicit(&g_ring_tail, memory_order_relaxed);
         size_t head = atomic_load_explicit(&g_ring_head, memory_order_acquire);
         if (head == tail) {
-            g_gp_phase = 0;
             mtx_lock(&g_gp_lock);
             atomic_store(&g_gp_sleeping, 1);
             /* a short timed wait: the producer wakes this thread only per batch and at sync points */
@@ -510,15 +577,18 @@ static int gp_thread(void* arg) {
         size_t off = tail & (RING_SIZE - 1), n = head - tail;
         if (n > RING_SIZE - off) n = RING_SIZE - off;  /* up to the end of the ring; the rest next time */
         if (n > 65536) n = 65536;
-        uint64_t t0 = rt_ticks();
-        g_gp_phase = 1;
+        uint64_t t0 = rt_ticks(), w0 = gx_render_wait_total();
         gp_feed(g_ring + off, n);
         if (gp_slow > 1.0) {  /* SR_GPSLOW: emulate a slower CPU (the Switch) on the PC */
             uint64_t until = t0 + (uint64_t)((rt_ticks() - t0) * gp_slow);
             while (rt_ticks() < until) {}
         }
         {
-            uint64_t d = rt_ticks() - t0;
+            /* work only: the time gx_render.c spent waiting for the render thread (a free frame, or the
+             * previous frame still not taken) is back-pressure from the GPU, counted on its own */
+            uint64_t w = gx_render_wait_total() - w0, d = rt_ticks() - t0;
+            d = d > w ? d - w : 0;
+            atomic_fetch_add_explicit(&g_gp_wait, w, memory_order_relaxed);
             atomic_fetch_add_explicit(&g_gp_busy, d, memory_order_relaxed);
             atomic_fetch_add_explicit(&g_gp_busy_all, d, memory_order_relaxed);
         }
@@ -609,7 +679,23 @@ static void pipe_write(uint32_t v, int size);
 /* the write-gather buffer (see pipe_flush below) */
 static uint8_t g_wg[32 + 4];  /* room for a store that crosses the 32-byte boundary */
 static int g_wg_n;
+/* rr_anim.c replaces a racer's bone matrices on their way to the GP (render only). Guest RAM must keep the
+ * game's bytes (the FIFO is in RAM, and RAM is checksummed for online play): these are the game's bytes at
+ * buffer offsets whose GP copy was replaced; burst_out writes them to RAM instead. */
+static struct { uint8_t off, byte; } g_wg_fix[48];
+static int g_wg_nfix;
+static void wg_fix(int at, uint32_t orig) {
+    for (int k = 0; k < 4 && g_wg_nfix < 48; k++) {
+        g_wg_fix[g_wg_nfix].off = (uint8_t)(at + k);
+        g_wg_fix[g_wg_nfix++].byte = (uint8_t)(orig >> (24 - 8 * k));
+    }
+}
 void gx_pipe_write(uint32_t v, int size) {
+    if (g_rr_pipe) {
+        uint32_t orig = v;
+        rr_anim_pipe(&v, size);
+        if (v != orig) wg_fix(g_wg_n, orig);
+    }
     /* the common case first (most of the ~50,000 stores a busy frame makes): a word that neither
      * follows a BP prefix byte (tlut_watch has nothing to do) nor completes a burst */
     if (size == 4 && !g_prev_bp_prefix && g_wg_n <= 24) {
@@ -657,7 +743,30 @@ static void pipe_write(uint32_t v, int size) {
     }
 }
 
-static void burst_out(const uint8_t* b, int size) {
+uint64_t gx_cmd_pos(void) { return g_cmd_pos; }
+uint64_t gx_stream_pos(void) {
+    return g_stream_w + ((CP_CR & 0x11) == 0x11 ? (unsigned)g_wg_n : 0);
+}
+/* Keep the producer's draw boundaries in the same byte stream as gx_cmd_pos().
+ * Host markers reach the parser. Bursts recorded into a display list only reach RAM. */
+static void gp_submit(const uint8_t* data, size_t size) {
+    g_stream_w += size;
+    if (g_gx_async) ring_push(data, size);
+    else gp_feed(data, size);
+}
+static void burst_out(const uint8_t* gp, int size) {
+    const uint8_t* b = gp;  /* what RAM gets: the game's bytes */
+    uint8_t ram[36];
+    if (g_wg_nfix) {
+        memcpy(ram, gp, (size_t)size);
+        int keep = 0;
+        for (int i = 0; i < g_wg_nfix; i++) {
+            if (g_wg_fix[i].off < size) ram[g_wg_fix[i].off] = g_wg_fix[i].byte;
+            else { g_wg_fix[keep] = g_wg_fix[i]; g_wg_fix[keep++].off = (uint8_t)(g_wg_fix[i].off - size); }
+        }
+        g_wg_nfix = keep;
+        b = ram;
+    }
     /* into RAM at the PI write pointer: in one piece unless the FIFO wraps inside this burst */
     uint32_t w = g_pi_wptr & 0x03FFFFFF;
     uint32_t end = g_pi_end ? (g_pi_end & 0x03FFFFFF) + 32 : 0;  /* end is inclusive of the last 32 bytes */
@@ -678,8 +787,7 @@ static void burst_out(const uint8_t* b, int size) {
         }
     }
     if ((CP_CR & 0x11) == 0x11) {  /* GP read enable + linked: immediate mode */
-        if (g_gx_async) ring_push(b, (size_t)size);
-        else gp_feed(b, (size_t)size);
+        gp_submit(gp, (size_t)size);
     }
 }
 
@@ -759,6 +867,172 @@ int gx_async(void) { return g_gx_async; }
 /* the game thread has nothing to run (sched.c): what it wrote reaches the GP now */
 void gx_pipe_idle(void) { pipe_flush(); }
 
+/* Queue a host presentation register in order with the guest's GX commands.
+ * The guest FIFO RAM and write pointer receive only the original command bytes. */
+static void gx_presentation_tag(uint8_t reg, unsigned tag) {
+    const uint8_t marker[] = {0x10, 0, 0, 0x10, reg, (uint8_t)(tag >> 24), (uint8_t)(tag >> 16),
+                              (uint8_t)(tag >> 8), (uint8_t)tag};
+    pipe_flush();
+    gp_submit(marker, sizeof marker);
+}
+
+void gx_mode_row(unsigned tag) { gx_presentation_tag(GX_XR_MODE_ROW, tag); }
+void gx_vote_tag(unsigned tag) { gx_presentation_tag(GX_XR_VOTE, tag); }
+void gx_entry_card(unsigned tag) { gx_presentation_tag(GX_XR_ENTRY_CARD, tag); }
+void gx_solo_hud_tag(unsigned tag) { gx_presentation_tag(GX_XR_HUD_SEAT, tag); }
+void gx_shared_standings(unsigned active) { gx_presentation_tag(GX_XR_STANDINGS, active); }
+void gx_shadow_colors(uint32_t object) {
+    static uint32_t previous;
+    if (object == previous) return;
+    previous = object;
+    gx_presentation_tag(GX_XR_SHADOW_COLORS, object);
+}
+
+void gx_racer_tag(unsigned on) {
+    static unsigned previous;
+    if (on == previous) return;
+    previous = on;
+    gx_presentation_tag(GX_XR_RACER, on);
+}
+
+void gx_entry_preview(unsigned active) {
+    if (!active) gx_shadow_colors(0);
+    gx_presentation_tag(GX_XR_ENTRY_PREVIEW, active);
+}
+
+/* bend (optional, 3x4): where the shin puts the shoe's own space, relative to the foot (the cuff follows it) */
+void gx_air_shoe(const float* transform, unsigned side, const float* bend) {
+    const int n = bend ? 25 : 13;
+    uint8_t cmd[5 + 25 * 4] = {0x10, 0, (uint8_t)(n - 1), GX_XF_AIR_SHOE >> 8, GX_XF_AIR_SHOE & 255};
+    uint32_t words[25];
+    memcpy(words, transform, 12 * sizeof(uint32_t));
+    words[12] = side;
+    if (bend) memcpy(words + 13, bend, 12 * sizeof(uint32_t));
+    for (int i = 0; i < n; ++i)
+        for (int b = 0; b < 4; ++b)
+            cmd[5 + 4 * i + b] = (uint8_t)(words[i] >> (24 - 8 * b));
+    pipe_flush();
+    gp_submit(cmd, (size_t)(5 + 4 * n));
+}
+
+void gx_custom_racer_state(unsigned racer, int state_id, float state_time) {
+    uint8_t cmd[5 + 16] = {0x10, 0, 3, GX_XF_CUSTOM_POSE >> 8, GX_XF_CUSTOM_POSE & 255};
+    uint32_t w[4] = {racer, 0xFFFFFFFFu, (uint32_t)state_id, 0};
+    memcpy(&w[3], &state_time, 4);
+    for (int i = 0; i < 4; i++)
+        for (int b = 0; b < 4; b++) cmd[5 + 4 * i + b] = (uint8_t)(w[i] >> (24 - 8 * b));
+    pipe_flush();
+    gp_submit(cmd, sizeof cmd);
+}
+
+/* the base racer's skeleton as the game poses it this frame, for an added character that follows it (motion-map.ini
+ * "follow"): per node its matrix relative to node 0 and its inverse bind matrix (3x4 rows each). Sent right before
+ * that racer's gx_custom_racer_blend. */
+void gx_custom_racer_pose(unsigned racer, unsigned nodes, const float* rel, const float* inv_bind) {
+    static uint8_t cmd[5 + (2 + 160 * 24) * 4];
+    if (!nodes || nodes > 160) return;
+    const uint32_t count = 2 + nodes * 24;
+    cmd[0] = 0x10; cmd[1] = (uint8_t)((count - 1) >> 8); cmd[2] = (uint8_t)(count - 1);
+    cmd[3] = GX_XF_CUSTOM_POSE >> 8; cmd[4] = GX_XF_CUSTOM_POSE & 255;
+    uint8_t* o = cmd + 5;
+    const uint32_t head[2] = {racer, nodes};
+    for (int i = 0; i < 2; i++) { o[0] = (uint8_t)(head[i] >> 24); o[1] = (uint8_t)(head[i] >> 16); o[2] = (uint8_t)(head[i] >> 8); o[3] = (uint8_t)head[i]; o += 4; }
+    for (unsigned k = 0; k < nodes; k++)
+        for (int part = 0; part < 2; part++) {
+            const float* src = (part ? inv_bind : rel) + 12 * k;
+            for (int i = 0; i < 12; i++) {
+                uint32_t w;
+                memcpy(&w, &src[i], 4);
+                o[0] = (uint8_t)(w >> 24); o[1] = (uint8_t)(w >> 16); o[2] = (uint8_t)(w >> 8); o[3] = (uint8_t)w; o += 4;
+            }
+        }
+    pipe_flush();
+    gp_submit(cmd, 5 + count * 4);
+}
+
+void gx_custom_racer(const float* board, const float* ground, unsigned racer, int anim_id, float time) {
+    gx_custom_racer_blend(board, ground, racer, anim_id, time, anim_id, -1.0f, -1.0f, 1.0f);
+}
+
+/* the game's own two-clip state: anim_from at phase_from (seconds on its own clock) blending to anim_id at phase by weight
+ * (1 = all anim_id); a phase below 0 = not known, the clip runs on `time` */
+void gx_custom_racer_blend(const float* board, const float* ground, unsigned racer, int anim_id, float time, int anim_from,
+                           float phase_from, float phase, float weight) {
+    uint8_t cmd[5 + 31 * 4] = {0x10, 0, 30, GX_XF_CUSTOM_RACER >> 8, GX_XF_CUSTOM_RACER & 255};
+    uint32_t words[31];
+    memcpy(words, board, 12 * sizeof(uint32_t));
+    memcpy(words + 12, ground, 12 * sizeof(uint32_t));
+    words[24] = racer;
+    words[25] = (uint32_t)anim_id;
+    memcpy(&words[26], &time, sizeof time);
+    words[27] = (uint32_t)anim_from;
+    memcpy(&words[28], &phase_from, sizeof phase_from);
+    memcpy(&words[29], &phase, sizeof phase);
+    memcpy(&words[30], &weight, sizeof weight);
+    for (int i = 0; i < 31; i++)
+        for (int byte = 0; byte < 4; byte++)
+            cmd[5 + 4 * i + byte] = (uint8_t)(words[i] >> (24 - 8 * byte));
+    pipe_flush();
+    gp_submit(cmd, sizeof cmd);
+}
+
+void gx_boost_aura(const float* transform, uint32_t step, unsigned racer, int gold, unsigned flags) {
+    uint8_t cmd[5 + 14 * 4] = {0x10, 0, 13, GX_XF_BOOST_AURA >> 8, GX_XF_BOOST_AURA & 255};
+    uint32_t words[14];
+    memcpy(words, transform, 12 * sizeof(uint32_t));
+    words[12] = step;
+    words[13] = (flags << 8) | ((racer & 7u) << 2) | (unsigned)gold;
+    for (int i = 0; i < 14; i++)
+        for (int byte = 0; byte < 4; byte++)
+            cmd[5 + 4 * i + byte] = (uint8_t)(words[i] >> (24 - 8 * byte));
+    pipe_flush();
+    gp_submit(cmd, sizeof cmd);
+}
+
+/* SR_HUDTASK=1 (debug, presentation only): when the guest's current task (8021C314) changes, cpu.c's dispatch puts
+ * a marker between the game's calls (XF 0x1078 = the first function the new task calls: its callback or first
+ * helper; task slots are reused), so the one-picture view can name what drew an untagged HUD piece
+ * (gx_render.c hudtask_debug). */
+int g_hudtask_debug;  /* 1: SR_HUDTASK (every task named); 2: a Tag Mode room (its split-screen HUD task marked 1); 3: another
+                       * room of two. In 2 and 3 the course map's task is marked GX_HUDTASK_MAP (own view, ownview_frame) */
+/* Tag Mode in a room (netplay.c, every frame). The game's task 8191D498 draws Tag Mode's split-screen dressing over
+ * the whole screen: each pair's shared air capsule on the seam between its two views, the dividing lines, the frames
+ * round each view and their captions. In the one-picture view of a room those stood in the middle of the picture
+ * (testers and a video, 2026-12-25: "texture mess"). Its draws are marked 1 in XF 0x1078 (the vote's tags have bit
+ * 31 set) and left out there (gx_render.c); the player's own air meter at the right edge shows the pair's air. */
+#define TAG_HUD_TASK 0x8191D498u
+#define TAG_HUD_FILL 0x81828758u  /* the capsules' fill bars */
+#define TAG_HUD_TEXT 0x8191F344u  /* their captions (HURRY, CAUTION!, DANGER!) */
+#define MAP_HUD_TASK 0x81818A58u  /* the course map and the racers' heads on it */
+static uint32_t g_hudtask_sent;  /* the mark the draws carry now */
+void gx_hudtask_room(int mode) {  /* 0 no marks, 2 a Tag Mode room, 3 a room of two */
+    if (g_hudtask_debug == 1 || g_hudtask_debug == mode) return;
+    g_hudtask_debug = mode;
+    if (!mode) {
+        g_hudtask_sent = 0;
+        const uint8_t marker[] = {0x10, 0, 0, 0x10, 0x78, 0, 0, 0, 0};
+        pipe_flush();
+        gp_submit(marker, sizeof marker);
+    }
+}
+void gx_hudtask_check(uint32_t target) {
+    static uint32_t last;
+    uint32_t t = ld32(0x8021C314u);
+    if (t == last) return;
+    last = t;
+    if (g_hudtask_debug >= 2) {
+        const uint32_t v = target == MAP_HUD_TASK ? GX_HUDTASK_MAP
+                         : g_hudtask_debug == 2 && (target == TAG_HUD_TASK || target == TAG_HUD_FILL || target == TAG_HUD_TEXT) ? 1u : 0u;
+        if (v == g_hudtask_sent) return;
+        g_hudtask_sent = v;
+        target = v;
+    }
+    const uint8_t marker[] = {0x10, 0, 0, 0x10, 0x78, (uint8_t)(target >> 24), (uint8_t)(target >> 16),
+                              (uint8_t)(target >> 8), (uint8_t)target};
+    pipe_flush();
+    gp_submit(marker, sizeof marker);
+}
+
 /* the CPU FIFO's bounds (PI FIFO base / end, physical): gx_dff.c */
 void gx_pi_fifo_range(uint32_t* base, uint32_t* end) { *base = g_pi_base & 0x03FFFFFF; *end = g_pi_end & 0x03FFFFFF; }
 void gx_dff_init(void);
@@ -766,6 +1040,7 @@ void gx_init(void) {
     gx_dff_init();
     g_gx.bp_mask = 0xFFFFFF;
     mtx_init(&g_pe_lock, mtx_plain);
+    g_hudtask_debug = getenv("SR_HUDTASK") && atoi(getenv("SR_HUDTASK")) > 0;
     if (getenv("SR_GX_SYNC")) {
         g_gx_async = 0;
         rt_log("[gx] SR_GX_SYNC: the FIFO is parsed on the game thread");
@@ -779,3 +1054,7 @@ void gx_init(void) {
     cnd_init(&g_space_cv);
     rt_thread_start(gp_thread, NULL);
 }
+
+/* SR_RBTEST (rbtest.c): this device's host-side state, saved and put back */
+#include "rb_io.h"
+size_t gx_fifo_rb_io(uint8_t* p, int put) { RB_BEGIN; RB_IO(g_pi_base); RB_IO(g_pi_end); RB_IO(g_pi_wptr); RB_IO(g_pi_regs); RB_IO(g_cp_mmio); RB_IO(g_pe_mmio); RB_IO(g_wg); RB_IO(g_wg_n); RB_IO(g_wg_fix); RB_IO(g_wg_nfix); RB_IO(g_prev_bp_prefix); RB_END; }

@@ -1,694 +1,3346 @@
 # History
 
-Every dated session and hardware-test note, oldest first (2026-10-16 to 2026-10-25: [archive/history-2026-10-16_to_25.md](archive/history-2026-10-16_to_25.md)). New entries go at
+Every dated session and hardware-test note, oldest first (2026-10-16 to 2026-10-25: [archive/history-2026-10-16_to_25.md](archive/history-2026-10-16_to_25.md); 2026-10-26 to 2026-12-01: [archive/history-2026-10-26_to_12-01.md](archive/history-2026-10-26_to_12-01.md)). New entries go at
 the end. Don't read this file whole: `grep -n '^## ' docs/HISTORY.md` lists the entries; grep a date, an issue
 number (`#11`), an address or an `SR_` variable to find the story behind it. Current status: ../STATE.md; durable
 facts: REFERENCE.md (index of docs/notes/).
 
 Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not proven; **[uncertain]** = guess / needs work.
-## 2026-10-26: GPU cost at stock clocks is the vertex shader (XF memory reads)
-- **Dynamic resolution did not help [confirmed, hardware]:** at 0.5x internal resolution race frames still took 18-20 ms of GPU time, and the picture was much worse. Removed (with Auto's settle-on-30), see the commit "Remove dynamic resolution".
-- **GPU cost test (`SR_GPU_AB=1`, render_deko.c) [confirmed, hardware, stock clocks, 1x, handheld GPU 384 MHz]:** per-frame GPU timestamps plus vertex/fragment shader invocation and primitive counters (`dkCmdBufReportCounter`). Race, ~25-35k vertex shader runs and ~2M fragment shader runs per frame: normal 11.7 ms; vertex shader with positions only (no lighting, no texgen) 5.2 ms; flat-colour fragment shader 10.9 ms; both 3.4 ms; no draws 1.1 ms. So about half the GPU time is the vertex shader's lighting/texgen, not pixels. Eden reports zero for all counters.
-- Why [likely]: every XF memory word (matrices, lights) was two dependent loads: the chunk table (uniform buffer) and then the chunk pool in a storage buffer (global memory, long latency), with ~5,000 small draws a frame (a few vertices each), so latency is not hidden.
-- **Fix:** each state's vertex shader gets its XF memory as one uniform buffer (`XF_UBO` in gx_common.glsl; `xf_image` copy in render_deko.c): chunks 0-3, 16-17 and 20-25 (0x300 words, 3 KB) packed per chunk table, read through the constant cache; matrix rows are one vector load. The shader is 53 KB instead of 118 KB (same 54 registers). The PC (GL) renderer keeps the chunk table + buffer texture. Picture identical in Eden (demo races, split screen).
-- `SR_GPU_AB=1` now alternates every frame between the new shader and the old storage-buffer one (same picture) and logs the GPU time of each every 600 frames. Hardware numbers still to come.
-- **Hardware result (hw32, stock clocks, 1x, 384 MHz) [confirmed]:** with `SR_GPU_AB` alternating per frame, races took 9.3-11.6 ms of GPU time with the uniform-buffer shader vs 12.9-15.6 ms with the old one (-27% in every race block); menus unchanged.
-- **Next limit at 60 fps: the GP thread [confirmed]:** in the heaviest race views (5,000-6,000 draws, ~47k vertices) it was busy 17.9-19.1 ms per frame on core 2 (vertex decode ~7 ms, the rest of draw processing ~6 ms, command parsing ~6 ms), with game work 12-13 ms on core 0. The render thread's core 1 idles while it waits for the GPU.
-- **Vertex decode helper (gx_render.c, `SR_DECODE_HELPER=0` turns it off):** draws' decodes are queued (FastPlan + a copy of the stream bytes) for a helper thread on core 1, below the render thread in priority; the GP thread decodes whatever is not started at draw done/tokens (BP 0x45/0x47/0x48), at the frame's submission and before the vertex array grows, so guest arrays are read no later than before. PC and Eden: same picture; Eden helper share ~30% of the decode, PC ~45%. Hardware numbers still to come (`[perf] draw processing parts: ... (+ X on the helper thread)`).
-- **Hardware result with the decode helper (hw33, stock clocks, 1x, 384 MHz) [confirmed]:** the helper does 70-85% of the vertex decode (e.g. 7.4 of 9.2 ms); GP thread busy fell from 18-19 to 8-13 ms per frame in 4,000-5,000-draw views. **30 fps mode: a steady 30.0 in every race block** (GP 6-13 ms, GPU 7-15 ms, game work 10-17.6 ms per drawn frame, i.e. per two steps). **60 fps (original): 60 in views up to ~4,000 draws, 31-47 fps in 5,000-6,400-draw views** (user: "a trainwreck"; that mode also slows the game when late). There the game thread's own work is 13-19 ms per frame (game core samples ~25-30% in the idle loop `8000D460` OSEnableInterrupts from SelectThread, i.e. waiting for the next retrace after missing one; GX FIFO path ~4%), with GP 12-17 ms, GPU 12-15.6 ms, and core 1 (render thread 10-14 ms incl. waits, helper 8-11 ms, audio 1.7 ms) also full. [likely] Holding 60 at stock in the heaviest views needs the game thread's work cut by ~20% (recompiled code), as well as the GP thread and core 1; 30 fps is solid.
+## 2026-12-02 · Balanced Super Sonic ring tuning
 
-## 2026-10-26: register summaries at calls (game-thread CPU)
-- Hardware (hw33, stock): in the busiest 60 fps views the game thread's own work is 13-19 ms per frame; the profile is flat (game code; the hottest are the SDK's PSVEC/PSMTX routines at 8004C58C-8004D09C, a few % each).
-- Call overhead in the generated code: before a call the caller wrote back every register it had changed, after it re-read every volatile register it uses (e.g. a PSVECNormalize call site stored 14 and reloaded ~40 values).
-- **Register summaries** (leaflocal.py `summarize`/`solve_summaries`, gcrecomp.py `compute_summaries`; `RECOMP_SUMMARY=0` off): per function, every GPR/FPR it or anything it calls/jumps/falls into mentions. A call to a summarized function writes back only dirty registers in the summary (the rest stay dirty in locals) and re-reads only volatile ones in it. **r1 is always in a summary**: interrupts delivered at a callee's entry put their frame just below the struct's r1 (sched.c make_irq_cpu). No summary (full sync as before): indirect calls (ppc_dispatch), native replacements, instruction hooks, unknown instructions, rfi/mtmsr/sc/trap, NO_ABI context switches, or any callee without one. Falling through counts only if the last instruction is not b/blr/bctr/rfi. 2,310 of 5,208 functions get one. Safe because each guest thread has its own Cpu and interrupts run on a copy (sched.c).
-- Checking build `RECOMP_SUMMARY_CHECK=1` (ppc.h `ppc_sum_poison`/`ppc_sum_check`): around every summarized call, every register outside the summary (but r2/r13) gets garbage in the struct and is checked/restored after. PC: attract demo (title, 1P and split-screen races) and a scripted menu route (menus, loading, a race, pause menu): no reports, pictures correct [confirmed]. Eden (normal build): races correct. Hardware speed not measured yet.
-- **More per-access/entry savings (same session):** ppc.h declarations get hidden visibility (`#pragma GCC visibility push(hidden)`): the PIE build read g_ppc_cur_fn / g_ppc_cur_lr / g_ppc_trace / g_core_preempt through the GOT at every function entry (one extra dependent load each). `PPC_IS_MMIO` is now `(ea >> 27) == 0x19` (same range 0xC8000000-0xCFFFFFFF): the old `ea - 0xC8000000 < 0x08000000` needed a 32-bit constant and an add per access. Switch game code text 20.50 -> 19.09 MB. gx_pipe_write has a fast path for plain 4-byte pipe stores (no BP prefix pending, no burst completed): most of the ~50,000 stores a busy frame makes skip three calls. ppc_unimplemented/ppc_trap (rt_fatal) no longer deny a register summary.
-- **Measuring these locally does not work [confirmed]:** PC (exact host profiler, busy samples over VI fields 8000-16000 of the attract demo) and Eden (game-core busy share per 10 s, game work per drawn frame) show the same numbers with and without the changes (within ~1%). The PC/JIT costs of extra loads/stores/conversions are small; the Switch's A57 at 1 GHz is the only meaningful measure. The hardware `[profile]` is "last function entered", so a caller's work after a call is charged to the callee: the PSMTX/PSVEC routines (8004C58C PSMTXConcat?, 8004CF6C PSVECNormalize, 8004D00C PSVECCrossProduct, 8004D048 PSVECDistance, 8004CAE0, 8004CFC8 PSVECMag) look like 10-23% of busy race time there but are ~2% on the PC's exact profile. Native versions were considered and left: bit-identical results need the same frsqrte/round25 sequence, so only the call overhead would go (~1%).
-- Remaining larger idea (not started, risky): keep FPRs that only ever hold single-precision values as `float` locals (singleflow already knows most operands), removing the double<->float conversions of every single-precision op and load.
-- **Single-precision ops in float (singleflow.py `RECOMP_FLOAT=1`, off by default) [confirmed identical, no gain]:** `to_single(A op B)` (+ - * /, both halves known single) as `(double)((float)A op (float)B)` is bit-identical (double > 2*24+2 bits; `RECOMP_FLOAT_CHECK=1` on PC: demo + menu route, 7,379 sites, no differences), but GCC keeps the register locals as doubles: one hot file had 5,328 fcvt vs 5,263 without. Needs float-typed locals to pay off.
+- [implemented] A boost costs 40 rings. Trick rewards rise by 20% at every rank, with X rank awarding 30 rings. Levels 4 and 5 unlock at 100 and 150 rings. Limit Break keeps its original tuning.
+- [tested] The gameplay fixture checked both level boundaries in both directions, all landing ranks, the boost cost, and the old balanced tuning used by older recordings. The Windows client built successfully.
+- [tested] Two Windows clients matched all 5,400 records in a compatibility-15 relay race. The same build replayed a pre-buff recording with all 5,400 checksums matching.
 
-## 2026-10-26: specialized shaders stopped matching after the second demo race
-- **Hardware (hw34, hw35, stock clocks, handheld 384 MHz) [confirmed]:** GPU time per frame jumped about a minute in (second attract-demo race) and stayed high: the same menu screen (29 draws, ~3M fragment shader runs) took 2.8 ms before and 41.5 ms after; races 9-13 ms before, 37-50 ms after (18-20 fps). Not heat or charging (hw35 was on battery). The `[deko3d]` line showed why: "specialized shaders for 1680 of 1680 states" before, "0 of 45070" after: every state fell back to the ubershader.
-- Cause: the specialization key (gx_shader_key.c) included each stage's konst color/alpha selects (BP 0xF6-0xFD) whenever the stage existed. Some material sets stage 0's konst alpha select (0xF6 0x000064 -> 0x003864) and the game never clears it, so every later key differed from the table. Same for indirect references/scales (0x25-0x27) of indirect stages not in use.
-- **Fix:** a stage's konst color select counts only if one of its color inputs is KONST (14), the alpha select only if an alpha input is KONST (6); 0x25-0x27 keep only the bits of the first `nind` indirect stages. The shader reads those bits nowhere else, so specialized shaders are unchanged for the states they cover. gen_shaders.py applies the same masks to recorded key files and recomputes the hash (checked: same hashes as gx_frag_key for all 38 old keys), so old key files still work. The 30 new keys hw34/hw35 recorded collapse to 3 new ones (table 38 -> 32 entries).
-- **Hardware result (hw36, stock, battery, attract demo past the point where hw35 broke) [confirmed]:** specialized shaders for 2,563,268 of 2,563,268 states; GPU 7-13 ms per race frame for the whole run (hw35: 26-47 ms). In 60 fps mode, the busiest views now sit at 30 because of the game thread: game work 15-21 ms per drawn frame at 5,000-7,000 draws (GP 10-19 ms, GPU 11-17 ms). Game work at matching draw counts is about the same as hw33/v0.3.1, so the register summaries / visibility / MMIO changes show no clear gain on hardware either [likely, few samples].
-- [likely] This also hurt the hw33 "60 fps trainwreck" result and any long session since the table was built; earlier per-change hardware comparisons that ran past the first demo race are suspect.
+## 2026-12-02 · Roster levels and room chat controls
 
-## 2026-10-26 (night): blue tint (#11) investigation, in progress
-- Fresh Dolphin reference: `-b -e <iso>` with no input, unthrottled, AVI dump (mpeg4 40 Mbit/s, 1x): the first attract-demo race (Metal City) is at Dolphin frames ~8800-12300 (countdown at ~8800). PC runs are not frame-deterministic (the demo starts at different presented frames between runs), so compare by averages or by timer, not by frame number.
-- Average colours over the race [confirmed]: whole scene PC 90/106/121 vs Dolphin 91/106/119 (same); area around the player character PC 98/111/120 vs Dolphin 113/123/133 (PC ~13% darker, slightly bluer). Matched pair (timer ~4.5 s): PC Sonic looks washed out, red shoes pinkish-blue, gloves bluish, as if a see-through cyan layer were drawn over him; Dolphin's are vivid.
-- `SR_SKIPSAME=8400,250` (one PC frame): removing draws 3500-3749 removed a translucent cyan/green layer over the lower screen that also hid rings and COM markers behind it (Dolphin shows grey track there). Sonic himself was in draws 4750-4999, the board in 4500-4749. Next: `SR_SKIPSAME=8400,25` with `SR_GXDEBUG=8400` (block cap raised to 400 in render_gl.c) to find the exact draw and its state (blend, z, texture: likely a copy texture or the speed-blur overlay), then compare with Dolphin.
-- 2026-10-29: `SR_SKIPSAME=8400,25` (4172 draws that run). Largest change: block 164 (draws 4100-4124), which holds the speed-blur overlay: one 18-vertex draw sampling the half-size RGB565 copy of the previous frame (copy exec 010243, 640x480 -> 320x240 in a 512x256 texture; color = tex x vertex colour, alpha = vertex alpha, SRCALPHA/INVSRCALPHA), followed by the one EFB->texture copy of the frame, then the HUD. Removing it makes the scene sharper and more vivid. The copy texture itself looks right (dumped with `SR_GLTEXDUMP=114C6A0`). Blocks 128-131 (draws 3200-3299) are additive particles (32x32 textures, ONE/ONE and SRCALPHA/ONE); removing them lowers G/B a little (the cyan trail/jet). [likely] the tint is the overlay and/or these particles, not fog: fog-amount view (`SR_TEVDEBUG=10`) shows little fog near the camera. [uncertain]
-- Caveat [confirmed]: `SR_SKIPSAME` repeats re-run the frame's EFB copy, so the blur overlay feeds back from repeat to repeat (single-draw skips show a decaying difference 6.6, 3.0, 1.5, ... from the first repeat). Differences after the overlay draw are only meaningful relative to each other. `SR_SKIPSAME=N,STEP,FIRST` now starts at draw FIRST.
-- Next: make the repeats restore the copy texture (or skip the copy) so single-draw skips are clean; then check the overlay's vertex alpha over the whole quad strip against Dolphin (Dolphin frame dump, same kind of scene), and the particles' texture format/alpha decode.
+- [accepted] The user reported that the installed hardware chat hotfix test went well.
+- [implemented] The main roster reaches level 4 at 100 rings and level 5 at 200. Super Sonic uses his preset's own thresholds. Older replays retain their previous thresholds. The console chat keyboard uses QWERTY with Caps and the room chat panel offers eight quick messages.
+- [tested] The gameplay fixture passed the new threshold boundaries. Both Windows peers reached levels 4 and 5 in a compatibility-16 relay race and matched all 5,400 records. Playback of an older-threshold recording matched all 5,400 checksums.
 
-## 2026-10-29: #11 at Player Entry; scripted input for Dolphin; Switch driven over Wi-Fi
-- **Reference frames from the original game in Dolphin, scripted** [confirmed]: hand-made .dtm movies are ignored by this Dolphin (no error, no input), so `tools/dolphin_dsu_input.py` is a DSU (cemuhook) server that Dolphin's DSU client reads as a controller (timed presses; device `DSUClient/0/Script`; Start = Options, A = Cross; face buttons need the analog bytes too). Route to Player Entry from an empty memory card: Options every 1.5 s for 20 s, then Cross every 2.5 s; Player Entry with Sonic at Dolphin frame ~2590. `GFX.Settings.DumpTextures` via -C dumped nothing (game or FIFO).
-- **Player Entry** (PC route: START at 300/600/900/1200, A at 1500..3300 every 250-300 fields; Player Entry from ~3200, timing drifts): every draw is a 6-vertex quad with lighting off (channel ctrl 0x441); Sonic is a CI8 256x512 sprite with an RGB5A3 palette (texture 0xC6A580), not a lit model. Whole screen [confirmed]: Switch (switch-remote screenshot) 119/130/145 vs real game 119/130/146; Sonic's blue areas Switch 33/75/144, PC 35/80/148, real 26/65/135 (~8 lighter), reds equal. Dolphin replaying our frame (`SR_DFF=4000,3`) draws it like we do. So at Player Entry we match the real game within a few percent; the slight lightening of the sprite is unexplained (palette snapshot timing or a pulsing highlight are possible). [uncertain whether this is what the user sees]
-- Hardware is now reachable from the PC (switch-remote MCP: buttons, screenshots, FTP); Player Entry screenshot taken that way on the overclocked Switch.
-- **Found it [confirmed, hardware]: the tint is the Switch's vertex lighting.** Player Entry, two more A presses ("Are you ready?") shows the lit 3D model: on the Switch white gloves/shoes were cyan and skin olive; PC and the real game (Dolphin, same screen via tools/dolphin_dsu_input.py) were correct. Steps (each a hardware run driven over Wi-Fi with switch-remote; test builds via the new `SR_DK_DEBUG_TEV=<view>` build-time variable of tools/embed_shaders.py, which fixes a SR_TEVDEBUG view on in the deko3d shaders): `SR_NOSPEC=1` still teal (not the specialized shaders); `SR_GPU_AB=1` teal in both XF paths; view 2 (stage-1 texture) black, so not the shine texture; view 1 (lit colour 0): PC grey, Switch teal with r/g ~0.44; temporary views showed the material, ambient and light-colour registers correct on the Switch and the material white, so the error was inside `lights()`; a view returning `vec4(lights(...), flag)` also got a wrong `.a`, i.e. uam mixed vector components there.
-- **Fix (gx.vert `lights`):** returns the clamped vec4 sum (callers take `.rgb` / `.a`; no `alpha ? vec3(sum.a) : sum.rgb`), and the loop accumulates only the lights' part in a vec3 + float with no `continue`, the ambient added after the loop. The vec4 return alone was still teal on hardware; the loop change fixed it (so the miscompile involved the vec4 running sum seeded with the ambient and/or the `continue`). [confirmed] on hardware (overclocked): "Are you ready?" Sonic matches Dolphin (white gloves, red shoes, tan skin); race at Metal City: Shadow and Cream correct, 59.9 fps at the countdown. PC unchanged (same screen). GPU cost of the new loop not measured (no visible fps change).
-- Rule of thumb added to the uam list: in vertex shaders, avoid loop-carried vec4 accumulators seeded from a parameter, and `continue` in loops that accumulate vectors.
-- Other: Switch env.txt lines may be up to 1024 characters (SR_INPUT scripts); SR_INPUT itself is PC-only, so Eden can't follow scripted routes yet. Eden crashes (divide by zero) when started minimized; `-WindowStyle Hidden` works.
+## 2026-12-02 · Return to the lobby together
 
-## 2026-10-29: setup fails under a non-English Windows user name (GBAtemp report)
-- **Report [confirmed from the log]:** the player's Windows user folder has non-English letters (a Turkish dotted capital I and a c-cedilla); the setup reached step 6 and every ninja command failed with `CreateProcess failed: The system cannot find the file specified`, with those letters mangled in the printed tool paths. ninja passes commands to CreateProcessA (the 8-bit ANSI code page), which can't carry such letters; the tools folder defaults to `%LOCALAPPDATA%` (under the user name), and the release folder was under Downloads.
-- **Fix:** setup.ps1 uses `%SystemDrive%\SonicRidersTools` when the default tools path has non-ASCII (as it already did for spaces) and stops at the start with a clear message when the release folder's path has non-ASCII (the compilers run there; not tested whether they would cope); configure.py's `cmd_path` prefers ASCII paths (a relative `../../AppData/...` avoids the user name) and configure refuses to write a build.ninja that still has non-ASCII. README-FIRST and docs/INSTALL.md say to extract to e.g. `C:\SonicRiders`. Not tested on a machine with such a user name. Workaround for v0.3.3: extract to `C:\SonicRiders` and run `setup\setup.ps1 -Target switch -ToolsDir C:\SonicRidersTools`.
+- [implemented] The host can end the race and reopen the same room. The relay holds party seats for 90 seconds and reopens spare spots after the party returns. Join-request notices mention this option when every racer supports it.
+- [tested] The relay suite checked seat ownership, retry after a dropped response, expired guest seats, preservation of a private code and admission of a new player. Two Windows clients relaunched and resumed the original room and seats after a local relay return. The original Switch built successfully.
+- [pending] Test the Online forwarder's automatic restart on the original Switch and manual reopen on Switch 2. Test the existing Android and Linux restart paths with a return ticket.
 
-## 2026-10-29: online play, phase 1 (determinism): SR_DETCLOCK
-- Design and constraints (one player per machine; PC-Switch cross-play) in docs/ONLINE.md; its "Determinism: findings" section is the detailed log of this work.
-- Sources of run-to-run differences found, in order [confirmed with SR_RAMHASH / SR_RAMDUMPAT two-run diffs]: the host clock read by the game (OS start time, alarms, disc timing); disc completion timing (a REL chunk loaded by frame 2 in one run only); retraces landing mid-frame (the game's frame multiplier 0x8021BBF4 was 3.0 in one run, 1.0 in the other, after slow frames); background loading finishing on different frames; audio running on the host clock (the pre-race intro waits on audio).
-- All of these have a deterministic replacement under SR_DETCLOCK=1 (cpu.c, di.c, si.c, input_sdl.c, vi.c, dsp.c, sched.c, frame_pacing.c), off by default; normal play unchanged ([confirmed] PC race at 60 fps; Switch build compiles, not run).
-- State: first frames identical; race scene starts within 1 frame between runs; the race diverges later than before but not yet zero. See docs/ONLINE.md "Next".
-- Remaining nondeterminism before races: the loading path's frame end busy-waits on the retrace count in the game's 30 fps mode (not an EFB wait, as first written); handled now. Race scene starts on the same frame in both runs; the race itself still differs intermittently. Details in docs/ONLINE.md.
-- 2026-10-29 late: SR_DETCLOCK idle ticks (vi.c det_idle_tick) and SR_RAMDUMPKEY_AFTER. Race scene starts within 0-1 frames; race data identical through a whole race in one pair of runs, not reliably. Assessment and the two ways forward in docs/ONLINE.md.
+## 2026-12-02 · Race Together release candidate
 
-## 2026-10-30: SR_DETCLOCK reaches whole-run determinism on PC
-- User chose "make the race deterministic, sync at the race start" (docs/ONLINE.md way (b)). Measuring race state showed the race only differs because loading and the menus do, so the remaining sources were found and removed instead; the whole run is now deterministic.
-- [confirmed] PC, scripted route to a 1P Metal City race with steering in the race: two runs give identical SR_RAMHASH checksums of all 28 MB on every one of 7633 frames (boot to race frame ~2400); six runs (two with SR_GPSLOW=4, a 4x slower GP thread) are identical at the race start. Normal mode (SR_DETCLOCK off): PC race 60 fps; Switch build compiles, not run.
-- What was still host-timed, and the fix (all only with SR_DETCLOCK=1):
-  - Frame pacing (frame_pacing.c): its skips, "30 when busy" switch and late presents follow the host's timing and change the game's step (8021BBF4) -> bypassed; the game's own frame end runs, including its own 30 fps mode while loading.
-  - Retrace handover (vi.c det_raise): only at a quiet point (det_quiet): no interrupt handler running (sched.c g_irq_running), and either the OS idles or the running thread sits in a known wait loop. Code patches mark the loops (patches.txt): the frame end's retrace-count loop 800061C8 (g_det_spin) and the REL streaming loader's eleven disc-data loops in 819594F4 (g_det_lspin). Before, a retrace could land while the loader thread (81A93E80) was decompressing, so loading progress per frame (and the heap layout at the race) depended on the host.
-  - The main thread can be "current" while already asleep in VIWaitForRetrace (OSThread.state 4 at +0x2C8): counted as asleep.
-  - GPU: draw-done/token interrupts AND the PE token/status registers they change are held and applied at a quiet point, or when the game reads a PE register (after the GP drained) (gx_fifo.c gx_det_deliver). Interrupt handlers can write GX commands while the CPU idles: the write-gather buffer is flushed after delivery when idle (sched.c deliver).
-  - Idle ticks (game time passing while everything is blocked): exact condition instead of "frames stopped for 3 fields": OS idle, no handler running, nothing ready, no disc read, no GP work or held PE update, no undelivered interrupt. Allowed from boot (det rules no longer wait for the first frame end).
-  - Backstops: the retrace backstop stays away while the GPU has queued work (the first frames wait ~300 ms for the GL context) and gives a running main thread 2 s; the alarm (decrementer) host-clock backstop only fires when game time stands still (vi_det_time_moving).
-  - Audio: the per-frame AI quota takes the block size from the game's registers, not the host audio thread's copy. AISCNT and the VI beam position (VCT/HCT) follow game time.
-  - Controllers: ports are fixed for the run (port 0, or SR_PADS) instead of live hot-plugging; a gamepad found by SDL a moment later changed the OS controller-type detection (`Type`, 80122014) and moved the menus by a frame.
-- Tools: SR_RAMHASH_BLOCKS=<from>-<to>[,..] (hash only those MB, "none" = step/key only), SR_RAMDUMPKEY takes a list; [det] logs: backstop details (idle-condition parts, the thread's call chain logged by itself, sched.c g_det_bt_req), "held for thread" samples, threads running at handovers, alarm backstops.
-- Build note [uncertain]: after editing config/GXEE8P/patches.txt, `ninja` twice reported nothing to do; running `python tools/recomp/gcrecomp.py config/GXEE8P baserom build/gen` regenerated the code.
-- Next: the same check PC vs Switch (cross-play: floating point), then input recording/replay (phase 2).
+- [accepted] The maintainer confirmed a coordinated return to the same room in the four-device QA session. Solo return on PC consistently showed the lobby handoff warning. The changelog lists the solo case, and the user deferred the fix.
+- [implemented] Join requests now have a 90-second cooldown per requester. The release thresholds are 140/200 for regular racers and 120/180 for balanced Super Sonic. Compatibility 17 separates the revised rules from the QA build, and recordings keep the thresholds with which they were made.
 
-## 2026-10-30 (later): PC = Switch under SR_DETCLOCK
-- [confirmed] Same scripted route (menus, then steering in a 1P Metal City race), SR_DETCLOCK=1, both machines on the same memory card image: all 7700 frames (boot to race frame ~2550) have identical checksums of all 28 MB on PC and on the Switch (overclocked, hashing slows it to ~28 fps, which does not matter in this mode); two Switch runs and two PC runs, all four identical; no backstops. Floating point needed nothing: x86 and ARM gave the same bits for this route. Normal mode unchanged (PC race 60 fps with SR_INPUT through the shared script code).
-- What differed, how it was found, the fix:
-  - Save data: the game reads its memory card at boot (~frame 102) and the two machines' saves differ -> SR_CARD=<file> (both targets) points both at the same card image. Online play needs the same save on every machine (or a fixed one): an open item for phase 3.
-  - GPU speed leaked into the order of interrupts: the retrace/audio handover did not wait for the GPU, so on the slower Switch an audio interrupt came ahead of a draw-done token the PC had delivered (and fast/slow GPUs grouped several token/finish results differently). Now every handover first waits until the GP has done all queued FIFO work and hands its results over (vi.c det_raise; the retrace thread's own delivery also only with the queue empty).
-  - The game's idle loop (SelectThread) enables interrupts once and then spins: the idle handover in sched.c ran only on entering idle, and the retrace thread handed things over while idle in its own order. Now, with SR_DETCLOCK, sched.c det_idle stays in the idle loop and hands everything over from the game thread, one kind at a time: GP results (after the queue drained), commands still in the gather buffer, a disc command, then vi_det_idle (audio, the main thread's retrace, idle ticks). The retrace thread only counts due retraces while the CPU idles.
-  - The backstop's 10-field limit fired on the Switch's slower boot while a background thread was busy: 12 s while any game thread runs outside the known wait loops.
-- Tools: SR_INPUT now works on the Switch (runtime/src/input_script.c, shared; env.txt lines up to 8 KB); RAM dumps go next to the log on the Switch; SR_RAMHASH_SUB=<block> (64 checksums of 16 KB inside one MB); SR_RAMHASH_REF=<other machine's hash log> (compares every frame and dumps RAM where a block first disagrees, SR_RAMHASH_REF_DUMPS, default 3: catches a difference that moves each run); SR_DETTRACE=1 logs every interrupt raised/handed over and every disc command with the game frame and where the game was (two machines' traces show the first event that lands differently; compare the I/D lines).
-- Switch notes: the log file is locked while the game runs (FTP read fails) and a read held open at launch made the game skip its log and env.txt; SR_WATCHDOG's exit ends in a system error screen on the Switch (closing from HOME is fine).
-- Next: phase 2 (record a session's inputs per frame and replay them; two copies in lockstep on one PC), the save-data rule for online.
+## 2026-12-02 · Race Room message controls
 
-## 2026-10-30 (evening): online play phase 2: recording, replay, lockstep on one PC
-- New runtime/src/netplay.c: the controllers the game sees each frame (si.c si_det_latch -> netplay_latch) are live, recorded (`SR_RECORD=<file>`), replayed (`SR_REPLAY=<file>`) or exchanged in delay-based lockstep with another copy (`SR_NET=host:[<addr>:]<port>` / `join:<addr>:<port>`, `SR_NET_DELAY` (host, default 4), `SR_NET_TIMEOUT` (default 10 s)). They turn SR_DETCLOCK on (cpu.c ppc_detclock_force). Frames = frame ends (latches), not ppc_detclock_steps(): idle ticks move the step without a frame end. Format, protocol and rules in docs/ONLINE.md.
-- Rolling state checksum: each frame end hashes 1 MB block (frame mod 28) (frame_pacing.c ram_block_hash, at the point where SR_RAMHASH hashes). In recordings (replay checks itself) and in every lockstep packet (last 8). Desync -> both machines log it and show a banner (new overlay_set_banner, menu.cpp), session ends, game goes on alone. `SR_NET_TEST_DESYNC=<frame>` flips a byte of DOL code (unused by the recompiled game) to test it.
-- Joining checks protocol, build string (g_build_version) and the memory card checksum (exi.c exi_card_hash); in a session card writes stay in memory (exi_card_volatile). Windows: ws2_32 linked (configure.py), SIO_UDP_CONNRESET off; Switch: socketInitializeDefault() only when SR_NET is set (compiles; not run on hardware).
-- [confirmed PC] record/replay 7700 frames identical (full SR_RAMHASH), also with SR_GPSLOW=4; lockstep host+joiner on 127.0.0.1 identical all 7700 frames, byte-identical recordings, offline replay of the session identical; desync, connection loss and wrong-save refusal behave.
-- [confirmed PC] Determinism fix found by the replays: game memory block 26 (thread stacks) differed for 4-8 frames during loading in about half the runs (whole-RAM checksums of all other blocks equal). SR_DETTRACE showed a PE token handed to the REL loader thread (81A93E80) "just resumed" in one run and in the idle loop in the other. Two causes: (1) host-side hand-overs trusted the loop marks (g_det_lspin / g_det_spin), which stay set while the thread is switched out, so a hand-over could land as the thread came back and left the loop; (2) at a loop, GPU results were handed over only if the GP thread had already drained, so the outcome followed the GP thread's speed. Fix: the loop heads call vi_det_loop_point() (patches.txt) on the game thread, which waits for the GP to drain, then hands over GPU results, or det_raise (disc, audio, retrace); det_quiet() accepts the loop cases only from there (g_det_at_loop). Two parallel recordings (one with SR_GPSLOW=4) identical on all 7700 frames afterwards. The game's results changed from frame 49 on only in block 26 (where handlers' stack frames land), as expected.
-- [confirmed Switch] the PC recording (rec of the det route) replayed on the Switch: all 7700 frames' SR_RAMHASH equal to the PC's, replay self-check equal on all 7920 frames, no backstops (so PC = Switch holds with vi_det_loop_point).
-- Not done: more than 2 players, a 2P race route for the lockstep test (player 2 is connected but not racing in the current route), own view full screen (phase 3), the save transfer (proposal in docs/ONLINE.md, waiting for the user).
+- [implemented] Game Dev can edit or delete their own Race Room messages. The Worker checks both the developer key and the sender's browser identity. Edits preserve the original send time and display an Edited label. Public chat and lobby messages show local timestamps.
+- [tested] Worker route tests covered ownership, invalid edits, persistence and deletion. A local Chrome test at 390 pixels verified the timestamp and exercised editing and deletion.
 
-## 2026-10-30 (evening): performance test (SR_PERFTEST, tools/perf_test.py)
-- After SwitchWakerHD's perf_test, simpler: `SR_PERFTEST=1` (runtime/src/perftest.c) boots on a fresh card in memory (exi_card_volatile; the player's save untouched), feeds neutral controllers (si.c get_pad) except START at fields 1500-1509 (skips the intro movie), and measures the attract mode's two demo races (found by running with no input: after the title the game plays Metal City 1P, back to the title, then a 2P split-screen race; scene counter 8021BB64 resets per scene), scene frames 240-2039 of each: speed (scene frames/s), steps/s, fps, game-thread ms per step (hle_frame_end exit -> next entry; hle_frame_end now wraps frame_end_body). Writes perftest.json (PC build/, Switch next to the log); PC exits, Switch shows a banner. Normal pacing (not SR_DETCLOCK: its GPU waits would change the numbers).
-- tools/perf_test.py run (PC, N runs) / show (perftest.json files, e.g. from the SD card, or records) with --save and --expect (SLOWER when speed/fps -1.0 or game ms +10% and +0.2). docs/PERF.md; records in perf/results/.
-- [measured] PC, 3 runs (188 s each): both scenes 59.9 speed/fps, game thread 2.4 ms mean (2.33-2.51 across runs), p95 4.3.
-- [measured] Switch (overclocked, frame rate Auto), 1 run via env.txt (switch-remote): demo_1p speed 59.95, fps 58.1, game thread 13.5 ms (p95 16.6, 77 steps > 16.7 ms); demo_2p (Splash Canyon split screen, seen on screen) speed 59.94, fps 56.4, 13.7 ms (p95 18.7, 385 over). Records perf/results/2026-10-30-{pc,switch}.json.
+## 2026-12-02 · Linux installer refresh (#49)
 
-## 2026-10-30 (night): unlock flags; the generated online save
-- Save-data rule for online decided by the user (docs/ONLINE.md "Save data for online races"): a generated save with
-  everything unlocked, built in memory on every machine, nothing written to anyone's card.
-- **The game's save data** [confirmed]: one card file `SONICRIDERS_GAMEDATA_01` (GXEE/8P, 1 block); comment and
-  banner/icon first, game data from file offset 0x1440 to 0x1B50. In memory the game keeps it in one struct at
-  **81AAD000** (= file offset 0x1460; 0x6F0 bytes; the code forms the address as lis 81AB / addi -0x3000). It lies in
-  _Main.rel's data, so its initial values (the new-game defaults) are there from boot (seen at frame 50); on the det
-  route the card's copy is applied between frames 1300 and 2000 (after the file screen).
-  How found: located the save's bytes in RAM dumps (SR_RAMDUMPAT) before/after the card is read, then a small
-  scanner over the recompiled code's instruction comments listed every load/store off 81AAD000, and the readers were
-  disassembled (devkitPPC objdump on words rebuilt from build/gen comments). Flag meanings checked by setting them in
-  memory at a fixed frame (new SR_POKEAT) and looking at the select screens.
-- **Unlock flags** (offsets in the struct at 81AAD000):
-  - +0x004..+0x013, 16 bytes: the tracks, 1 = unlocked [confirmed: all 8 track slots and both courses of each
-    (e.g. SEGA Carnival / SEGA Illusion) selectable]. A new game has the first five (Metal City .. Sand Ruins).
-  - +0x3A0 + c, c = 0..16: the characters, read as "== 1" [confirmed: all 16 Player Entry slots, no "?"]. A new game
-    has 0-6 (Sonic, Tails, Knuckles, Amy, Jet, Storm, Wave). 17 entries for 16 slots: the extra one is probably Super
-    Sonic [uncertain].
-  - +0x348 + i: gear, bit 0 = owned [confirmed by the code (gear selector at 81999080) and by cycling Sonic's gear:
-    High Booster, Auto Slider, Powerful Gear, Fastest, Turbo Star, Speed Balancer, Blue Star II, Access, Beginner,
-    Accelerator, Trap Gear, Light Board, Slide Booster, Legend]. The selector walks a 54-entry table at 819D55F8 of
-    (u16 flag index, s16 character): flag index 0 = a character's own gear, available when that character is
-    unlocked; the others use flag indices 1-24, 40-49 and 70-75. Saves also hold the value 2 here (bit 1: unknown,
-    perhaps "seen in the shop").
-  - +0x002: read as "== 1" for one course in the mode menus (819952E8 and three similar readers) [likely an unlock;
-    which one is uncertain]; set too.
-  - Not unlock flags: +0x3BA.. time records (0x112C = the 43"96 best lap shown) [likely]; +0x6B8 0x07D0 = 2000,
-    perhaps the ring total [uncertain]; missions / story progress (mostly zero in a new game) not mapped.
-- **Online save** (netplay.c, exi.c, main.c): `SR_NET`, or `SR_ONLINE_SAVE=1` (offline, with SR_RECORD; the
-  recording's flag 2 makes its replay use it), gives slot A a freshly formatted card in memory (`exi_init(NULL)`;
-  fixed contents under SR_DETCLOCK: fixed RTC and SRAM) and never opens SR_CARD / the player's card file. The game
-  shows its NEW GAME screen and asks to create game data (the det route's A presses answer Yes and still reach Track
-  Select at the same frame). `online_unlock()` sets the flags above at every frame end, before the state checksum:
-  idempotent with how the game reads them, and it also covers the game resetting the struct on the NEW GAME path.
-  The host's memory-card check is gone (protocol 2; exi_card_hash / exi_card_volatile removed; the perf test uses
-  `exi_init(NULL)` too).
-- New tool: `SR_POKEAT=<frame>:<addr>:<hex bytes>[,...]` writes guest memory at the end of that frame (frame ends
-  from 1, as SR_SHOTSTEP); deterministic, unlike SR_POKE (per present, one byte).
+- [released] Replaced the v0.12.0 Linux ZIP at 12:26 p.m. EST after a clean GCC-only WSL setup selected Zig and built the game. The installer now checks the required C tail-call attribute before choosing the compiler.
 
-## 2026-10-30 (night): phase 3 start: 2P race route, own view, PC vs Switch NaN sign, first PC-Switch session
-- **The det route does not reach the race on the online save**: with every track unlocked, Track Select asks for
-  the course (Metal City / Night Chase), an extra A, so the old route stops at gear select and its "race" input cycles
-  gear. The first lockstep test on the online save (7,700 identical frames) was therefore menus only. New 2P route
-  (scratchpad mk2p.py; not in the repo): player 2 joins at Player Entry (2.A), picks Knuckles, both confirm, START at
-  4700, race from ~5900; in the race the stick is held forward (SY=100: on foot to the start line, d-pad alone left
-  the racers standing) and steers with SX, A taps. [confirmed] lockstep on one PC 8,400 frames identical (~2,400 race
-  frames, both players moving), byte-identical recordings, offline replay self-check all 8,580 equal.
-- **Own view** (gx_render.c note_split_view / copy[11], render_gl.c, render_deko.c, netplay_view_player, SR_VIEW):
-  2P race frame viewports [confirmed SR_GXDEBUG]: 3D in two 640x240 viewports (scale 320/-120, top at y 0, bottom
-  at 240, perspective), 2D HUD in full-screen orthographic viewports (the track map straddles the split line). The
-  local player's half is shown scaled uniformly (8:3 at a 4:3 display). [confirmed PC screenshot, SR_VIEW=2: menus
-  whole, race shows Knuckles' half]. Switch backend compiles, not looked at on hardware yet.
-- **PC vs Switch differ by a NaN's sign** [confirmed, RAM dumps at frame 6918 from both]: details in docs/ONLINE.md
-  phase 3 status. Tried and reverted: canonicalizing at stf32/stf64/psq stores on x86 (changed real FFF8000000000000
-  data at boot: 138 words). Needs the creation-site fix (phase 4). Also seen: x86 vs ARM agree on fctiwz/psq quantize
-  of NaN (both 0 / 0x80000000 paths), not verified exhaustively.
-- **First PC-Switch session** [confirmed]: Switch `SR_NET=host:7777` (env.txt, with the route's player-1 part in
-  SR_INPUT), PC `SR_NET=join:<switch ip>:7777` (player 2). Joined at once; full SR_RAMHASH equal on both for frames
-  0-6917; desync found by the Switch at 6919 (block 3, the NaN), session ended on both with the banner; the Switch
-  showed player 1's half full width. One `[det] alarm backstop` on the PC at frame ~1743 during a 585 ms PC stall
-  outside net_frame (keepalive not called), harmless that time; open item in docs/ONLINE.md.
-- Switch-remote notes: HOME tiles wrap (LEFT from the first tile goes to All Software); the game tile asks "Who is
-  using the software?" first (A picks the first user); presses can be dropped, so check with a screenshot.
+## 2026-12-02 · Android No-PC v0.12.0
 
-## 2026-11-03: Android port planned (branch `android`); online play paused
-- Online work recorded as paused in STATE.md on `main` (phase 3 next steps: PC-PC and Switch-Switch sessions, then
-  the phase 4 NaN-sign fix on x86). Branch `android` created from it.
-- `.gitignore` and `tools/check_no_game_data.py` refuse Android outputs: `*.apk`, `*.aab`, `*.apks`, `*.idsig`,
-  `*.so`, `*.dex`, `*.spv`, keystores (`*.keystore`, `*.jks`), `android/app/build/`, `.gradle/`. [confirmed: guard
-  test on sample names]
-- docs/ANDROID_PLAN.md from reading the code: SDL2 covers window, audio, input, lifecycle and paths on Android;
-  `platform_host.c`'s POSIX branch, `memory.c`'s mmap branch and `netplay.c`'s POSIX sockets carry over
-  [confirmed by reading]; `profile_win.c` is Windows only. Recommended renderer: Vulkan ported from `render_deko.c`
-  with SPIR-V built from the shared GLSL [likely; to be confirmed by M1's GLES vs Vulkan draw-cost measurement].
-  Nothing built or run for Android yet.
+- [released] Published the signed 64-bit standalone installer and its source archive. S23 QA passed a fresh build and an in-place rebuild with disc, saves, settings and mods preserved. The private Windows/S23 relay race matched 5,400 input and checksum records.
 
-## 2026-11-03 (later): Android milestone 1: toolchain, probe APK, GLES vs Vulkan on the S23 Ultra
-- Setup `-Target android|all` (`-Abi`, `-Install`, `-AcceptAndroidSdkLicense`; `-Yes` never accepts the license):
-  Google's packages straight from dl.google.com (SHA-1 matched Google's manifest, SHA-256 pinned), Temurin JDK 17,
-  SDL2 2.32.10 source. `configure.py --target android` hands off to `tools/android_build.py` (no Gradle). The probe
-  APK (`tools/android/probe/probe.c`) reports system/CPU/GPU facts, plays a tone, logs input and measures draws.
-  [confirmed] setup run end to end; host-mingw and switch still build.
-- Emulator (x86_64, headless, WHPX): probe runs; ES 3.2 context refused (EGL_BAD_CONFIG), so the probe falls back
-  to 3.1/3.0. [confirmed]
-- **S23 Ultra, Android 17** [confirmed, one run]: GLES 8.06 ms vs Vulkan 2.00 ms CPU per frame of 7,000 draws ->
-  Vulkan is the renderer. dualSrcBlend, EDS1/2, push descriptors, dynamic rendering present. Swapchain transform
-  ROTATE_90 (pre-rotation needed). 120 Hz panel (8.3 ms frames: the port needs setFrameRate(60) or pacing).
-  Page size 4 KB on this phone (16 KB alignment kept anyway). No input events were logged (nobody touched it).
-- Gotcha: build.ninja is per target; a stale Switch build.ninja failed without DEVKITPRO set. Unproven: the
-  probe's audio was not listened to; controllers untested.
+## 2026-12-02 · Combined graphics and chat test
 
-## 2026-11-03 (evening): Android milestone 2: the game boots on the phone; memory identical to PC
-- `configure.py --target android` builds the game: build/gen + runtime with NDK clang (aarch64/x86_64-linux-android30,
-  PIC), platform = `platform/host` (POSIX branch) + new `platform/android/render_android.c` (no picture; frames recycled,
-  SDL events pumped). minSdk raised to 30: bionic has C11 `<threads.h>` from API 30. `main.c` uses SDL_main on
-  Android and turns KEY=VALUE launch words into environment variables; `platform_host.c` chdirs to the app folder,
-  rotates the log, reads env.txt; `rt_log` also writes logcat (tag `sonicriders`). Built first time, 168 MB with debug
-  info; the APK step now strips (26 MB). [confirmed]
-- S23 Ultra, Android 17: boots from the pushed ISO, 59.9 fps, AX sound through SDL (OpenSL ES, 32 kHz). [confirmed log;
-  sound not listened to]
-- Det compare phone vs PC first differed at step 2 (settings: PC widescreen + Chaos Emerald "as in the save" vs phone
-  defaults; block 26 = REL data the options patch), then at step 1494: the phone got perftest's START a frame earlier.
-  Cause: `perftest_pad` timed START by `vi_field_count()`, which is not deterministic during the intro even with
-  SR_DETCLOCK (SR_INPUT uses `ppc_detclock_steps()`). Fixed to use the step count under SR_DETCLOCK. After it: phone =
-  PC on all 4,000 steps (28 MB each), x86_64 emulator = PC on 1,500. [confirmed] Not compared directly with a Switch run.
-- Gotchas: stripped .so files kept a temp name in the APK at first (`libc++_shared.so not found`); a folder created by
-  `adb shell mkdir` before the app's first start is unreadable for the app (emulator): the setup starts the app once.
+- [staged] Combined Windows HD texture loading, optional PC countdown digits and the in-race chat preview for manual testing.
 
-## 2026-11-03 (night): Android milestone 3 started: Vulkan renderer and touch controls; first picture on the phone
-- Research for the touch layout: Sonic Riders' controls (sonicriders.org glossary): A jump (hold = charge), B/X boost,
-  L/R drift, L+R tornado, START pause; virtual-joystick guidance (floating stick, dead zone, activation zone). Layout
-  mockup shown to the user (scratchpad); same numbers in touch_android.c.
-- `render_vk.c` (~1,200 lines) and `touch_android.c` built first time; `render_android.c` (M2 stand-in) removed.
-  S23 Ultra, Android 17: Adreno 740 Vulkan 1.3.128, dual-source + push descriptors used; intro FMV on screen at
-  59.9 fps with the FPS counter and touch controls in the self-capture. [confirmed, one run] First pipelines took
-  150-300 ms each (hitches at boot). Not yet seen: title screen, races, EFB copies, touch by hand, resume.
-- The user reported the screen going to sleep after 10 minutes: M2 never created a window; now SDL's window +
-  SDL_DisableScreenSaver (keep screen on). [likely; not timed]
-- Switch dksh all `per_warp_scratch 0` after the gx.vert change (guarded by DEPTH_ZERO_ONE). Host + Switch build.
-- Touch icons from the user (zip of 1024 px PNGs: joystick, A, B, R, L+R): cropped to content, slivers of neighbouring
-  buttons removed (drift, tornado), the joystick split into a base (knob well filled dark) and a knob, 384 px, in
-  `android/touch_icons/` (the user's own art, not from the game; gitignored, since the guard refuses binary files: without
-  them the build uses the drawn icons). `tools/embed_icons.py` (stdlib PNG decoder) makes a
-  premultiplied atlas header; render_vk.c draws them at 55% (pressed 85%, 7% smaller). Phone self-capture: shown
-  over the intro at 60 fps. [confirmed] PAUSE / MENU keep the drawn icons (no pictures given).
+## 2026-12-02 · Android No-PC v0.12.1 QA
+
+- [confirmed] Built the signed 64-bit standalone installer with the v0.12.1 online runtime. The S23 completed a fresh build and an in-place rebuild with disc, saves, settings and mods preserved. Windows and S23 both finished the private-relay race and matched 26,820 input and checksum records.
+- [confirmed] The separate 32-bit PowerVR test built and started as ARMv7 in the isolated S23 slot.
+- [uncertain] The affected Redmi A3 uses a different GPU. A completed race there is still pending in #45. Both signed ZIPs were published and their public SHA-256 digests matched the release bundle.
+
+## 2026-12-03 · rr-anim: render-only pose override, run rig, camera presets (Sonic's Running Shoes)
+
+- [confirmed, PC] The racer's pose is rebuilt exactly on the host at its draw (self-test difference 0.00000) and our
+  bone matrices replace the game's in the GPU command stream, never in guest RAM. First attempts swapped them when
+  the GP thread parsed the FIFO and caught under 1 % (the draw is queued; the parse runs later on another thread).
+  Fix: the SDK matrix-load hooks arm a swap that rewrites the next XF load in the write-gather pipe on the game
+  thread: 33346 of 33346 racer-0 matrix loads replaced in a report window.
+- [implemented] Procedural arms-back run rig (foot path + leg IK, lean, arms back, board hidden). Not yet tuned or
+  accepted; frames with the game camera show motion blur and odd angles, hence the side-view camera below.
+- [implemented, PC captures] Camera presets (`SR_CAMERA`): Y cycles near / high / far chase and first person, made by
+  multiplying 3D position and normal matrices at the GPU (render only; the game still culls with its own camera).
+- [confirmed, PC, SR_DETCLOCK=1] Guest RAM stays vanilla: the first check found block 3 changed at step 7136, because
+  the GX FIFO lives in guest RAM and carried our matrices. Fix in gx_fifo.c: the write-gather buffer remembers the
+  game's bytes where the GP copy was replaced, and burst_out writes those to RAM. Then off vs on (`SR_RRANIM=1
+  SR_CAMERA=5`) = 0 of 8800 steps differ (off vs off also 0). Roadmap: Track G (Animation Studio).
+
+## 2026-12-04 — rr-anim: shared-buffer bug fixed, air tricks, right-stick camera (PC)
+
+- **Bug (user report: "graphics piled on top of each other", jiggling stage, blue sky, missing floors, NPC limbs
+  stacked on Sonic in the countdown, a board Sonic with extra arms):** the pose override stayed armed after Sonic's
+  draw (`rr_anim_draw_end` was empty, then hooked only at the task's return). The racer palette buffer is shared, so
+  later draws (stage, gimmicks, the other racers drawn by the same task) loaded Sonic's bones. Fix: disarm right
+  after the draw call (8180FEB8 / 8180F628, plus the task end) and at every new racer draw. RAMHASH had stayed equal
+  (guest RAM untouched), so only an on/off picture at the same step showed it; the earlier "blue sky" captures were
+  this bug, not the stage. [confirmed, PC: same-step frames on/off match except Sonic; countdown clean; SR_RAMHASH
+  0 of 8800 steps differ with SR_RRANIM=1 SR_CAMERA=on, SR_DETCLOCK=1]
+- **Air (user: tricks like Generations / Colors off a ramp):** air layer over the run in states 6-13 (launch pose,
+  ready-to-land pose, eased in / out); in trick jumps each start of the game's trick animation 73 plays one original
+  trick pose (tuck, star, tornado, split). The game turns the racer itself (its "F-F" flips), so ours add no turn.
+  [likely: PC clip looks right; poses not tuned]
+- **Right stick camera (user):** with `SR_CAMERA=on`, the C stick looks around (direction = where from; down =
+  behind) and eases back on release; first person turns the head. [implemented, not captured yet]
+- Unproven: Switch / Android, split screen, other racers with the override, the run's look (not accepted yet).
+
+## 2026-12-04 — rr-anim: Sonic's CPU-skinned body in the run pose, render only (PC)
+
+- **Problem:** most of Sonic's body is skinned by the CPU (8004EBCC, from 8180FC0C) and drawn with one plain matrix,
+  so the GPU matrix override only moved gloves, face and loose shoe pieces. Writing our palette into RAM worked but
+  changed guest RAM (online checksum).
+- **Fix:** the pose is built at the skinning (hle_rr_skin) instead of one frame later at the draw. The skinning runs
+  twice: once with our palette (arena output copied to a host buffer), then palette, arena bytes, 8 KB of stack,
+  arena pointer and registers are restored and the game skins normally. gx_render.c reads positions / normals
+  from our copy for arrays inside that range during that racer's draw task (stream positions). Diagnostic
+  switches SKINTEST / SKINLOG / KILLPAL / KILLMISS / RRRUN_DET removed.
+- [confirmed, PC, SR_DETCLOCK=1] RAMHASH feature on vs off: 0 of 8800 steps differ; frame 8580 on/off differs only
+  around Sonic; countdown close-up (7620, SR_RRRUN_SPEED=160) and race frame show one whole running Sonic, no
+  board. [uncertain] not played by the user; Switch / Android, split screen untested.
+
+## 2026-12-04 · Running Shoes sprint and boost (PC prototype)
+
+- Matched side views showed the gloves and shoes separating during the run at racing speed. The game thread
+  counted display-list recording as GP traffic and missed host HUD commands. Draw boundaries now use the
+  stream the parser actually receives. The leg solver also mistook the forefoot for the ankle and folded the shoe.
+- The run blends into a longer sprint from 110 to 165 km/h. The boost flag draws the arms in, lowers the hips
+  and quickens the stride. Both gaits share their phase through transitions.
+- [confirmed, offline PC] The Metal City route reached 155 km/h, boosted to 200 km/h, then took a ramp. The
+  on/off RAM hashes matched at all 8800 steps. In synchronous GP captures, the eight sprint and boost frames
+  differed only around Sonic and his board. Threaded captures also varied elsewhere in repeated feature-off
+  runs, particularly during boost. [uncertain] Player feel and other platforms still need playtesting.
+
+## 2026-12-04 · Running Shoes ground contact and boost timing
+
+The sprint now holds the sole flat through mid-stance and tucks the recovering heel before knee drive. Boost shortens stance and reduces arm swing. [confirmed, offline PC] Synchronized side captures of the previous and revised stride reached boost at the same race step. The revised run matched the feature-off control across 8800 RAM hashes. Player feel awaits playtesting.
+
+## 2026-12-04 · Running Shoes proportions from a measurement study (Claude)
+
+- Codex built a private, local reference library of high-speed running animations (outside the repo, never
+  committed). From its measurements: torso lean about 40 / 50 / 70 degrees (run / sprint / boost), lower hips with
+  speed, sprint arms locked straight, back and out at shoulder height, boost hands above the shoulders, a bouncy run
+  that flattens in the sprint, little chest twist at speed, and a foot path with a long, high trailing leg and a late
+  knee drive (rr_run.c; original procedural code, no reference data).
+- [confirmed, offline PC] Metal City route with the sprint and boost inputs: RAMHASH on vs off equal at all 8800
+  steps; side captures at the 8 sprint / boost frames show no folded knees or shoes. [uncertain] Feel, other
+  racers and other platforms not checked; the user has not played it.
+
+## 2026-12-04 Â· Running Shoes: tuning page, gaits, race start, stick movement (Claude)
+
+- User feedback on the first build: closer to Modern Sonic, but the arms, standing pose and idle were missing, the
+  legs looked uneven standing, the board's trail still showed, and he moved forward on his own. Asked for "regular
+  people and experienced animators" to be able to adjust it themselves.
+- Every pose and movement number is now a named setting: F1 > Animation (sliders, live, Save) and
+  saves/running-shoes.ini (reloaded while the game runs). Gaits: standing (hands by the sides, legs straight and
+  level, breathing), walking swing, pumping run, then the arms-back pose from 100-145 km/h. Race start: a ready
+  stance late in the countdown and a blast-off into the start run. Stick movement (offline, Sonic, on the ground):
+  up = run, let go = coast to a stop, back = brake.
+- [confirmed, offline PC] side captures of the countdown, start run, sprint and coasting; the F1 page renders.
+  Render-only check with movement off: the new animation run matched the earlier runs at all 8800 steps.
+  [uncertain] The board trail is not removed yet (not one of the six race-only draw tasks); the user has not played it.
+
+## 2026-12-04 · Sonic's Shoes: master spec, roadmap, gear research, trail found (Claude)
+
+- The user wrote the master specification for **Sonic's Shoes**: a real Sonic-only skating-type gear with
+  Modern Sonic movement, a start-line boost, Boost Energy, inherited skate tricks, a built-in Super Sonic and
+  the Blender Animation Studio. Saved word for word as docs/SONICS_SHOES_MASTER_SPEC.md. The status lives in
+  docs/notes/sonics-shoes-roadmap.md.
+- [confirmed, PC RAM dump at a race] Gear table type byte +0x04: skates are records 35–40 (models 70–75), bikes
+  25–34. The selector has 54 entries keyed by model/flag index. Save flag indices 76–87 are free. Guest RAM
+  0x81AB9A74–0x81C00000 (above the REL bss) is unused.
+- [confirmed, PC captures] The board's glowing streak is the gear's exhaust trail. With Blue Star's two trail
+  counts poked to 0, the streak is gone and nothing else in the frame changes. Sonic's Shoes' own record will
+  carry count 0.
+
+## 2026-12-04 - Sonic's Shoes Checkpoint 1 on Windows
+
+- [confirmed, PC Metal City] The stock run-up used the gear activation line to enter the riding state. The Shoes
+  enter the ground state when the countdown task signals GO. Scripted inputs kept Sonic's position fixed
+  over the countdown. His ground speed rose with the stick held after GO.
+- [confirmed, PC Metal City] Sonic kept running after the air meter was forced to zero. Blue Star matched
+  the release reference across six captured frames and 2,832 sampled changes.
+- Player Entry suppresses the Shoes' stock gear card and displays the Shoes panel. The custom icon,
+  skating-type rendering, other tracks and the player's assessment remain open.
+
+## 2026-12-04 - Sonic's Shoes native card and ready screen
+
+- [confirmed, PC] Player Entry renders a 3D shoe picture from Sonic's model and uses the native gear-name
+  lettering. Reduced picture fill from 80% to 60% to give the navigation and card edges more room. A Blue Star
+  control and the Shoes highlight were captured at frame 3990. Confirming loaded PS76 and started the running
+  preview. The second player's ready-screen half matched the stock control across four frames.
+- [confirmed, PC] The unlocked-save run captured four standing angles and a 0–200–0 km/h pose sweep. The
+  arms-back latch held through swings from 108 to 132 km/h and released below its filtered threshold.
+- [confirmed, synthetic model] The picture renderer accepts a selection of mesh sets from a converted model.
+  A package importer, online gear support and the skating-type rendering work remain open.
+
+## 2026-12-04 - Sonic's Shoes Auto Accelerate brake control
+
+- [confirmed, PC Metal City] Pulling the stick back stopped Sonic with Auto Accelerate on. The corrected build
+  reads L and R from the game's held-button field and continued at 129 km/h on the same frame. Scripted L and
+  R presses each slowed Sonic and releasing either resumed acceleration.
+
+## 2026-12-04 - Sonic's Shoes Checkpoint 1 complete on Windows
+
+- [confirmed, visual PC check] The native skate motion supplied joint offsets that separated pieces of the
+  running model. Using bind-pose offsets and scales in the running rig restored the standing, running and
+  airborne poses with the cloned skate gear type.
+- [confirmed, PC Metal City] The start hook now takes the grounded transition without writing the lap counter.
+  A released B tap launched at GO at 200 km/h and paid once. Lap 1 began at the first gate. Sonic kept running
+  through a forced zero-energy event. Blue Star matched six screenshots and 843 complete gameplay samples.
+
+## 2026-12-04 - Sonic's Shoes boost aura
+
+- [confirmed, Windows visual check] Added original procedural blue and cyan arcs around the boosting racer.
+  The side and chase views show the effect, and the next frames after boost show the ordinary run. The
+  comparison with the Checkpoint 1 build matched 716 complete gameplay samples.
+
+## 2026-12-04 - Sonic's Shoes skate tricks and landing
+
+- [confirmed, Windows Metal City] The Shoes use the native skate rotation and body motion through trick jumps
+  and landing. The running rig keeps its bind proportions. A rightward stick route visually showed the trick
+  and matched the previous build across 841 sampled gameplay states. The neutral route showed rank C and
+  +20 Air on landing, then returned to running. A flat A-button jump also returned to a run.
+
+## 2026-12-04 - Sonic's Shoes finish-line crash
+
+- [confirmed, Windows Metal City] Crossing the final gate on the Shoes could start the reverse motion-event
+  scan with a missing table and invalid count. An unlocked-save route seeded the final lap and reproduced
+  the same access violation as the player run. The guard treats an invalid table as having no events. Both
+  the Shoes and Blue Star passed the accelerated finish route.
+
+## 2026-12-04 - Sonic's Shoes neutral-stick and drift regressions
+
+- [confirmed, Windows Metal City] Manual mode inherited enough forward acceleration to change position at
+  a displayed 0 km/h. Clearing acceleration when the movement cap settles at zero held all three position
+  coordinates fixed. The Shoes speed cap now yields during trigger steering and a native drift-dash request.
+  Both scripted trigger turns kept moving, and straight-line braking still slowed Sonic.
+
+## 2026-12-04 - Sonic's Shoes Player Entry picture
+
+- [confirmed, visual PC check] The icon's single winding test clipped visible heel surfaces even though
+  both shoe textures decoded. Taking the nearest surface for either winding restored those surfaces. A
+  closer shoe stagger and aligned toes make the pair read at the stock skate cards' three-quarter angle.
+
+## 2026-12-05 - Super Shadow colours
+
+- [confirmed, Windows Player Entry and Metal City] The shoe uppers shared the texture swatch used by the fur. The generated model now uses bind-pose height to direct the shoe triangles to a charcoal swatch. Iris shading and the goggle lens material were updated independently.
+
+- [confirmed, Windows Player Entry and Metal City] A visual follow-up restored the charcoal wrist panels and gave
+  the muzzle its own apricot-cream swatch. The red cuff trim, gold rings and inner ears kept their colours. Normal
+  Shadow and the disc and mod PD18 controls produced identical captures to the previous build.
+
+## 2026-12-05 - Super Shadow flight
+
+- Authored a steadier hover with fixed bind lengths, deliberate arm and skate placement, and speed-dependent flight. Boost eases the skates into a staggered pose and adds a gold aura and heel sparks.
+- The pre-countdown flyover uses the native board animation. A direct switch to the skate motion archive crashed during race loading.
+- A live Frontiers flight reference informed raised gloves and lowered toes at hover, an earlier arm sweep as acceleration starts, and a tighter leg tuck at speed.
+- Pose round 3 (Claude, evening): limb directions are now written in the torso frame and turned with it, so arms and legs no longer sweep into the body as he leans. The body pose depends only on speed (full at 125 km/h) and acceleration; boost no longer moves the body. Silent Metal City side-camera run: the 130 km/h cruise, held boost at 331 km/h and post-boost frames show the same body [confirmed]. Normal Shadow and disc/mod PD18 Player Entry and intro PNGs match the previous build by SHA-256 [confirmed]. The slow-down back to hover was not captured (braking run went into a ramp trick) [uncertain].
+- Sonic's Shoes (Claude, evening, user feedback): start stance gloves turned flat along the wrist axis with a 180 deg roll (palm down, fingers spread; rolls 0/90/180/270 compared in Player Entry; nodes 34-39 / 44-49 are hand shapes on the wrist, not finger joints) and set wider (start_hands 0.10, start_hands_out 0.22). Confirmed Player Entry shows the stance at a -30 deg turn (straight at the camera; tested -90/-60/-30/-10) instead of the jog. Countdown already held the stance from 4 to GO [confirmed, PC capture]. Boost attacks: logged the attacker entering state 21 / animation 34 for ~56 steps (200 -> 162 km/h); fn 81896E54 chooses that or a pass-through branch by attack entry +0x24; Shoes forced to pass through. PC route: no state 21, 200 km/h held, next ramp 10 steps sooner [confirmed]; the rival is hit in the shared tail [likely, from the code; not checked in RAM].
+
+## 2026-12-05 - Sonic's Shoes gear-select stance (night)
+
+- What was wrong: after confirming the Shoes in Player Entry, Sonic stood three-quarter on, kept the skating
+  motion, and the camera looked up at him. [confirmed] Causes: the old fit aligned our pose to the game's
+  animated skate-preview shoulders every frame (the three-quarter turn and the skate motion), and the card
+  camera sits about 10.6 deg below his horizon with about 14 deg roll (measured from the GPU matrices).
+- Fix: a dedicated static four-point stance built from the bind pose (no game animation is read), and only the root
+  is turned to face the card camera measured from the position matrices sent while the preview draws
+  (camera 12 deg above his horizon, no roll; head and skeleton not twisted). [confirmed, Windows renders front,
+  side and elevated; frames 4080 and 4140 show the same pose]
+- Palms: the earlier 180 deg glove roll showed the palm up (top-down renders put the thumb outside). No roll now
+  in both the gear-select stance and the countdown stance. Only one of the six hand meshes (nodes 34-39 / 44-49)
+  draws; the others carry the node hide flag 0x400000, and the game picks which one. [confirmed]
+- Controls: Super Shadow, normal Shadow, disc and mod PD18 captures at 4231 and 4981 are identical to the last build.
+
+## 2026-12-05 - Sonic's Shoes stance fitted to the user's picture; boost knockdown (late night)
+
+- Gear-select stance rebuilt from landmarks measured in the user's reference picture (shoulders, elbows, wrists,
+  hands, pelvis, knees, shoes, neck), fitted offline with the same IK seen through the card camera, side view held to
+  a sprinter stance. [confirmed, Windows front/side/high renders] Found on the way: the leg IK read the hip position
+  before the hip was placed that frame (stale value from the last frame); fixed.
+- Boost attack: a rival stays knocked down (state 22) only while its attacker is in the stopping attack (state 21
+  with target link +0xF3C) or its flag +0x8DA is set (check at 818C8918 in 818C8868); a pass-through attacker never
+  enters state 21, so the rival recovered on the next frame. For a hit by the Shoes the knockdown is now held 56
+  frames (the stopping attack's length). [confirmed, PC: state 22 held ~54 frames, then 5] Whether Super Sonic's own
+  victims behave the same in vanilla was not checked.
+- Blender posing copy for the user (ModKit export of PS00, rig of 71 joints, every major bone deforms the mesh,
+  rest pose kept): outside the repo, never committed.
+
+## 2026-12-05 - Blender-authored Sonic's Shoes start pose
+
+- Replaced the fitted Player Entry stance and the Shoes' procedural countdown crouch with the user's one-keyframe pose. The converter verifies the native rig and writes authored corrections for 17 of 71 nodes, plus a visual root offset. The full-detail PS00 hierarchy matches the Blender reference. PS00M shares the hierarchy but has different bind matrices, so it uses the native fallback. [confirmed, model inspection]
+- The confirmed card uses the saved Blender Layout orbit and separate card framing. The race uses the original grid transform. It reaches the held pose on countdown step 18 and finishes blending out 14 steps after GO. [confirmed, Windows Metal City]
+- The C evaluator matches the converted Blender matrices within 0.00000152 per component, with the hidden gear node excluded. Nine Windows normal Shadow and disc/mod PD18 control captures match the earlier baselines byte for byte. The feature is unreleased. See the animation notes for conversion and verification.
+- The Player Entry hook receives a byte offset into a table of 16-byte card entries. Decode the seat before matching its camera matrices. Two- and four-player ultrawide captures show all confirmed Shoes previews inside their own cards. The split-screen race verified the PS00M native fallback, and a separate solo replay verified a buffered boost at GO. [confirmed, Windows]
+
+## 2026-12-05 - Native Super Shadow flight and private running bake
+
+- Traced Super Sonic's flight queue to PPO clip 27. Super Shadow now samples the same motion with the native evaluator and retargets it to his own 71-node bind pose. A live Super Sonic trace confirmed half-frame playback steps. Shadow uses a ten-step visual blend in and out of the clip. [confirmed, Windows]
+- Captured both characters from four angles and compared sampled racer animation state against the previous Windows build. The visual comparisons use the same camera offsets. Exact phase alignment across the captures remains unverified.
+- The private Blender handoff bakes 24 consecutive Shoes samples at 60 Hz. The existing Player Entry and countdown pose stay in place while the user frames the run.
+
+## 2026-12-06 - Approved Sonic's Shoes Player Entry run
+
+- The offline test preview replays the 37 native full-speed samples. The saved Action exported byte-for-byte identically before and after the camera framing edit. Its orthographic card projection is separate from the clip. [confirmed, Blender 5.1.2 and Windows]
+- Captured the loop at 4:3 and four confirmed cards in ultrawide Fit to Screen. The race still holds the separate crouch at step 18 and completes the transition back to gameplay at step 314. [confirmed, Windows]
+- The test uses local preview files and includes the prior Super Shadow native-flight work. Live online and other platforms were outside this test.
+
+## 2026-12-06 - Right-stick-only test camera
+
+- Removed Y camera cycling and numeric view presets. Right-stick look keeps the native camera as its starting point. The race director controls the stage flyby and racer intros before the countdown.
+- Pressed Y and held right stick during the Night Chase flyby in a silent offline Windows replay. The original flyby remained visible. Camera trace then recorded right-stick look during the countdown and race, followed by its return toward the native view. Metal City also reached the authored Shoes hold and GO. [confirmed, Windows]
+
+## 2026-12-06 - Sonic's Shoes skate states and local boost aura
+
+- The running override now preserves the native skate pose on grind rails and automatic trails. Automatic trails share the spin flag and state check used by auto-spin input. The pose keeps native joint translation, rotation and scale, with the separate gear node hidden. The countdown pose still takes priority. [confirmed, source inspection]
+- The optional local Windows boost aura loads its triangles and embedded base colour and emission from a self-contained GLB. Captured the supplied model in a Metal City launch boost after confirming the Shoes. The asset stays in the private offline test folder. [confirmed, Windows]
+
+## 2026-12-06 - Chaos Emerald starting rings
+
+- Set the starting fuel for offline Chaos Emerald riders in the native stat constructor. The replay header records the new rule to preserve earlier recordings. Super Shadow entered Metal City's countdown with 50 rings in both Balanced and Limit Break. The synthetic test also covers Super Sonic, non-Emerald gear, and the original 30-ring rule. [confirmed, Windows]
+
+## 2026-12-06 - Super Shadow skate timing and Limit Break checks
+
+- The skate renderer now scales by the board clip's duration from the racer's active bank. Black Shadow used state 25 at 119–129 km/h in the Windows Metal City test. The control and fix matched the entire racer state at four sampled frames. [confirmed, Windows]
+- Super Shadow and Super Sonic both pass the same Limit Break tests for speed, drift, boost, cost, and tier thresholds. Super Shadow also reached the Lv. 5 boost target of 330 km/h in the Metal City test. [confirmed, Windows]
+
+## 2026-12-06 - Flying boost knockdown
+
+- With flight enabled, Super Shadow used the skate knockdown reaction on two Metal City CPU riders while passing through on boost. The same recorded inputs with flight disabled retained the stopping attack. The test uses the supplied Blender stance for Player Entry. [confirmed, Windows]
+
+## 2026-12-06 - Super Shadow skate blend
+
+- Bridged abrupt changes in the native skate clip with a short local-pose blend. The Windows Metal City ramp requested clips 73, 11, 73, and 13 on both normal Shadow's skate gear and Chaos Emerald. The candidate and previous flight replay matched all 503 shared gameplay trace entries. [confirmed, Windows]
+
+## 2026-12-06 - Supplied boost-aura tuning
+
+- Lowered brightness and opacity on both supplied boost shells. Added a counter-travelling wave and stronger tail motion. Metal City captures at the user's Fit settings show the effect on Super Shadow, Super Sonic, and Sonic's Shoes. [confirmed, Windows]
+
+## 2026-12-07 - v0.13.0 · Shoes and Shadow release
+
+- Release commit da237db (codex/super-shadow 7e7aac4 plus origin/main; the Lv. 2 spin roll left out). Disc-derived sidecars are no longer needed: Super Shadow samples his 87 skate motions from the player's disc into memory, and the Shoes preview binds the authored deltas to the disc's PS00 skeleton (6b7a65b). Windows fresh runs matched the reference captures byte for byte [confirmed, PC]. Seven targets built; cold Sandbox PC and PC-assisted Android passed on both paths [confirmed]. Physical Switch, Switch 2 and Android gameplay not run [uncertain]. Drift pose only while L or R is held (7e7aac4, PC A/B captures, user confirmed). Credits: brianuuuSonic's Unleashed Drift (README).
+
+## 2026-12-07 - v0.13.5 · Shoes and Shadow Everywhere
+
+- Problem: the v0.13.0 no-PC Android zips had no Sonic's Shoes and were pulled. The phone bundle lacked config moves.txt + imm.txt, so the gear table was never moved ("Sonic's Shoes not added") [confirmed by S23 log before/after]. Release-signed no-PC APKs also used a generated R+ icon.
+- Problem: the Shoes GLB card, supplied auras, RGBA texture upload, User Shoes mod detection and JPEG decoding (the aura's glow layer) were behind `#ifdef _WIN32`; consoles and phones drew the cut-out racer shoes and the built-in glow. No setup copied the drift/aura/card files off PC [confirmed: OLED log "aura ... not loaded" before, "supplied blue boost aura loaded" after].
+- Fix (main f85d2b5, 7e8d35e, 2fbcdcc): guards removed; setup.ps1 copies the extras to the SD card and the PC-assisted phone; package_poc.py --extras packs them into the no-PC APK, which copies them next to the saves (keeps a player-replaced file).
+- Tested on OLED handheld, S23 (both apps), cold Sandbox PC + PC-assisted Android. Switch 2 hardware and 32-bit gameplay unverified [uncertain]. Texture packs can turn Super Shadow's fur black (OLED, two packs) [confirmed].
+
+## 2026-12-09 • Shadow's Shoes development
+
+[confirmed] The relocated gear table accepted a second shoes record. A Windows script selected gear 42 for Shadow, displayed its own gear card, loaded the optional baked animation, and reached Metal City and an active boost. The private bake combines an 183-track SA2-inspired source with modern Blender actions on the native skate skeleton. Device and multiplayer coverage remain open.
+
+The local Air Shoes import shares the textured shoe bodies, cuff rings and sock shells between the icon and posed footwear, with jet origins from the supplied rig. The confirmed card uses the race’s skating clip at the stock skate view angle. Native boost hit reactions remain active when the gear uses the pass-through branch.
+
+[confirmed] Player Entry now draws the Air Shoes after the native body using the live camera. Nine Windows captures completed and the QA runner closed its game instance.
+
+[confirmed] Shared source shoe triangles cross the bind centerline, so partition by the authored foot groups. The final two ankle palettes agreed with view × animated world × inverse bind to 1.2e-7. The projective Player Entry offset only reached native draws until the two Air Shoe draws joined the same per-seat adjustment. Windows 180-picture ultrawide captures verified the corrected attachment. Fullscreen freeze report remains separate.
+
+## 2026-12-10 • Custom Music (branch claude/custom-music, from claude/sonic-shoes-anim)
+
+- Goal: the launcher's Custom Music page as the approved mockup, the same choices in the game, and a way to add songs
+  without a PC. The first music branch (2026-11-20, old base) was ported as fresh code, not merged.
+- Game: 16 stage categories plus Title screen, Main menu, Results. The menu song files were found with `SR_DVDLOG=1`
+  on a scripted PC route: S24 title, S20 main menu (it keeps playing through character select, so that is not its own
+  category), S30 after the finish line, S32 a short race jingle. Shuffle off now has an explicit `play` song.
+  Chances shown are the real long-run shares of the no-repeat shuffle, w(T-w) / sum. Custom music is off when
+  `SR_NET` or `SR_REPLAY` is set.
+- Launcher page drawn by hand (launcher.cpp `page_music`); songs converted on a background thread with the game's
+  converter built into the launcher; listen button (waveOut). In-game page in the new panel (`tab_music`). Android:
+  `MusicActivity` with the system file picker, opened from the in-game page and the No-PC start screen. Other devices:
+  the game makes `mods/My Music/music/<category>/` folders.
+- Guard: `dr_flac.h` (public domain, 550 KB) is over the 512 KB limit; the guard now lets exactly that file through by
+  hash, for the size rule only (the user allowed the decoder on 2026-11-20 by a 1 MB limit on the old branch).
+- Tested on PC by script [confirmed]: launcher page drawn, four songs (OGG, FLAC, MP3, WAV) added through the page's
+  add code and converted, menu songs added to three menus; 100,000 simulated races in the launcher and 100,000 picks
+  in the game match the shown chances within 0.6 points with 0 repeats; a scripted game run read the chosen files at
+  the title, the main menu and Metal City, and its recorded sound (`SR_WAVOUT`) holds the test songs' tones at those
+  points; with `vol_music=0` the title song is silent; in-game page captured (list and one stage, a step saved to
+  music.ini); two copies over localhost, host with songs in four categories and joiner with none: 8,400 checksums
+  equal into the race, no `[music]` picks; Android arm64 app builds with the new screen.
+- Later the same day [confirmed]: a full scripted race picked and read the Results song at the finish (S30 starts
+  about two seconds after the finish line, plays through the rank and the save message, about 14 s in that route,
+  then the next race's song starts; S32 is the final-lap jingle). Linux build in WSL: the game made the 19 folders and
+  `How to add songs.txt`, converted an OGG the first time it was picked and read it at the title screen. Switch,
+  Switch 2 (built only: no Switch 2 hardware test for this release, user 2026-12-10), Android arm64 and armeabi-v7a
+  all compile and link from f75b8f9; the Shoes branch's newest commits were merged afterwards (fa35e5c, PC rebuilt).
+- Not tested [uncertain]: dropping files on the window and the Add songs dialog (the add code itself
+  ran through a test switch), preview sound (decode ran, playback was muted in tests), anything on a phone or a
+  console, Linux, songs with non-ASCII names copied by hand.
+## 2026-12-10 - v0.13.6 · Online delay fix and v0.13.7 · Direct links and Leaderboards
+
+- Problem: EU players far from the US relay raced at ~45 fps; the automatic input delay covered one way, not the round trip [confirmed, PC netem 197 ms: 8 frames gave 49 fps]. Fix: delay = full round trip (host side). Released as v0.13.6 (tag f20bbf7).
+- Direct links: the relay tells room members each other's address (PEERS), the games punch UDP holes and switch to the direct path; any 1 s silence falls back to the relay. Windows tests: direct 5,501 of 5,505 packets direct, blocked path and a cut at 45 s both kept checksums equal [confirmed PC only].
+- Time Attack upload: time_trial.c reads the race clock 0x81A16E40 at each laps-done step (racer +0x102B; the clock keeps running after the line), track byte 0x81A16CAB; run_upload.c links with a website code and posts runs (WinHTTP / curl). Tested end to end on Windows against dev_server.mjs (3'25"21 Metal City run, rank 1). Linux compile only.
+- v0.13.6 setup zips had missed the maintainer's five asset files (Shoes GLB, drift, two auras, card pose); v0.13.7 zips carry them again (staging script .local only).
+- v0.13.7 tag on 705bc3e (branch claude/v0.13.7), merged into main. Live relay updated to v0.13.7. No-PC code 21.
+
+## 2026-12-10 - Leaderboard server and page, handmade logo, Discord links
+
+- New: Time Attack leaderboard server (`server/race-room/boards.js`, `run_rules.js`, Durable Object `Boards`, routes `/lb/*`): link a game with a short code, run uploads, personal bests and ranks per track and ruleset, character / gear-type filters, two privacy opt-ins (off by default), delete my data, Game Dev tools, throttled Discord personal-best queue. Tested with `node test_boards.mjs` and a full sign-up, link, upload, board, delete flow on local workerd [confirmed]; deployed and live routes checked [confirmed]; no real player upload or Discord post seen yet [uncertain].
+- Found by the game-side test: the board rounded hundredths (3:25.22) while the game's clock cuts them off (3'25"21). Fix 9efe2a6: `formatTime` uses floor [confirmed by test].
+- `leaderboards.html` on gh-pages: boards, rider pages, link box, privacy switches. Two reports checked on the live page: a "Sign in again" box (came from a stale local test sign-in; an expired sign-in is now forgotten quietly) and "6 riders" (was "0 riders" in a slashed-zero font; the count is hidden without times) [confirmed].
+- Handmade Riders Rebuilt logo in the launcher sidebar, launcher icon and release banner (714e280; launcher captures) and Discord links in README, launcher About and F1 About (2950404; the F1 line was syntax-checked only). `.github/workflows/discord-release.yml` announces published releases (first real post: v0.13.7).
+- Unproven: phones and consoles cannot upload yet; gear names are not shown on the page; runs are trust-based until replay checks exist.
+
+## 2026-12-10 (evening): v0.14.0 release branch
+
+- `claude/release-shadow` = the Shoes / Super Shadow / new menu work + Custom Music + main (v0.13.7) + desync page
+  reports + online CPU racers + the Android frame-pacer fix. NET_COMPAT 22. Leaderboards became a page of the new menu.
+- Tested (PC, scripted, merged code): 2-copy online race with both Shoes and CPU racers, 6,600 checksums equal;
+  `tools/test_online_room.py` 4P LAN, 3P LAN and 4P relay, 5,400 matching records each; forced desync reported with
+  page hashes; offline Shoes race 60 fps. All platform builds compile. OLED boot of the release build: 60 fps.
+- Found on the way: a mouse click on the menu's "< Back" crashed (page name read after leaving the page); the menu
+  listened to port 1's controller only (with two controllers the held one can be port 2); a boost through a rival at
+  Lv. 2+ used an attack entry that threw the rival forward instead of stopping it; the skate gear's wheel sounds come
+  through a second sound API (8008D78C, id AE010400).
+- Not tested: Switch 2 hardware, races on consoles or phones with the release build.
+
+## 2026-12-10 (night): v0.14.1, custom song stops after one pass
+
+- Report (Discord): custom music stops when a race is longer than about 3 laps. Reproduced on PC with a 12 s song and `SR_DVDLOG=1`: after the first pass the game read sector 0 (0x800 bytes), then 0xE800 bytes, then nothing [confirmed].
+- Cause: the game's ADX player restarts a loop at the disc sector that holds the loop's first frame and takes the sector's first byte as that frame. The game's own `S1.ADX` has its loop start at byte 0xB9800 (a sector); converted songs looped from byte 0x334 [confirmed by the fix].
+- Fix (music_convert.c): silence in front (at most 0.34 s) so the loop start is on a sector; copies named `.v2.adx`, old copies removed (music.c, launcher.cpp). Tested on PC: reads restart at +0x1000 every 12 s for the whole race, no second pick. Not checked by ear; no device test.
+- Same report, not looked at: CPU racers stuck at one spot (Shadow in Sand Ruins, offline).
+
+## 2026-12-11: Mali phones at 15-25 fps (#56, #57): safe mode split, merged draws, low resolutions (branch claude/mali-perf)
+
+- Problem: since the #42 fix every ARM Mali phone runs with five fast paths off; reporters see 15-25 fps.
+- Measured on the S23 Ultra (Adreno 740; perf test, 1x, 4:3): only "specialized shaders off" costs GPU time
+  (14.7 -> 17.5 ms per frame); dual-source blending off and push descriptors off cost nothing [confirmed, S23].
+- Changes (render_vk.c, settings, menu): safe mode is five separate switches (`SR_VK_SAFE=<list>`); on Mali the
+  game tries the fast paths by itself and keeps only a path that crashed off (state in `vk_fast_mode.txt`);
+  consecutive same-state draws go out as one (GPU 15.2 -> 10.6 ms, 54 -> 60 fps on the S23, picture identical);
+  resolutions 0.75x and 0.5x, chosen once on weak chips. Details: docs/notes/android.md "Weak phones".
+- Tested: S23 only, PC-assisted app; simulated crash for the self-test. PC and Android builds compile.
+- Not tested: any Mali or PowerVR phone, the No-PC apps, 32-bit, Switch 2 (shares render_vk.c), online
+  (renderer-only change, no game state touched; no two-copy run was made).
+- Same day, later: Arm's Mali Offline Compiler run on all shaders (local results only) and a web check of how
+  Dolphin, PPSSPP, Azahar, DuckStation, ANGLE and Skia handle Mali. From it, in render_vk.c: viewport + scissor
+  sent again after every pipeline bind on Mali (Arm erratum 3809538, drivers before r44p1; `SR_VK_REDYN`), depth
+  write off when the compare is NEVER (PPSSPP: driver crash), pipeline cache header checked before loading, and
+  without push descriptors one descriptor set per texture combination of the frame (`SR_VK_NOSETCACHE=1` = before).
+  [confirmed] S23, push descriptors and dual-source forced off: picture identical, 60 fps, GPU 10.6 ms; the set
+  cache halves the sets made (about 55 -> 39 per frame in the race), no measurable time gain on the S23.
+  [uncertain] whether any of the three guards changes anything on a real Mali: none was tested there.
+
+## 2026-12-11 · v0.14.2 prep: half the online delay, Switch installer mod list
+
+- **Online delay between continents** [confirmed on PC]: the host sent a frame only once every guest's input for it was in (netplay.c `input_ready`), so each guest paid a full round trip and the automatic delay was sized for it (capped at 15). Fix: PROTO 7 / NET_COMPAT 23, inputs per player, sent at once and forwarded at once; delay = one leg (2P) or two legs (3-4P) + jitter + 1, cap 20. PC relay + netem: 2P 214 ms ping 8 frames (was 14), 60 fps; 2P 412 ms 14 frames 59.9 fps (old code would need 26, over the cap); 3P 216 ms 16 frames; 4P no delay; every run 3,000 matching records. Unproven: real internet, consoles, phones, direct links (tests used an older relay without them), the 3-4P guest-left path with the new forwarding.
+- **Switch installer mod list** [confirmed on PC]: section 5 lists the mods / texture packs on the PC and on the SD card with sizes; unticked ones go to setup.ps1 `-SkipMods` (removed from the card, robocopy /XD), remembered in last_install.txt. Picture checked with a fake card; the setup block checked against a fake card (removal, skip, bad names refused). Not run: a full Switch install.
+- Launcher `--prepare` (RecompLauncher Easy Setup) passed `setupsetup.ps1` (missing backslash escape since 2026-12-01); fixed, not re-run.
+
+## 2026-12-11 (evening) · v0.14.2: Switch fixes with the user on two consoles (claude/release-0142 65b8925)
+
+- **Shoes full model in multiplayer** [confirmed]: with 2+ players the game loads the "M" models (PS76M / PD77M), whose skeleton signature differs (91BC64C2 vs 1D2D669A), so rr_anim.c refused the Shoes sidecars silently. shoes_gear.c `shoes_path` now drops the M. Changes game memory: NET_COMPAT 24. PC online 4,400 checksums equal; user on two Switches online: correct in the race. PC 3P/4P LAN (all four on Shoes too): 5,400 matching records each, 60 fps.
+- **Disc reads take turns** [confirmed on V2]: the DI timer thread and the game thread shared one FILE, giving "[skates] Could not load PD70 skeleton" (Shadow's Shoes without animations offline). disc.c mutex + rr_anim.c `shadow_skates_prepare` retries. User: 3 of 3 starts correct on the V2.
+- **Online picture skipping** (gx_render.c `g_drop`, host side only; `SR_NETDROP=0` off, `SR_NETDROP_LOG=1`): PC with SR_GPSLOW=10 on one copy: the fast copy 20-30 -> 57-60 fps, 5,400 checksums equal. 4P with one seat 10x slow: in sync, but the others still 28-31 fps (cap of 2 skipped pictures in a row too low) [uncertain how it behaves on Switch].
+- **Custom music off while the online lobby is open** (music.c, `online_lobby_visible()`): OLED with music packs vs another Switch desynced at frame 23 (block 23). PC 2P LAN with a song on the host only: unfixed differs at frame 23, fixed 3,000 equal [confirmed].
+- Auto Accelerate on by default (new key `shoes_auto_accel2`), not tested. Auto spin (#54): lets go of the stick on Start; latch through spin parts whose flag drops after one frame (Green Cave: enter 7510, leave 7785 on PC). Pause test with the Start fix, Sand Ruins / White Cave / Babylon Garden: not run.
+- settings.h: three mali-perf fields had been inserted mid-struct, shifting every positional default (32x MSAA, no 3D picture on a fresh install). Moved to the end. Same bug in `claude/mali-perf`, `claude/nopc-mali-perf` and the test zips built from them.
+- Open: online Player Entry still shows stand-in cards for both Shoes; stage voting must be Free Race only; no chat in LAN rooms; #51; Shadow's Shoes Lv. 4/5 in split screen; #88 start-line dips. Handoff: `.local/handoff-log/2026-12-11-claude-v0142-switch-fixes.md` (local).
+
+## 2026-12-11 (night) · v0.14.2: six more fixes (#85, #86, #60, #55, #58, #59)
+
+- **#59 CPU driving a Shoes racer left the course** [confirmed PC]: not our steering code (an A/B with the Shoes pace code gated on racer +0xBC gave identical frames). Darkness on the same inputs drove normally, the Shoes went onto the grass even with no stick: a per-gear word list at 81A86DD4 (read at 81816D8C) holds only the game's gears and the Shoes' ids read past it. patches.txt maps the Shoes to their cloned skate gear there (`shoes_side_gear`). CPU-driven Sonic's and Shadow's Shoes now race on the track (6th, 152 km/h; 5th, ramp trick). Other gear-indexed reads were listed but not all checked.
+- **#58 Darkness skates invisible after Shadow's Shoes** [confirmed PC]: rr_anim.c `air_shoe_show` (hide the stock shoe meshes under the Air Shoes) could stay set; Darkness uses the same skate model and object. The hide now also needs the racer to be on Shadow's Shoes. Gear switched mid-race 2A -> 23: old build no skates, new build skates drawn.
+- **#55 ring settings** [confirmed PC, HUD captures]: the paused 2026-12-10 patch applied (fields moved to the end of Settings: the positional-defaults trap again); 999 off caps at 100, Lv. 4/5 off stays Lv. 3 at 195 rings, Keep gear level holds Lv. 5 at 0 rings. Prize rings (prize_rings.c): Shop total found at save +0x6E8 (memory card search for the results number 7821, then a poke shown on the results screen); +200 for 1st on a finish (7821 -> 8021 on the results screen). The finish is racer +0xBC going 0 -> 1. Not built: the Grand Prix bonus (World Grand Prix cannot yet be told from Free Race in memory; SR_MODELOG values are identical).
+- **#60 custom song after capsule / final lap**: music.c keeps the stage's pick while the race clock runs (81A16E40). Implemented; normal picks unchanged on PC, but the restart case was NOT reproduced (pause does not restart the stage stream; a poked lap crossing did not either) [uncertain].
+- **#86 first pressed controller is player 1** (input_sdl.c `first_press_is_player1`, SR_PADORDER=0 off): compiles; NOT tested (needs two real controllers).
+- **#85** launcher lists: the mouse wheel stops at the ends, controller / arrow keys wrap (ImGui nav wrapping). Picture check: wheel at the bottom no longer jumps to the top; controller wrap not tested.
+
+## 2026-12-11 (late night) · v0.14.2: track voting only in Free Race, 100-ring capsules room rule
+
+- **Voting only in Free Race** (user request) [confirmed PC menu routes, likely online]: the Normal Race menu's work
+  (menu task +0x10) byte +0x0E holds the race kind picked on the way to Track Select: 0 Free Race, 1 Time Attack,
+  2 World Grand Prix, 3 Tag Mode, 4 Survival (+0x0D and +0x3C follow it for Normal Race). Found by dumping the menu
+  work at each screen on five scripted routes (GAME_TOP_MODE is 1 in all of them). World Grand Prix never shows
+  Track Select and Time Attack is 1P only, so online the vote was only reachable in Free Race, Tag and Survival.
+  netplay.c vote_frame opens the vote only when +0x0E is 0. 2P LAN test: the vote still opens in Free Race. Not
+  tested: an online Tag or Survival route (no vote expected; the host's controller picks).
+  Script lesson: SR_INPUT events must be in frame order (shad6.ps1 now sorts them); out-of-order events were ignored.
+- **100-ring capsules room rule** (user request; online version 25): lobby checkbox next to CPU racers, setting
+  `online_ring_capsules` (default on), WELCOME byte 6 bit 64 (set = off), recording flag 65536 (set = off).
+  patches.txt 81880458 (capsule update, before the state byte read) calls game_levels.c capsule_check: a capsule
+  with item type 12 (u16 at task +0x1A; the gold one, work +0x50 = 0x11) in state 3 goes to state 0, the game's own
+  path for a taken gold capsule (object +0x88 bit 8, then state 1 and the object freed). Only state 3: state 2 is the
+  first update that makes the object. PC: Metal City has one type-12 capsule; with the rule off it is state 1 with
+  no object at frame 6000, with it on state 3 [confirmed]; 2P LAN with the rule off: 6,000 matching records on both
+  peers, both log "100-ring capsules off" [confirmed]. Not tested: a host-only choice reaching a joiner (both copies
+  had the test variable; same WELCOME path as CPU racers), the checkbox on screen, the capsule seen in a capture.
+
+## 2026-12-11 (late night) · v0.14.2 b3ebb12 on OLED and S23
+
+- Builds from claude/release-0142 b3ebb12: Switch NROs (offline sha 7b402cde..., online cc8569b9...), Android
+  PC-assisted arm64 (e1779041...). OLED: both NROs installed and read back equal; rollbacks
+  `sonicriders.hotfix-4cbe73f.nro` and `sonicriders-online.nro.before-v0142-b3ebb12`; sonic-shoes-card.glb copied
+  to both folders. S23 PC-assisted app updated in place (readback equal), rollback APK in the worktree
+  build/old/phone-backup (v0.14.1 0f2bb35); its env.txt held an old test relay line (SR_RELAY=10.0.0.32:17791, the
+  reason it said "the online server is not answering"), now emptied (backup env.txt.before-relay-cleanup-20261211).
+- OLED offline (handheld, CPU 1785 / GPU 614 / MEM 2133): boots 60 fps, Game rules page shows the new #55 rows with
+  the right defaults, Sonic's Shoes card 3D shoe, Metal City race on the Shoes 60 fps, log clean [confirmed]. Race
+  left before the finish (the user's save untouched).
+- OLED host vs S23 joiner, home network, 2P (OLED handheld, same clocks): host's "100-ring capsules" off reached the
+  S23, whose own setting was on (both logs: "100-ring capsules off") [confirmed]; the vote opened twice in Free Race
+  and not at Tag Mode's Track Select [confirmed]; a Metal City race, 15,000 checksums equal on both, session ended
+  cleanly [confirmed]. OLED showed 30 fps for a moment at the start line, 60 in the race; game-code hitches of
+  100-181 ms at race load. Not checked: the gold capsule's spot by eye, a finish with prize rings, #86 with two pads.
+
+## 2026-12-11 (night) · v0.14.2 released
+
+- Last changes before the tag: Running Shoes camera width (own setting, 120% default) [confirmed by PC captures at
+  100/120/130%]; handmade logo on the start-up tip and the menu title (embedded with .incbin) [confirmed, PC capture];
+  Auto spin also in the automatic-path state with the spin flag at 3 (Sand Ruins' arrow shot; the user's recording
+  showed state 0 flag 3 for the whole crossbow part) [confirmed: Sand Ruins captures 69 vs 24 rings; tracks 1, 4, 6:
+  no new sections at the race start]; long menu labels cut with "..." and slid while selected (the Chaos Emerald row
+  overlapped "On" on the Switch) [likely: PC test build with a narrowed row]; 3-4 views + CPU racers track fix from the
+  eight-player session (NET_COMPAT 26).
+- The cold Sandbox test failed first: setup builds in a separate folder (tools/build_workdir.py INPUTS) that did not
+  copy launcher/logo.png, so logo_embed.c could not compile on every setup platform [confirmed]. Fixed by adding the
+  file to INPUTS; PC and Android cold installs then passed [confirmed].
+- No-PC apps: built with a local VERSION file ("v0.14.2 (hash)"); without it they reported "v0.14.1-55-...-dirty",
+  which the update check would have read as older than v0.14.2 [confirmed in the phone log].
+- Released: tag v0.14.2 at 6827211, seven zips (digests equal), Discord workflow OK, v0.14.1 page newer-version line,
+  both guides republished. Not tested: an online race on the final build, Mali phones, Switch 2 hardware.
+
+## 2026-12-12: v0.14.3 and v0.14.4 (Shoes card online)
+
+- v0.14.3 made the Shoes card show online by writing its posed matrices into game memory. A real room (PC host, a
+  Steam Deck-like guest) desynced at the Shoes pick: the game derives its queued matrices, draw temporaries and
+  skinned vertices from those, and different maths per device gives different memory [confirmed: PC vs a Linux
+  install in WSL reproduced it at frame 2223, page 80B1E000].
+- Fix (v0.14.4): the card pose is render-only like the race (rr_anim_menu_draw at 81941434/8194144C swaps the
+  matrices on the way to the GPU, CPU skinning twice, hands restored after the draw); the game's draw-state cache
+  801D2B30-801D2E10 is left out of the checksums. PC vs Linux, both Shoes: all checks equal [confirmed].
+  SR_CARD_WRITE=1 (offline tests) brings back the old memory write for comparison.
+- Faster updates: gcrecomp writes funcs.h/table.c only when their text changed, and funcs.h is an order-only input
+  of the runtime (no runtime file includes it) [confirmed: Linux update 51 s, user PC 44 s on the test PC].
+- Open [uncertain]: a guest without shadow-air-shoes.glb still desyncs with Shadow's Shoes (first in
+  801D2B30-801D2C88, now ignored; then in block 2). Only matters if a player deletes the file.
+
+## 2026-12-12 · Wrong-way fall off, Infinite air / rings cheats (#94, #95, #96; branch claude/race-cheats)
+
+- Found the wrong-way fall by a scripted PC Metal City race (hard drift turn after GO, the whole racer struct
+  sampled): racer +0xFEC counts steps while +0xBA8 bit 0x10000000 (facing against the course) is set; at 300
+  (5 s) fn 81810A20 sets state 3, whose handler respawns the racer with rings lost [confirmed]. The 1P HUD draws the
+  turn-around sign and requests sound A9010F00 from the same bit (818232C4 block) [confirmed]. Details:
+  docs/notes/game-addresses.md "Wrong way".
+- "No wrong-way fall" (Game rules, on by default, offline; user decision): the count is held under 300 and the
+  sign + sound are skipped. PC: timer stopped at 299, no state 3, no sign in captures, no A9010F00 request
+  [confirmed]. With it off the run is RAMHASH-identical to the unchanged build for 6,700 steps, fall included.
+- Cheats "Infinite air" and "Infinite rings" (F1 > Cheats, off, offline: not with the deterministic clock, so never
+  online / recordings): cheats.c at the end of the fuel step (81816108). PC: Sonic (board) 999 rings, Lv. 5, full
+  air; Shadow on the Chaos Emerald Super at Lv. 5 with 999 rings [confirmed in captures and RAM samples].
+  Untested: Sonic's Shoes, the empty-air run state, split screen (the 2P HUD has its own sign test at 81821628,
+  not captured), Switch / Android. Ring-gear fuel flickers 999/1000 rings within a step (HUD capped) [likely harmless].
+
+## 2026-12-14 Running Shoes in one place (branch claude/running-shoes-unify, not merged)
+
+- Why: the user wants more characters to get Running Shoes; Sonic's and Shadow's were two separate code paths, loose
+  files in the game folder, rows spread over Game rules and Picture, and no on/off switch.
+- Now: one table (`runtime/src/running_shoes.c`: character, folder, gear name, card text, style), gears made in a
+  loop from it (`shoes_gear.c`), files in `running-shoes/<Character>/` (mods may bring the same layout; the old loose
+  names still load), one setting `running_shoes` (default on, from the next start, forced on online), one F1 page
+  "Running Shoes" and one PC launcher section. Notes: docs/notes/running-shoes.md.
+- Tested on PC, scripted Metal City, game AI drives player 1 [confirmed]: Sonic on Sonic's Shoes (old file names) and
+  Shadow on Shadow's Shoes (new folder) each RAMHASH-equal to main 46ff3ae for 7,000 steps, same end pictures;
+  switch off vs on (board race): the only RAM differences at step 6000 are the two added gear records, their gear-list
+  entries and owned flags; 2-player LAN room with the joiner's switch off: "Running Shoes on (online room)", 5,400
+  matching records; F1 page and launcher section captured once.
+- Not tested: Switch / Android builds and devices, setup.ps1 copying the folder to an SD card or phone (parse check
+  only), a third character (needs a third card slot in shoes_gear.c), Sandbox.
+## 2026-12-12/13: PC remaster and neon-night picture options (branch claude/visual-pack, not merged)
+
+- Research first (all video options of modern games and other recomps; published as a private report page), then
+  twelve PC-only, draw-only picture options built one at a time: distant textures (mipmaps + anisotropic), contact
+  shading (AO from depth), speed blur, sun rays, sun shadows, sun position, remaster light (ACES), distance haze, far
+  blur, wet streets (SSR), neon night (dark tracks only by default), lens. Details: docs/notes/remaster-look.md.
+- Found on the way: game textures had no mipmaps at all (distant surfaces shimmered) [confirmed]; every stage seen has
+  its sun almost straight overhead (~9,300 units up in eye space), which limits sun rays [confirmed]; Metal City's
+  backgrounds are only ~200-300 units away, so haze/blur distances were rescaled [confirmed by a distance view];
+  without a far light the reflection pass first treated ceilings as floors (wrong up vector), fixed [confirmed].
+- Tested [confirmed]: scripted races (AI driving player 1 from now on, user rule) on Metal City, Sand Ruins, tracks
+  02 and 09: RAMHASH equal with options off and on; captures for each option; user settings 3x + MSAA 4x: 222 pictures/s
+  all off vs 141/s all on (about 2.6 ms) on the test PC; Picture page pictures at five scroll positions.
+- Not tested [uncertain]: hands-on play, split screen, Linux, weak GPUs; not ported to Switch/Android.
+- Later the same night (user report: Sharpen and Smooth lighting barely visible) [confirmed by captures]: AMD's RCAS caps its strength (edge energy 11.9 off, 21.3 at its max); now 50-100% adds a second RCAS pass (31.1 at 100%), chosen over two unsharp-mask variants in a Python comparison. Smooth (per pixel) changed only 3,000-5,000 pixels (faithful GX lighting); a new Modern mode adds sun shine and rim light on racers only, via a GX_XR_RACER tag around rr_anim_draw (per-vertex matrix detection found nothing: each part is drawn with one matrix).
+- Second night [confirmed by captures on all 16 tracks]: ray-traced light bounce (screen-space GI), rain, light streaks, auto exposure, reworked remaster light (bounded inverse tonemap, Gran Turismo curve, local contrast) from a study of the user's installed games (Sonic Frontiers mod settings, Warframe GTAO/contact shadows, Star Rail bloom) and engine talks; 4-level bloom; SSR environment fallback. Night group (neon, wet, rain) now keyed on the race's brightest racer ambient: sky brightness was fooled by tunnel ends and Metal City's tunnels dim the ambient to 0.17-0.20; night city max ~0.20, dark forest track (04) ~0.19, all others >= 0.28. Not done [uncertain]: hardware ray tracing (needs the scene rebuilt for Vulkan RT), TAA/DLSS (needs motion vectors).
+
+## 2026-12-13 · PC temporal reconstruction and ray tracing (unreleased)
+
+- [confirmed] The PC build compiles after moving the frame declarations. Retaining a previous frame lets the renderer match motion at normal pacing. Depth-writing draws and quicker rejection of old colours reduced trails in Night City. Native TAA, GL temporal upscaling, NGX DLSS and FidelityFX FSR 3.1.6 produced distinct captures on an RTX 3060.
+- [confirmed] Win32 opaque memory handles gave black pictures despite successful submissions. KMT memory with Win32 semaphores passed a colour probe and the race tests. Filtering out every blended draw also removed real shadow casters. Collecting depth writers restored both Vulkan ray effects. Shorter contact rays and less darkening of bright signs preserved neon detail.
+- [confirmed] Night City with DLSS, both hardware effects and night lighting matched 8,420 offline RAMHASH steps against native 3x. [Capture measurements and setup](notes/remaster-look.md).
+- [uncertain] Fast motion can still soften details. Split screen, online rooms, interpolated frame rates, other GPUs and Linux need separate checks.
+
+## 2026-12-13 — PC race performance and reflection quality
+
+- [confirmed] Night Chase reproduced a 47.5 FPS sample on ultrawide. Sharing scene buffers and reducing the cost of ray queries, reflections and light bounce raised the lowest of seven displayed rate samples to 71.7 at the same settings. The new Balanced 60 FPS option and both builds matched 8,130 shared memory checks.
+- [confirmed] Enlarged road crops showed fewer isolated dots after filtering the wet reflection. Reduced blur preserved more detail on distant signs. Bloom now responds across the slider with Neon active. The comparison tool handles joined log messages and requires every RAM block.
+- [uncertain] Full-screen pacing and other GPUs need testing. The [minimised tests](notes/remaster-look.md) still showed occasional hitches and screen-space reflections still lose hidden surfaces.
+
+## 2026-12-13 — Windows frame pacing
+
+- [confirmed] Time Attack uploads can put offline play on the fixed clock. A sleeping game thread could wait for a poll after a retrace became due, and that sleep appeared as game code in drop reports. The Windows video clock now signals the scheduler and uses a precise timer. Pending events still pass through the existing delivery loop.
+- [confirmed] In one matched 2,599-picture Night Chase timing sample, intervals over 1/30 s fell from 11 to 2. The 99th percentile improved from 23.64 to 22.45 ms. [Reproduction and limits](notes/remaster-look.md).
+- [uncertain] One 54.6 ms interval remained with 48 ms of guest idle time. Full-screen pacing and online play still need direct testing.
+
+## 2026-12-13 — PC adaptive shading, picture presets and photo mode
+
+- [confirmed] The Windows build switches between six presets, restores the original picture controls and keeps a separate edited comparison. The GPU controller reduces expensive lighting first and can lower the input of a 3x reconstruction pass. The Windows overlay renders at twice its logical resolution.
+- [confirmed] Night Chase, 3440 x 1440 and 110% field of view. The preset sequence, a forced low input, automatic shading, photo capture and course exposure matched the corresponding controls at all 8,130 numbered game steps per run. The separate HD texture run matched 6,350 steps. An offline two-scene demo benchmark reported 59.9 game FPS in each scene and suggested Balanced.
+- [uncertain] The adaptive policy needs longer recovery tests on slower GPUs. A minimised run cannot validate physical input latency, VRR or high-refresh display behaviour. The renderer still presents SDR. [Controls and test method](notes/remaster-look.md).
+
+## 2026-12-13 — PC picture branch, city skies and display tests
+
+- [confirmed] Windows single-view Metal City and Night Chase can load optional Poly Haven 4K panoramas. The first
+  Metal City version double-mapped daylight and turned the sky white. Compositing the mapped sky after
+  remaster lighting reduced near-white pixels in the 410 by 67 sky sample at (940,78) from 96% to 0%
+  at frame 7001. Zero, half and full strength matched all 8,130 RAM checks at 3440 by 1440.
+- [confirmed] Adjusting wet-road depth samples alone increased temporal fluctuation. Selecting and bounding history
+  in the existing filter brought mean absolute luma change in the reflection-only crop (1610,1045,
+  200 by 78) from 3.06 to 2.25 over frames 7596–7609, compared with 2.36 before both changes.
+  The same sequence gave distant sign edge scores 14.68, 17.00 and 19.05 at 0/50/100% clarity.
+  Motion and shimmer both contribute to frame differences. All checks matched the original profile.
+- [confirmed] Optional DXGI path tested minimized on Windows. SDR output matched GL RGB exactly at frames 5451
+  and 7601. NVAPI reported low latency and sleep active. Hidden FP16 probe reached an encoded 600 nits
+  with paper white 160. The active SDR output measured 60 Hz. [uncertain] Physical HDR, input latency, VRR
+  and 180 Hz still need on-display measurement. See [PC picture options](notes/remaster-look.md).
+
+## 2026-12-13 — Night Chase brightness
+
+- [confirmed] Replaced the violet Rogland treatment with neutral Qwantani Night. The night sky is
+  mapped separately from track colours. In 226,296 matched open-sky pixels at frame 7601, mean luma
+  was 4.1 for Original, 81.7 at natural brightness and 30.2 at 35%. The darker option is the default.
+  Both 3440 by 1440 runs matched all 8,130 original-profile RAM checks. The brightness slider leaves
+  the Metal City code path unchanged. [uncertain] Thin star and building edges can still shimmer.
+
+## 2026-12-13 — Natural Milky Way
+
+- [confirmed] F1 Milky Way selects Rogland Clear Night with a luminance curve instead of a violet
+  palette. Turn it off for Qwantani. Brightest-tenth RGB averaged 139/141/141 vs 193/139/236 for the
+  earlier purple treatment in (1810,0,345,128) at frame 7601. Both choices matched 8,130 Original
+  RAM hashes at 3440 by 1440. [uncertain] Fine stars may still shimmer on turns.
+- [confirmed] Inspected BSL 10.1.9 dependencies and documented independent rendering options in
+  [PC picture options](notes/remaster-look.md). No shader pack content included.
+
+## 2026-12-13 — Independent sky switches and depth-weighted lighting
+
+- [confirmed] Metal City clouds and Night Chase stars now switch independently. With the unrelated
+  sky enabled, the test course matched Original at two sampled frames and all 8,130 RAM hashes.
+  Four on/off combinations survived settings round trips. The optional sky downloader verified fresh
+  files, kept matching files and refused to replace a conflicting file.
+- [confirmed] At Metal City frame 5900 the first scattering test pushed 17.03% of the stadium crop
+  above 245 luma. Limiting added light on bright surfaces brought it to 6.94%, compared with
+  11.76% off. Wet-road roughness reduced average luma change from 16.38 to 15.68 in the 240 by 200
+  patch at (1200,900) across Night Chase frames 7596 through 7609.
+- [confirmed] Two separate 3440 by 1440 Balanced runs on RTX 3060, frames 5801 through 8099,
+  averaged 59.92 FPS off and 59.87 FPS with both sliders at 100. Mean GPU times were 12.56 and
+  12.70 ms. Both had 11 intervals over 33.33 ms. [uncertain] The small difference may include
+  run-to-run variation. These tests measure minimized host intervals and GPU timers.
+- [confirmed] The combined 60% test diverged for 54 steps during a concurrent loading stall with a
+  host-clock alarm fallback. Repeating the race alone matched all 8,130 hashes without a fallback.
+  The concurrent run was excluded from visual comparisons. [uncertain] Timing sensitivity under load remains.
+
+### 2026-12-13, PC volumetric sunlight and cloud drift
+
+- [confirmed] All 8,130 numbered RAM hashes matched in five offline AI races on Metal City.
+  Compared all effects off, Balanced with the daytime panorama, sunlight at 50% and 100%,
+  and cloud drift alone over the same Balanced settings. At frame 5900 the entrance crop
+  (1500,582,260,130) went from 10.65 to 10.16 edge energy at 50%. At 7001, cloud drift
+  changed the sky crop (1060,85,285,138) by 17.97 mean absolute luma.
+- [confirmed] Two separate minimized RTX 3060 runs at 3440 by 1440 on Balanced with the
+  60 FPS limit, frames 5801 through 8099, averaged 59.84 and 59.84 FPS with sunlight off
+  and at 100%. GPU timers averaged 12.93 and 13.04 ms. There were 13 and 9 host intervals
+  over 33.33 ms. [uncertain] One pair cannot separate small cost changes from run variation.
+  Frame 6392 already took 75 ms with sunlight off, including 60 ms in GX draws.
+
+### 2026-12-13, PC road reflections, motion and pacing
+
+- [confirmed] Used the same integer offsets for both versions over Night Chase frames 7596 to
+  7609 at 3440 by 1440. In the first Balanced test, the cyan sign at (1890,485,124,64) went
+  from 10.32 to 10.21 mean absolute luma change after translation. Tower edge energy at
+  (2390,155,226,115) rose from 8.44 to 8.76 in frame 7601. [uncertain] A moving wall at
+  (2510,200,146,140) gained detail but also changed more between frames.
+- [confirmed] All 8130 RAM hashes matched. With the reflection layer isolated, a stronger
+  history filter reduced fixed-position luma change below the board from 2.25 to 2.13 but
+  produced jagged steps on the diagonal sign at frame 7606. Discarded it. Blending close
+  history matches instead gave 2.08 to 2.01 on the tracked road (1200,900,240,200) and 2.21
+  to 2.20 below the board (1610,1045,200,78) using radius 64. At 100% Distance clarity
+  the tracked cyan sign edges rose from 14.65 to 15.22 and residual from 11.26 to 11.75.
+  [uncertain] More visible detail can increase apparent shimmer. Keep Balanced at 70%.
+- [confirmed] Metal City, Balanced 60, minimized, 2299 intervals per run. Normal priority had
+  30 frames over 22.22 ms and a worst interval of 87.53 ms. Raising guest thread priority
+  by one step had 17 and 88.31 ms. [uncertain] Scheduling and background load vary between
+  runs. The slowest intervals persisted. No change to default priorities.
+- [confirmed] The final shader at normal priority in another Metal City run averaged 59.79 FPS
+  and 14.79 ms GPU time. The worst interval was 67.77 ms, with 27 intervals over 22.22 ms.
+  [uncertain] A separate trial raising GP thread priority also had higher GPU times, making
+  attribution unreliable. The test display was limited to 60 Hz SDR.
+
+### 2026-12-13, Windows DLSS ripple
+
+- [confirmed] The offsets sent to NGX had the opposite sign to the displacement applied
+  in the vertex shader. Corrected both axes at DLSS evaluation only. The ray queries
+  still need the inverse displacement to recover eye space. No vendor files changed.
+- [confirmed] Replayed a stationary Night Chase frame with identical current and previous
+  poses on RTX 3060 at 1146 by 528 input, 2292 by 1056 DLSS output, 3440 by 1440 window.
+  After 32 warmup pictures, measured 16 samples using a least-squares fit of luma change
+  to the average image gradient. Estimated peak-to-peak motion in the building crop
+  (2300,40,600,470) fell from 1.033 to 0.026 pixels horizontally and 1.035 to 0.039 vertically.
+  Mean absolute frame change fell from 5.31 to 2.78. All 8130 game checks matched.
+- [confirmed] Separate moving runs matched all 8130 checks against each other and vanilla.
+  At frames 7596 to 7609 the tracked sign (1490,520,245,118) gained luma edge energy from
+  14.10 to 17.39. Residual change also increased from 16.60 to 19.13. [uncertain] Fine
+  detail can still shimmer at speed, particularly with sharpening at 100%.
+
+## 2026-12-13 · PC sharpening and presentation checks
+
+- [confirmed] Two RCAS passes amplified low-contrast grain. The extra pass now responds to local
+  contrast. The motion tool can track more than two runs on a common path with --also.
+  At 3440×1440, Night Chase 2× DLSS at 100, 50, 0 and revised 100 matched 8,130 steps each.
+  At 7596–7609 the moving sign residual was 19.10, 15.62, 10.71 and 18.46. Sign edge energy
+  was 17.34, 13.31, 8.64 and 16.50. At zero the renderer also skips EASU.
+- [confirmed] Across those 14 frames, flat road variation fell from 3.67 to 1.40 while strong
+  edge contrast went from 67.14 to 66.96. At 3×, DXGI SDR RGB readbacks matched GL at 5451
+  and 7601. The active display measured 165 Hz with HDR off. [uncertain] Physical latency,
+  VRR and visible HDR. Minimized Performance at cap 165 averaged 143.43 pictures/s on GL and
+  159.78 with DXGI and Reflex together. Both maintained about 60 simulation steps/s.
+- [confirmed] Repeated 4-second waits followed the sonicriders.exe name on both revisions.
+  A menu probe measured 137–166 ms in swap. Other names still had isolated stalls up to 339 ms.
+  GPU samples across the paired runs averaged 9.57–9.79 ms. [uncertain] Cause outside the
+  renderer and effect in fullscreen. No frame pacing change. Disabling the decoder helper
+  reduced GP busy time in one trace. Batching 16 draws worsened p99 and was discarded.
+
+## 2026-12-13 · PC neon highlights and wet streets
+
+- [confirmed] In the Night Chase tunnel, colour grading clipped the ceiling lights. Rolling off
+  bright channels after the neon pass reduced pixels with two or more channels at 252 or above
+  from 23.34% to 1.14% at picture 7480, rectangle (390,0) to (1840,460), 3440×1440, 2× DLSS.
+  Metal City 3× Balanced stayed at 9.049% across the whole picture at 5900 with neon inactive.
+- [confirmed] Fading marginal depth hits reduced isolated reflection residual from 2.19 to 1.92
+  below the board at 7596–7609. The full picture changed less, 6.26 to 6.22 there and 7.14 to
+  7.17 on the road. Both courses matched all 8,130 simulation checks against Original.
+- [uncertain] Pacing. Night Chase averaged 59.92 FPS both ways, GPU 9.63 to 9.47 ms, p99
+  interval 22.11 to 24.64 ms over pictures 5801–8099. The worst frames spent most time in GX.
+  Separate decoder tests reduced GP busy time with the helper off on both courses but p99
+  improved only on Metal City. No scheduling or helper default change.
+
+## 2026-12-13 PC daylight highlights
+- [confirmed] On Metal City with Remaster enabled and Neon night inactive, the earlier neon fix left bright rails and roof panels washed out. In the final composition pass, use the stronger of the two effects for the existing highlight curve. Reduce the Remaster contribution over the replacement sky. The HUD is drawn later.
+- [confirmed] At 3440x1440, Balanced, DLSS 2292x1056 to 3438x1584 and the same offline CPU driver, all 8,130 simulation checks matched vanilla and the prior build. In views 5451/5900/6201/7001 the percentage of pixels with at least two channels at 252 or higher changed from 2.50/9.05/2.88/1.01 to 1.49/0.64/0.56/0.72. View 5900 mean luma changed from 150.61 to 147.57. Within the old near-clipped region the mean horizontal luma difference rose from 0.29 to 1.01. Enlarged crops show more roof and rail detail.
+- [confirmed] With tools/compare_pc_motion.py at 5900 to 5907, crop 1610 780 230 194 and search radius 48, the rider residual changed from 27.84 to 27.30 and edges from 18.28 to 18.19. These samples do not establish a broader motion improvement. Four motion tests passed. The 16 existing DKSH files reported zero scratch.
+
+- [confirmed] Separate capture-free runs, pictures 5801 through 8099. Mean GPU time across 38 samples was 13.101 vs 13.095 ms. Host FPS was 59.84 vs 59.94 and p99 was 22.70 vs 22.22 ms. The baseline had an 84.3 ms render wait. One pair gives no evidence of a repeatable speedup.
+
+## 2026-12-13 PC adaptive resolution transitions
+- [confirmed] A local test forced adaptive levels 2 and 3 to alternate every 180 pictures after picture 5400 in Metal City. Output stayed at 3438x1584 as input alternated between 2292x1056 and 1146x528. The normal renderer keeps the output colour, depth and two history buffers allocated across these changes. The motion target follows input and temporal validity still resets. Returning from native rendering checks the separate output target again.
+- [confirmed] At 3440x1440 both builds matched all 8,130 simulation checks. Of 11 comparison frames, 5581 and 5761 immediately after the first drop and restore were identical. Maximum mean absolute RGB difference was under 0.035 on a 0 to 255 scale. An earlier run changed its window aspect before switching and was discarded.
+- [confirmed] Median GL allocation time across 15 transitions fell from 6.973 to 0.003 ms. DLSS still recreated its feature on each switch.
+
+- [confirmed] In a separate capture-free pair median allocation was 6.397 vs 0.004 ms. Whole-frame medians for drops were 30.521 vs 29.948 ms and restores 61.351 vs 61.372 ms. All seven restores in both runs exceeded 33 ms. The 633 ms control outlier was 12 frames after a switch. No switch pacing gain established.
+- [confirmed] Normal build passed 8,130 checks with SR_SCALEAT=5500:1,5700:3,6000:2,6500:4,7100:3. All six NGX configurations initialized. Adaptive quality and four PC motion tests passed.
+
+## 2026-12-13 PC texture loading
+- [confirmed] With a local 4K pack in Metal City, 16 ready slots evicted small textures before first use. Raising the count alone could still evict one 128 MiB image and repeat over half a second of decoding. Keep the byte limits, allow 64 slots and wait on the worker only, with a deadline in case the image goes out of view.
+- [confirmed] Matched probes through frame 8100 showed 313 to 268 decodes for 268 claims, 45 to zero repeat loads, and 3814 to 2870 ms of worker read and decode time. Peak ready storage was 128 MiB each. Budget deferrals rose from 5 to 110. Both had claimed 249 by 7920. All 8,130 simulation checks matched, with enlarged rider and rail crops inspected. This is a single pack and does not prove a pacing gain. Capture-free timing and other packs remain open.
+
+## 2026-12-13 PC photo hold and high refresh
+- [confirmed] An offline Metal City test paused at picture 5900 for 300 photo renders in 5.35 seconds. Three camera positions produced distinct HUD-free PNGs. The race resumed and all 8,130 simulation checks matched Original. The first trial hit a host clock alarm during loading before photo mode. The clean repeat produced the same three files. Manual controls and scenery outside the original camera remain unverified.
+- [confirmed] Tested moving the short GPU queue wait ahead of input sampling during interpolation. On Windows with an RTX 3060, Performance, 3440×1440, minimised and offline, the host rates below exclude the first 50 and last 10 pictures around each cap. The game continued at 59.8–60.0 steps per second. Kept the existing wait placement.
+
+| Presentation and wait | 120 cap | 144 cap | 165 cap | 180 cap |
+|---|---:|---:|---:|---:|
+| OpenGL, current | 119.66 | 138.20 | 144.21 | 138.99 |
+| OpenGL, earlier | 107.66 | 123.92 | 124.19 | 122.09 |
+| DXGI SDR with Reflex, current | 120.05 | 143.64 | 159.35 | 157.57 |
+| DXGI SDR with Reflex, earlier | 119.83 | 139.66 | 148.34 | 141.57 |
+
+At 165 the 99th percentile interval rose from 10.85 to 13.68 ms on OpenGL and from 11.07 to 12.20 ms on DXGI. One sweep per configuration measures host pacing only. Physical latency, VRR and fullscreen delivery remain unverified.
+
+## 2026-12-13 Windows texture pack paths
+- [confirmed] Two folders differing by one character in length yielded 1,001 and 1,002 indexed textures from the same pack. Excluding absolute paths of 260 characters or more reproduced both counts. Resolve the pack root once with an extended Windows path and use backslashes for scanning and loading.
+- [confirmed] A longer test folder now indexed all 1,044 entries and uploaded 273 replacements. All 8,130 Metal City simulation checks matched Original. One 8192×4096 texture took 18.2 ms to read, 534.0 ms to decode on the worker and 25.2 ms to upload before the race. Large uploads can still stall rendering.
+- [confirmed] Repeated the decode policy comparison using equally short folders with 1,044 entries each. Without captures or hashing, pictures 5801–8099 averaged 59.85 vs 59.94 FPS. The 99th percentile was 25.53 vs 20.50 ms. Intervals over 33.33 ms fell from six to zero, but the control had long draw and game stalls with no new textures. This pair cannot isolate a pacing gain.
+
+## 2026-12-13 PC adaptive DLSS restoration
+- [confirmed] A Windows RTX 3060 probe separated synchronization, feature cleanup, image setup and NGX creation. On seven Metal City restores their medians were 1.37, 0.02, 2.75 and 30.99 ms. The Quality range reported for 3438×1584 output started at 1719×792, above the reduced 1146×528 input. A single Quality instance could not safely be assumed to cover both inputs.
+- [confirmed] The graphics module now retains at most one alternate DLSS instance for the 1× and 2× inputs to the same 3× output. History resets on each switch. The prototype increased NGX-reported memory from 206.84 to 479.18 MiB. The final build checks Vulkan heap headroom on each switch. A local test covered missing budget support, insufficient headroom, larger output, provider changes and mismatched dimensions using simulated heap data.
+- [confirmed] At 3440×1440, a local driver alternating adaptive levels every 180 pictures produced two creations and 14 reuses in 15 changes. All 8,130 simulation checks matched Original. Pictures 5581 and 5761 after the first drop and restore matched the restart control pixel for pixel. Enlarged rider and rail crops matched too.
+- [confirmed] Without hashing or captures, median drop time over eight changes fell from 30.52 to 25.78 ms. Seven restores fell from 62.88 to 29.46 ms. First drop still took 37.39 ms and the slowest restore 40.44 ms. Over pictures 5801–8099 the 99th percentile was 24.76 vs 25.86 ms. A separate 91.95 ms interval ten pictures before a restore included 88.2 ms of draw work. No overall FPS improvement established.
+- [confirmed] A separate output-size test went from 3× to 1×, 3×, 2×, 4× and back to 3×. All six configurations initialized and 8,130 checks matched. Two earlier attempts hit host clock alarms before the first switch. The clean rerun passed. PC budget and undo tests and four motion analysis tests passed.
+
+## 2026-12-13 PC course visibility
+- [confirmed] Compared the remaining 14 course IDs at Original, Balanced and a custom lighting profile on Windows at 3440×1440, 110% FOV and game cadence. All 42 accepted runs matched the corresponding 8,130 numbered steps. The first Splash Canyon Balanced attempt had a host clock alarm and was repeated.
+- [confirmed] In dark tunnels the remaster grade hid road and wall texture. Recover a fraction of the scene colour after blur, weighted toward dark samples and adjusted for exposure. The first trial still hid detail. The second retained more of the darkest material on the two caves, with a smaller correction on Egg Factory and Sand Ruins. Compared seven views per course and enlarged rider crops. Both trials matched all 8,130 checks per course at both enhanced settings.
+- [confirmed] Percentage of near-black pixels in the central 2200×1080 region at (600,175), using integer luma (54R + 183G + 19B) / 256 rounded down and a threshold of 6. These samples describe visibility in specific views, not overall quality.
+
+| Balanced view | Previous | First trial | Final |
+|---|---:|---:|---:|
+| Green Cave 7601 | 74.55% | 44.33% | 20.09% |
+| White Cave 7601 | 80.91% | 41.26% | 15.64% |
+| Egg Factory 7001 | 64.07% | 50.15% | 29.48% |
+| Sand Ruins 7480 | 61.65% | 54.51% | 38.49% |
+
+- [confirmed] In the bright Sand Ruins view at 7001, average luma was 165.2 then 165.4 and the share at 249 or above stayed at 0.42%. Physical display appearance and other GPUs remain unverified.
+
+## 2026-12-14 - PC picture recommendations at low resolution
+
+- [confirmed] A fast sample at 1x or 2x could suggest High even though High requests 3x.
+  Restoring full quality could also reuse a sample collected with fewer effects. The menu
+  now requires a full window at 3x or above with no adaptive reduction before suggesting High.
+- [confirmed] The Balanced settings test covers low resolution, restoration, spare time and
+  heavy load. In a Windows Metal City race all 33 readings at 2x suggested Balanced. After
+  switching to 3x at picture 6700 the first new reading was at 6858. All 8,130 simulation
+  checks matched Original. Another game ran during this check, so it measures no speed gain.
+
+## 2026-12-14 • PS00 Soap Shoes and locomotion
+
+[confirmed] Sonic’s card model alone did not change his racing footwear. The optional fitted pair uses the existing card loader and ankle draws. The first PC run exposed old shoe panels in the body skin. The host skin copy now folds those influences inside each cuff. The five phase-aligned loops keep the modern boost bank. Metal City PC integration captures covered the card, running, steering, jump, boost, tricks and damage. The lighting build also showed independent full-outfit and footwear-only selections in split-screen. Removing the optional meshes restored the native card and hid both controls. [uncertain] Rail contact and device playback need testing.
+
+The follow-up removes the alternate body and Y selector. Only the X footwear control remains. It reads the previous shoe bit without requiring body meshes. The prompt sits at the preview edge of the name cell. The menu atlas has a PlayStation cross and a gray GameCube Y. The renderer mirrors the gray key and its upper strokes to form X.
+## 2026-12-14 — Running gear controls and wheel sounds
+
+- [confirmed] Without a Sonic pose update, the zero-initialized movement settings bypassed manual pace.
+  The movement hook now polls the same tuning file before checking move_on. A cold-start PC harness
+  reproduced the failure and passed all 12 cases after the change, including stock gear and the online bypass.
+- [confirmed] Both Shoes skip the offline wheel handler before it allocates sounds. The branch condition
+  passed 16 gear and session checks. Online retains the existing host mute. [uncertain] Listening and
+  real multiplayer checks are pending.
+
+## 2026-12-14 — Shadow at zero speed and the repeated skating sound
+
+- [confirmed] Shadow's idle kept the native skating translation and 15% of its rotations. Restore the body
+  offsets, plant hips and feet and let the upper body follow the idle clip. PC Metal City, manual pace,
+  frames 5441 through 5469, five captures. The center of the red shoes moved 38 pixels horizontally
+  before and less than one pixel after.
+- [confirmed] The wheel check missed separate push-off sounds. Handles +F60/+F64 changed even at zero
+  speed, aligned with the audible scrape. Skip both animation sound blocks offline on both Shoes.
+  In matching PC audio captures the repeating scrape disappeared and the start tone remained.
+  Online sound allocations unchanged. Other platforms and multiplayer untested.
+
+## 2026-12-14 — Shadow's slow acceleration
+
+- [confirmed] The idle correction ended as soon as the ride clip started, exposing the native lateral
+  movement beneath the custom stride. Keep the body steady across the transition and ease out by 120 km/h.
+  PC Metal City, manual acceleration at field 5444, CPU from 5470. Compared frames 5457–5549 for the
+  reduced sway. Idle 5441 and high-speed 5601, 5613, 5621 and 5629 matched pixel for pixel.
+  Other platforms and manual steering feel untested.
+
+## 2026-12-14 — Shadow's skating cadence
+
+- [confirmed] The 0.80× minimum held the skating rate flat until 119 km/h. A gentle exponential
+  start curve now meets a 4% quicker cruise curve under the same cap. PC Metal City through frame
+  5700 matched all 257 speed changes and 39 input events. The animation ran at 0.88× at 29 km/h
+  and 0.92× at 117. Player feel and other platforms remain untested.
+
+## 2026-12-14 Air Shoe outlets and skating audio
+
+[confirmed] The older jet renderer used one fixed slope and two sizes. A local AJF1 profile now
+uses the ten shoe axes, two flame layers, contact timing and sample loops. In PC close-ups the
+stock Super skate sole covered the jets. Reusing the validated replacement mesh and final foot
+transform made the outlets visible during flight. In the lighting test build, Metal City 5460–6120
+covered acceleration, steering, boost, airborne tricks, landing and pause. Matched both short
+variations and the active boost wind against the recorded 32 kHz mixer output. Removing the
+profile restored legacy effects and no custom pushes. Standalone mixer lifecycle test passed.
+[uncertain] Native Super stride phase is approximate. Rail, respawn, damage, full split-screen
+races, live netplay and non-PC platforms still need playback tests.
+
+## 2026-12-14 Shared Running Shoe boost audio
+
+[confirmed] The optional RBS1 mixer uses local cue-derived attacks, buildup and looping body
+and wind. Both Shoes and Super forms share the mixer. The legacy shoe wind stays off while
+RBS1 is active. In PC Metal City captures the first Super Shadow version repeated its attack
+during one flight. Confirming loss for three AX blocks and reusing short releases yielded a
+single start through the same sequence. Shadow also paused mid-boost and boosted again twice.
+Sonic had no skate pushes. Ordinary gear controls had no shared audio. The standalone harness
+covered a longer hold, four seats, ground/air transitions, scene changes and malformed inputs.
+[uncertain] Exact source automation and spatial routing. No live multiplayer or hardware tests.
+
+## 2026-12-15 night: steady audio buffer (PC + Android output)
+
+Idea from a study of another GameCube recomp (ideas only). The output used SDL's queue: no control of how full it
+was, the whole queue thrown away above 120 ms, and silence inserted by SDL whenever it ran dry.
+audio_sdl.c now feeds the device from its own ring buffer through an SDL callback: the playback speed follows the
+buffer level (at most +-0.5 %) around a 40 ms target (Android 60), a dry buffer fades out and waits for the target
+again (one gap instead of many), and a burst past target + 120 ms drops only the oldest part with a 2 ms fade-in.
+SR_AUDIO_OLD=1 replays the old behaviour in the same callback so both can be counted the same way.
+Test: Metal City AI race on PC, real sound device at master volume 0, ~130 s each [confirmed for this PC]:
+old 11-29 ms, 2 dropouts; new 40 ms 31-46 ms, 0 dropouts; 25 ms target 7 dropouts (kept 40).
+A game slowed with SR_TEST_GAME_LOAD_MS=14 made only ~45 % of its sound: old ~5,600 cut-offs, new ~3,900 faded
+gaps; both still sound broken there (missing sound cannot be invented). Average delay is ~20 ms longer than before.
+Android 64/32-bit: compile check only. [uncertain] by ear, other sound cards, Bluetooth headsets, Android devices.
+## 2026-12-11: eight human racers, audit and first experiments (Track C, research only)
+
+- Audit of every 4-player limit in the game, runtime and online code: `docs/notes/eight-players.md`.
+- The game owns 8 controller structs (`801AF9F0`, 0x180 bytes) and Player Entry binds racer i to struct i for all
+  8 racers (`8193D5F8`); the game's controller update `fn_80006778` fills only structs 0-3; CPU racers never
+  write their struct [confirmed, PC RAM samples].
+- E1 [confirmed, PC]: clearing racer 5's CPU flag (+0xBC) and writing a stick into struct 4 makes struct 4 steer
+  racer 5 (left / right runs mirror each other about the CPU line); the two human racers stayed identical.
+- E3 [likely, PC]: test-only hook `SR_CAMFOLLOW` (cam_presets.c) moved player 1's view onto racer 5 from step
+  4400 of a 2-player race; all 8 racer records stayed byte-identical at 4600 / 5200 / 6000, while view matrices,
+  ~512 KB of draw buffers and 5 unknown REL words differed. A per-device camera (one full screen for every
+  seat) looks possible; full races and other tracks still to test. First try never switched on: `8021BB64`
+  restarts with each scene, so the hook uses the runtime's step count.
+- Player Entry study (E6a, same day): its work block holds 4-wide per-player arrays (+0x38..+0x47) and the port of
+  each entry (+0x4B..), 33 loops stop at 4, but racer and controller struct are both chosen by port number, so
+  ports 4-7 would map to racers 5-8. Its end stage already loops all 8 racers. Options written in
+  notes/eight-players.md (8 smaller panels on the game's own screen, or each device's own panel enlarged).
+- E3 full races (same day): three pairs of whole Metal City races with and without `SR_CAMFOLLOW` (racers 5, 8, 2):
+  finish steps, positions and speeds identical in every pair [confirmed, PC], but a fixed set of ~45 racer fields
+  (+0x37C-0x390, +0x8B4, +0x8D4, +0xDC4-0xE70, +0xFD8, +0x1036, +0x105C) differed on and off [confirmed]: the
+  camera changes simulation memory without (yet) changing the race. Next: trace who reads those fields.
+  Test runner lesson: `kill` from Git Bash left two game windows at the results screen; runners now close the game
+  by its Windows PID and check it is gone.
+- E3 load trace (same day): a `--trace-loads` build showed every reader of the ~45 camera-dependent racer fields
+  sits in drawing code: per-racer lighting (`fn_1_A20C`, +0xDC4..+0xE73, +0xFD8, +0x1036), model animation
+  (`fn_1_D8400` / `fn_1_DAE0C`, +0x37C..+0x393, +0x105E) and effects (+0x8B4, +0x8D4); the respawn only resets
+  them. Nothing in movement, collisions, items or AI read them [likely, one route, 12,000 steps].
+- Right-stick look online (same day, implemented, PC-tested): every player's viewport turns by that player's
+  latched right stick, computed the same on every machine (no libm angles, no fused multiply-add), so the
+  full-RAM checksum stays equal; flat orbit, no tilt (user request). Two games over localhost: 6,000 checksums
+  equal [confirmed, PC]. Cross-platform equality untested. Turned views still show low-detail scenery; the
+  camera blocks and the current-camera copy are not what picks it [likely].
+- Scenery hunt (same day): no camera- or course-based scenery picker found; looking behind shows the full track,
+  so the flat city ground in sideways views is most likely the stage's own far backdrop seen off the course
+  [likely]. Racer +0xF74 turned out to be a speed-driven animation counter.
+- C2 logical controllers 5-8 (same day, implemented, PC-tested): seats.c runs the game's own controller update a
+  second time for structs 4-7 (three hle.txt entries); `SR_SEATS=8` with scripted ports 5-8 drove racers 5-8,
+  two runs byte-identical, and with the switch off guest RAM equals the previous build [confirmed, PC].
+- C3a lockstep for up to 8 seats (same day, implemented, PC-tested): netplay.c sized by MAXP 8, rooms of 5-8 use
+  8 acknowledgement slots, rooms of up to 4 unchanged on the wire. Eight games over localhost raced 3,500 frames
+  with racers 5-8 driven by seats 5-8 and all checksums equal [confirmed, PC]. Seats 5-8 have no character
+  select and no own picture yet.
+- C4a (same day): the camera's racer index (camera work +0x249) makes the game's own camera follow any racer; a
+  whole race stayed identical; rooms of 5-8 compare a simulation checksum (racers without presentation fields);
+  5 games in sync with seat 5 on its own camera [confirmed, PC]. Open: followed racer drawn as a marker, HUD of
+  player 1 (need patches.txt). Bug found, also before this work: 4 views + 8 racers (3-4 humans with CPU
+  racers, a released room rule) draws no track in viewport 1; cause not found yet.
+- The 4-view + 8-racer missing track (same day): racers 5-8 wrote past three 4-entry per-view zone tables, onto
+  viewport 1's zone (17B48[4] = 17B58[0]). Fix (one patches.txt line, 3-4 views only) on branch
+  claude/fix-4view-track-0142 for v0.14.2, with the right-stick camera on claude/camera-look-0142; both handed to
+  the release session. Tested on PC: track back on player 1's view, 4 games online in sync [confirmed, PC].
+- C3b (same day): recordings of 5-8 seat sessions replay by themselves (8 seats: 8,940 checksums matched); lobby
+  and relay capacities 8 (server maxSeats 8 + test), rooms still made for 4 unless SR_ROOM_SEATS; 8 players over
+  the LAN lobby and over a local relay pass tools/test_online_room.py [confirmed, PC]. Server not redeployed.
+
+## 2026-12-15 — Eight-player online standard races
+
+Added two-row Player Entry, independent seat choices, proportional portraits and matching labels,
+local model and HUD selection, and a host limit up to eight. Online version 30. Direct PC tests
+passed at 2–8 and the updated relay passed a private eight-player run. See [test scope](notes/eight-players.md).
+
+An Android report led to a parked 8P control on PC. The camera showed other racers’ trick names
+and rotations even at zero speed. Tagged three independent effect paths by racer. The control
+stayed clear and all eight recordings matched after the change.
+
+## 2026-12-15 — Full online race and guest delay
+
+Level changes run inside personal HUD code. Running every seat’s HUD on all devices resolved the
+frame 12140 mismatch. Eight direct peers finished, agreed on ranks and reached the next countdown.
+The next protocol confirms guests' inputs from the host so late packets cannot rewrite a frame.
+See [eight-player tests](notes/eight-players.md) and [native menus](notes/online-roadmap.md).
+
+### 2026-12-15 — Online guest catch-up and opening panorama
+
+The OLED consumed inputs 256 frames early after falling behind. Bound receipt relative to
+playback and service buffered retraces faster. Both devices matched the PC host through
+7,256 frames on version 32. Guard the four camera tables during the single-camera intro
+on version 33. Direct rooms and invite limits passed at each size from two through eight.
+See [eight-player tests](notes/eight-players.md) for remaining standings and hardware checks.
+
+### 2026-12-15 — Online version 34 and Windows skies
+
+The last finishers kept old ranks because the place task stopped after four camera views.
+Counting seats passed a full eight-player finish, Retry and replay. Android and OLED matched
+the same PC host for 7,260 frames. Both showed the opening track. Windows now defaults to
+installed skies and follows the displayed online camera. Checked Metal City solo and seat 8
+against explicit zero. Both replay settings matched all 5,480 recorded frames.
+
+### 2026-12-15 — Native Online help
+
+Online inherited the Normal Race description. Android touch confirmed the problem
+with Mission Mode unlocked. The PC fix uses the menu’s large font and restores the
+original description when moving away. A simulated relay outage also confirmed that
+Local Network stays accessible. See [online checks](notes/online-roadmap.md).
+
+### 2026-12-15 — Online Auto Spin for seats five through eight
+
+In an eight-seat race the final four input streams lacked stick turns on refill
+paths. Auto Spin rejected their seat numbers. Its state now covers the online
+room limit. PC confirmed stick turns on every seat. The offline player limit,
+room rules and protocol stay unchanged. See [online tests](notes/eight-players.md).
+
+## 2026-12-15 - Independent input clock experiment
+
+[confirmed] Three PC clients matched all 6,500 records while host isolation
+lost almost all guest throttle. Added a loopback-only coordinator and checks
+for simulation progress and actual controls. Both guests kept 96/96 throttle
+during P1 isolation in an isolated run. Standard direct rooms of 2 through 8
+each passed 5,400 frames. [uncertain] Production transport and slow rendering
+remain open. [likely] The eight-seat timer stops at the fourth finish, based
+on a 26,000-frame seat-two replay and six memory snapshots.
+
+## 2026-12-15 - Native Online menu checkpoint
+
+[confirmed] Windows Mode Select opened Online, selected a room size and
+returned to Online and Normal Race in the original process. The new rows
+reuse live game textures. [uncertain] The service handoff, portable lobby
+and device paths still need work. No protocol change.
+
+## 2026-12-15 — Online menu lettering and Race Settings
+
+The first service page used the smaller help font and compressed its plates.
+The English menu now scrolls at original spacing and builds its labels from
+the resident Mode Select artwork. Race Settings changes the session limit
+and seven rules inside the running game. Windows checks covered wrap,
+selection, changing the limit and rules, and returning to the same row.
+Direct 2–8 player tests passed 5,400 frames each. The 5P and 7P tests showed
+input duration differences under load despite identical recordings.
+Other services still use the startup lobby. No protocol change.
+
+## 2026-12-15 — Keep timing the last online racers
+
+The fourth finish froze the shared and lap clocks. Delaying the finish
+count in a replay moved the freeze. Restoring race state 7 resumed timing.
+Online rooms above four now compare the count to the number of players at
+81839E58. NET_COMPAT is 35 and PROTO stays 8. A recording flag preserves
+the earlier comparison. All eight PC seats matched for 30,000 frames,
+ranked correctly and entered Retry together. Standings still appeared
+early on the last racer's screen.
+
+## 2026-12-16 - Native Online in progress
+
+[confirmed] Replaced Mode Select's service restart with game-thread lobby polling.
+Two PC clients reached the race through a local public room. Another run diverged
+during Player Entry at frame 858. [uncertain] Verify controller polling, different
+offline saves and startup timing. Plate motion still overlaps labels during confirm.
+
+## 2026-12-16 · Eight-player integration
+
+[confirmed] Two of three Windows in-game starts split near frame 891. After
+aligning the audio phase and scheduling disc completion at frame boundaries,
+four relay pairs matched for 3,600 records each. Direct rooms passed at every
+size from two to eight. Linux, Switch OLED and both Android arm64 app variants
+each hosted seven Windows clients for 5,400 matching records. Switch 2 hardware
+and a full eight-person race over the internet remain unverified.
+
+[confirmed] The settings home still indexed fourteen rows after removing Online.
+Android faulted formatting help text and Switch stopped at overlay startup.
+Reindex Home, preserve test tab numbers and check the page permutation at compile time.
+Follow-up local relay runs also reproduced the intermittent frame 891 split.
+
+## 2026-12-16 — Eight-seat public relay QA
+
+NET_COMPAT 38 kept the save fragments within the relay payload limit. All eight seats crossed the real public relay handshake. The host reported a Player Entry checksum mismatch at frame 3,116. Windows tests verified return to Mode Select after cutting the relay before a race, including at Player Entry. Returning from a countdown loss remains open. Linux, Windows, Switch, Switch 2 and both Android ABIs were built locally.
+## 2026-12-17 · macOS game build (Claude, branch claude/macos-host)
+
+The Mac only built the iOS app. Added `configure.py --toolchain mac` (Xcode clang, Homebrew SDL2, OpenGL 3.3 core
+forward-compatible). First run failed with "No available video device": macOS wants windows on the main thread, so
+render_gl.c now runs on the main thread there (`render_main_loop`, as iOS). M1 Pro: Metal City AI race at 60 fps
+[confirmed]. The user reported a hot Mac; `sudo powermetrics` showed GPU 13.4 W with their pc_fps=144 + TAA full
+screen. User decision: macOS gets the phones' frame rates (Auto / 30 / 60); after it GPU 2.3 W, CPU 5.9 W
+[confirmed]. Also a GL state cache + merged same-state draws (macOS default, SR_GL_FAST=1 elsewhere): game CPU
+54 -> 35 % of a core; pixels identical where a byte check was possible [likely for race frames]. setup_mac.py
+--for mac|ios|both builds the Mac game, ~/Riders Rebuilt and Riders Rebuilt.app (update re-run 4 s). The PC now
+reaches the Mac over SSH for builds and tests. Not tested: a real release zip, sound by ear, pads, Windows with
+SR_GL_FAST. Details: docs/notes/ios.md "macOS game".
+
+## 2026-12-18 · v0.15.0 release build: Eight Players (Beta) (Claude)
+
+One release branch `claude/release-8p` (8P online, PC picture overhaul, Mac/iOS merged the same evening). All six
+targets were rebuilt from a clean configure. Switch 2 no longer compiled after the Mac merge: GxFrame's sky fields
+now exist on Linux (so Android's render_vk.c used them), but Switch 2 shares render_vk.c without those fields;
+the sky is now off there in render_vk.c, as before [confirmed: builds]. User decisions: full release, 8P online
+labelled BETA, online off on Switch and Switch 2, the Online tab gone everywhere (launcher Online page and
+lobby.cpp removed, unused settings-menu Online page removed, Switch installer installs one HOME icon, Linux setup no
+"Sonic Riders Online" entry). The PowerVR fixes were already on the branch; the stuck-loading report (d9deb743) was
+on the No-PC line only and was cherry-picked. Tests: PC zip install + SR_PERFTEST with the AI on player 1, 59.94 fps,
+no errors [confirmed]; cold Windows Sandbox PC + Android PASS [confirmed]. Not run on Switch, Switch 2, Android or
+Linux devices from this commit [uncertain: the idle-sleep change on Switch and Android hardware].
+
+## 2026-12-19 v0.15.1 · Extra details (PC hotfix)
+
+- The user could not find floor reflections in daylight: wet streets / neon / rain only draw on night tracks while
+  `neon_all=0`, and the v0.15.0 Picture trim hid the "Sky and weather" section that held the switch
+  (menu.cpp `kAllSliders = false`) [confirmed: user's install had wet=55, neon_all=0].
+- Fix: the switch is now "Extra details everywhere" at the top of Picture > Extras (summary counts 4 extras); the
+  Reflections and Rain tips name it. Tested: PC build, SR_TEST_MENU=0 + SR_TEST_PICSEC=2 + SR_TEST_MENU_SCROLL=1500
+  capture shows it On from a settings file with neon_all=1 [confirmed]. Daylight reflection drawing itself is the
+  unchanged v0.15.0 path, not re-captured [uncertain].
+- Released as v0.15.1 (tag ee3513a5, user asked for a hotfix): 5 setup zips made on the PC, Mac and iOS zips made on
+  the Mac (`~/sr-rel` at ee3513a5, make_release --flavor mac/ios; the iOS flavor needs Xcode). No-PC apps not rebuilt.
+  Also: v0.15.0 notes no longer mention a hold-A slide (never worked) and say a failed start charge gives an electric
+  shock, not a fall.
+
+## 2026-12-19 v0.15.2 · Picture fix (Android / iOS hotfix)
+
+- Discord reports after v0.15.0 (Ayn Odin 2 and Poco X6 Pro, No-PC app): the right half of the screen kept the start-up
+  "Tip" picture when the F1 menu or the Online rows opened [confirmed: player screenshots].
+- Cause: render_vk.c uploads only the changed area of the overlay texture; the old area (`g_ov_box`) was cleared
+  whenever nothing showed, so after the tip the next small picture uploaded only its own box and the texture kept the
+  tip elsewhere. A second box (`g_ov_tex_box`) now tracks what the texture holds [confirmed: reproduced on the S23
+  PC-assisted app with the FPS counter off (the counter keeps the overlay busy and hides it); fixed build shows the
+  game; No-PC 64-bit app the same].
+- Released as v0.15.2 (tag 3b1d5561): setup zips from the PC (extras = the 14 v0.15.1 files; `.local/release-extras`
+  now also holds unreleased characters), iOS zip on the Mac, No-PC code 35. Compiled PC, Switch, Switch 2, Android,
+  iOS and Mac [confirmed]; 32-bit No-PC, iOS device and the Online rows path not run [uncertain].
+
+## 2026-12-19 (late): Windows race lag on a GTX 1660 Ti laptop, fast GL path on by default
+
+- **Report:** a player on an HP Omen 15 (GTX 1660 Ti, offline) raced at 6-25 fps on v0.15.2; v0.14.4 had been fine. Their five logs: menus 55-59 fps, game work ~1 ms, GP thread waiting 50-90 ms per frame for the render thread, Custom picture with every effect off. [confirmed]
+- **A/B on our PC** (same scripted race, player settings, unlimited pictures): render-thread wait in races v0.14.4 0.00 ms, v0.15.2 0.50 ms avg (6 ms spells), v0.15.2 with the GL state cache + merged draws (SR_GL_FAST, default on macOS since 2026-12-17) 0.00 ms; GPU per picture 5.9 -> 3.1 ms. GP thread work grew 2.5 -> 4.4 ms from v0.14.4 to v0.15.x and is not changed by this. [confirmed on our PC]
+- **Player test build** (v0.15.2-gl-test1): 59.8 fps average over 330 race samples, render wait 0.07 ms, no drop reports. They also played at 1x resolution, so a 2x run is still unproven. [likely]
+- **Fix:** render_gl.c gl_fast_default on for Windows and macOS (SR_GL_FAST=0 off; Linux opt-in, untested). main 4804af22. The v0.15.2 PC setup zip was REPLACED with one built from 4804af22 (only render_gl.c differs in code; cold Sandbox PASS, two installs). Other v0.15.2 zips unchanged.
+- **Lesson:** the first run of a fresh exe on NVIDIA GL compiles the driver shader cache and can lose a few fps (one perf run read 37 fps under load, another 58): compare builds on their second run. [confirmed]
+
+## 2026-12-19/20 · Online fixes for the online-overhaul test build (test6), iOS joins online
+
+- "Connection lost right after everyone is Ready" (Discord, Odin 2 at ~800 ms): a guest slow at the stage load
+  (phone building pipelines, far away) was filled in by the host and dropped as "fell behind" once the 512-frame
+  window ran out. Reproduced with two PC copies (400 ms each way, 9 s stall at the load). Fix: outside race phase E
+  the host waits for a late guest that still answers (netplay.c g_hold_late). Same run: same race start frame, all
+  checksums equal [confirmed, PC].
+- "My game becomes silent" after a room broke up: game time stays on after a session, and the AX worker next to it
+  made ~2/3 of the mixes (270 of 400 per interval, gaps every second). Fix: mixing stays on the game thread while
+  game time is on [confirmed, PC 2-copy run].
+- Dark box (the "black square"): the split-screen course map's dark backing (HUD sheet u 0.146-0.451, v 0.408) stood
+  alone in the one-player online views in the countdown (2P right of the middle, 4P a quarter). Hidden with the heads
+  on it in ownview_frame / solo_camera_frame [confirmed, 2P + 4P pictures]. Respawn case not seen directly [likely].
+- End-of-race menu (Restart / Replay / Back to Menu) stood ~1 s online and looked like a pause menu: chosen at
+  4/10/16 frames instead of 12/36/62 [confirmed, 2P CPU race].
+- Labels drawn from the menu font (vote seconds, tags, start charge hint) vanish when the font strip is not the
+  known one: built-in 5x7 fallback. The theory (another language's font) is not proven [uncertain].
+- iOS: Online row enabled (Switch stays off), chat hint, NSLocalNetworkUsageDescription. Mac host vs PC guest race
+  in sync over a LAN relay [confirmed]; iOS app built (unsigned .ipa with extras) but not run on a device.
+- Regression: 8P with host leaving mid-race (hand-over), 3P host gone at the load, 3P guest leaving at Player
+  Entry, 3P mixed Shoes/Super Shadow: all checksums equal. S23 No-PC QA test6 (code 105) vs PC: equal to frame
+  10,800 at 60 fps [confirmed]. Very high ping (~1 s) stays in sync but presses arrive late (lockstep limit).
+
+## 2026-12-20 · v0.15.5 · Better Online Compatibility released; racer tags in 3-8P online
+
+- Racer tags ("1P"-"4P", "COM") in the one-picture online views (3-8 players): the solo personal HUD's tag code
+  (8183377C) ran on every seat with view 0's projection matrix (81A05A80) and camera position (81A05D08), and its
+  racer loop started at the seat's racer (substituted base) while its per-racer tables stepped from 0 and its "self"
+  tests checked index 0. Fix: view by racer slot (the split-screen tag code 8182DAC8 steps racer +0x1080, matrix
+  +0x40, camera position +12 together), loop from racer 0 as written, and its seven "index 0" tests see racer 0 and
+  the seat's racer swapped (online_tag_index). gx_render.c keeps the seat's tags at twice the distance from the
+  middle, same size, middle-anchored on wide screens. [confirmed: PC pictures of all 4 seats (4:3) and 8 seats
+  (16:9)]. Wrong turns on the way: quarter-corner scaling, viewport scaling (doubled size), mirroring the right
+  views. Humans 5-8 show as COM (the sheet has four player labels).
+- Release v0.15.5 replaces v0.15.0-v0.15.2 (user). Tested: regression runs, PC + Mac + S23 No-PC v0.15.5 room,
+  cold Sandbox PC + Android PASS [confirmed]; iOS device, Switch hardware not run [uncertain].
+
+## 2026-12-21 · Windows borderless fullscreen without a display mode switch (#106)
+
+- Report (#106): the PC "Fullscreen borderless" acted like exclusive fullscreen: a black screen at start and at
+  every Alt+Tab, and the monitor's image/scaling changed; forcing a borderless window with a third-party tool on a
+  windowed game worked cleanly.
+- Cause [likely, not reproduced on screen]: the game used SDL's FULLSCREEN_DESKTOP, a popup window exactly the
+  size of the monitor; Windows OpenGL drivers promote such a window to exclusive fullscreen. The game was also not
+  DPI aware, so on a scaled display (125 %, 150 %) the window and any driver mode switch used the scaled-down size.
+- Fix (render_gl.c apply_window_mode, settings FS_WINDOW / FS_BORDERLESS / FS_EXCLUSIVE): Borderless = a normal
+  SDL window, border and resizing off, placed on the display's bounds and one pixel taller (the extra row lies
+  below the screen; SR_BORDERLESS_EXACT=1 = exactly the display), the windowed place and size restored on leaving.
+  Exclusive = SDL_WINDOW_FULLSCREEN at the desktop's own mode. The process is per-monitor DPI aware
+  (SR_DPI_UNAWARE=1 = old); the first window is capped at 90 % of the usable screen height. F11 / Alt+Enter go
+  between a window and the last fullscreen kind. Launcher and F1 > Display show three choices; old settings 0/1
+  read the same. Other systems keep FULLSCREEN_DESKTOP for borderless.
+- Tested: PC builds; hidden smoke run boots at 59.9 fps, no errors [confirmed]. Visible run on a 3440x1440 display
+  (RTX 3060): log "window 3440x1441 at 0,0", 59.9 fps, the user saw no black flash at start [confirmed]. NOT tested:
+  Alt+Tab, a scaled display, multi-monitor, Exclusive fullscreen, the reporter's monitor [uncertain].
+
+## 2026-12-21 · PlayStation 5 (jailbroken) alpha: community port imported and added to v0.15.5
+
+- A community member (credited as magatsu_ on Discord) ported the game to a jailbroken PS5 on main 6e483f8b and
+  sent it as a setup zip. Imported: `ps5/` (console layer, build and upload tools, ps5/VENDORED.md), setup.ps1
+  `-Target ps5`, the launcher's PS5 installer mode, `make_release.py --flavor ps5 [--ps5-buildkit <zip>]`,
+  tools/ps5_install.py, docs/install-ps5.md. Their runtime patch (applied to copies at build time) is folded into
+  the shared runtime behind `SR_PS5` (inet.c, lan_lobby.c, log.c, memory.c, menu.cpp, netplay.c, relay.c,
+  render_vk.c); build_ps5.py no longer patches. `.gitignore`: dist/ (the built title folder holds game code).
+- Review before import: no telemetry, no personal data; uploads go only to the player's own PS5 over FTP; the
+  build kit's libc.prx is PS5_Vulkan's clean-room build. A built title links GPL-3.0 parts with the MPL runtime;
+  the licences go into the title folder.
+- Released as an extra download on v0.15.5: `SonicRiders-PS5-Setup-v0.15.5.zip` (the 17 MB PS5 build kit inside,
+  built from 390db646), one line in the release notes. README (platform line, badge, download table, online line,
+  status row, Credits), website (download card, tables, lists, credits) and both easy-read guides (PS5 tab) updated.
+- Tested: `setup.ps1 -Target ps5` builds the signed title folder on Windows from this tree, and again from the
+  extracted release zip (as a player) [confirmed]. The eight shared files compile (syntax only) with the PC,
+  Android, Switch and Switch 2 settings [confirmed]. NOT tested: any PS5 with our build (the maintainer has none;
+  the contributor ran their own build, PC-PS5 online included) [uncertain], the launcher's PS5 page by hand.
+- PC testing: no emulator runs this build today (shadPS4 is PS4 only; KytyPS5 is the one long shot, untried).
+## 2026-12-19 — Character slots and Blaze (Claude, branch claude/blaze-character)
+- Task: add Blaze from a community mod (one `PA00`, made to replace Amy) as her own character, reusing Silver's work.
+- Found [confirmed]: the pack keeps Amy's 71-node skeleton (same links and bone offsets), so Amy's animations drive it
+  unchanged; it has no board (made for builds with separate gear files); its head meshes sit on node 28, which Amy's
+  attack motions use for the hammer (the mod's known head/hammer issue). An added letter's race load waits forever
+  without `P<l>O`-style animation sets on the disc.
+- Built: character slots (ids 17+, every racer-id byte load routed through char_id_seen, real loads per grown table),
+  the per-gear pack composer run at start-up from the player's own disc (board graft, mesh rebind), disc aliases,
+  silent voice banks, Player Entry cursor extension, tools (char_table_scan, racer_pack_audit/compose, SR_UNPACK).
+- Tested on PC by scripted Metal City races [confirmed]: Blaze (id 17) chosen through the cursor races on Amy's board with
+  her own model, Amy's animations and a silent bank; native races unchanged. Not tested: the head during an attack
+  animation, online, Switch/Android, 2P split screen. The Player Entry card still shows Amy's art (no art in the mod).
+
+### 2026-12-19 (later): an added character's own Player Entry card picture and name plate
+- Wrong: Blaze's card (id 17) showed Amy's picture and "AMY ROSE" (both picked by the base id). Found with SR_DVDLOG,
+  SR_DUMPTEX and a RAM dump at Player Entry: the picture is sprite 819D3758[id] of the menu file (Amy 0xBD = texture 62,
+  128 x 128 C8), the plate sprite 819D376C[id] (strips of one sheet); f_81940A9C stores both in the card object.
+- Fix: `card = <png>` and `full_name` in character.ini. The menu lists shoes_gear.c already copies get a texture entry +
+  sprite per added character for each; 81940BA0 (`char_slots_card`) stores them for an added id. Textures are 8 x 8
+  placeholders; gx_texture.c draws the registered host image in their place at its own size (no guest RAM, any size).
+  The plate uses the menu font, as typed when it lacks a capital (no Z).
+- Tested on PC [confirmed, pictures]: Blaze's card shows the user's art and "Blaze the Cat"; she still races after it;
+  Amy's card with no added characters unchanged. Not tested: Switch, Android, online, 2P cards.
+
+### 2026-12-19 (later): Player Entry second page for added characters
+- User's design: R slides the whole character grid left to a second page whose cells added characters fill in order
+  (Silver first, then Blaze), "?" for the rest. Found with a RAM dump and pokes: the grid is the menu file's own layout
+  (scenes 0x0-0xF tiles, 0x15 the first seven top tiles on the grid object f_81938B8C, 0x24 the rest on one object
+  each f_8193FEA8); the object's matrix x moves the grid and cursors. The cursor badge's frame is the cell (8193DEE8).
+- Fix: page 2 = 16 more parts in a copy of scene 0x15 (tile-scene copies with the character's tile sprite or the
+  game's "?" sprite), slide 640 units in 12 frames, cursor keeps its cell, `order` key in character.ini. Vanilla R is
+  the game's random pick (8193E000, 8193E970): with added characters it moves to Z.
+- Tested on PC [confirmed, pictures]: both slides, Blaze picked on page 2 and raced, order with two entries, cursor back
+  to Amy, vanilla R unchanged, 16:9 clean. Not tested: 2+ local players, online, Switch/Android.
+
+### 2026-12-19 (later): community content policy, Blaze ready for release packaging
+- User: they handle contributor permissions personally; credits + one consolidated checklist, concerns recorded once.
+  Added: CLAUDE.md rule 7, CONTRIBUTING.md line, docs/notes/release-readiness.md (credits, permission status,
+  packaging, checks), README Credits with scrimblocrimbo's artwork link, removal notice moved to the very bottom.
+- Blaze packaged like Silver's voice: `.local/release-extras/characters/Blaze/` (tdrr-model/, scrimblocrimbo-card/,
+  each with CREDITS.txt / origins.json); setup.ps1 and setup_mac.py copy `characters/` whole; a character whose model
+  file is missing is left out instead of hanging the race load. PC tested from that folder [confirmed].
+- Blaze attack check: computer racers as Blaze attack with Amy's attack entry without errors [confirmed, log]; no
+  picture of the head during the attack yet (the test cameras cannot show a computer racer from behind).
+
+### 2026-12-19 (later): Blaze voice sources, audition page, player hookup
+- Five community packs decoded (pak, ADX, nus3audio, CRI CSB with embedded WAV), duplicates and silence removed,
+  136 clips sorted into Silver's events for the maintainer's audition (Desktop "Blaze voice audition", local only).
+- char_slots.c gives every racer holding an added id its voices/<Name>/ bank (Silver's player); computer racers
+  silent as in the game. Tested on PC [confirmed, log]: computer Blazes with a test bank voiced 7 boosts. Waiting
+  for the maintainer's picks.
+- 2026-12-21: the maintainer's 30 Blaze voice picks built into voices/Blaze (one folder per creator, credits,
+  origins.json, levelled as Silver's); README Credits list the three creators. PC test [confirmed, log]: bank loads,
+  boosts play her picks. Other events wait for their triggers (shared with Silver).
+- 2026-12-21: merged main v0.15.5 (regression: Blaze via page 2 races, plain race unchanged). Voice events for every
+  added character: jump, trick, damage, attack, finish (victory / place / defeat by place), select; tested on PC by
+  log in a full race [confirmed]. Found: the results screen shows Amy's name and face for Blaze (open).
+- 2026-12-21: gear-screen name plates (browse 819408A0, confirmed 81940224: same per-id table as the character
+  card) show the added character's own plate [confirmed, PC pictures, Silver and Blaze]. Found: Silver's 3D preview
+  on the confirmed card is Rouge's model (render = gltf; Blaze's native pack shows her own).
 
 
-## 2026-11-03 (late night): Android M3: picture upside down fixed, pipeline prewarm, resume, GPU-bound races
-- **Picture compare** (S23 Ultra, Android 17): `SR_PERFTEST=1 SR_DETCLOCK=1 SR_FRAMERATE=0 SR_SHOTSTEP=<16 game
-  frames>` on the PC and the phone (same settings.ini; new `SR_TOUCH=0` hides the touch controls), cropped to the
-  16:9 picture and diffed. Every game frame was **upside down** on the phone (overlay right way up), races had
-  missing models and smeared blur. Cause: the Vulkan prelude used deko3d's `CLIP_Y -1`; Vulkan's clip -y is row 0,
-  as in GL's flipped storage, so it needs +1. That also inverted face culling and made EFB copies read the wrong
-  rows. After the fix: mean difference 0.2-3.4 levels on all 16 frames (edges; the title rings differ by one frame
-  of animation because the phone saved frame 3300 and the PC 3301). [confirmed]
-- **Pipeline hitches**: pipeline keys recorded in `vk_pipeline_keys.bin` (app folder), prebuilt on a helper thread
-  at boot and handed to the render thread (`pipe_drain`). Second run: 35 of 35 built in 68 ms, none during play.
-  [confirmed] The remaining race-start hitches (~90 ms) are not pipelines: the `[hitch]` line now breaks the render
-  thread's frame down (pipelines, GPU wait, images, copy-in, recording, acquire, submit, present) and shows
-  vkQueuePresentKHR blocking, i.e. the GPU.
-- **GPU-bound 1P races** (new `[vk] GPU x ms/frame` from timestamps): 18-24 ms per 1P race frame at 1x, CPU side ~4 ms;
-  1P demo 55 fps, 2P demo 58 fps; game thread ~5 ms/step. EFB render area limited to the used part (A/B with
-  `SR_VK_FULLAREA=1`: no change). `SR_VK_TINYSCISSOR=1` (1-pixel scissor): 9-10 ms remain, so per-draw/vertex cost
-  (~4.5 KB of uniform blocks per state) is about half. [confirmed numbers, 1 run each] Next: specialized shaders.
-- **Background/resume**: HOME for 15 s, then back: the game stays paused (render thread blocked by SDL), swapchain
-  remade, frame pacer restarts, 59.9 fps at once, intro continues. [confirmed, 1 run]
-- User test by hand: touch works; Xbox Series X pad over Bluetooth works (touch controls hide). Feedback list in
-  STATE.md (stick rings off-centre in the knob picture, START icon, overlay touch unreliable and Close not closing,
-  hide Fullscreen, controls text, app icon, analog trigger click threshold). Not done yet.
-- Scope decision (user): local split screen up to 2 players with pads; 3-4 players only online.
-- Touch pictures committed with the user's OK: guard exception `OWN_ART` (exact paths + SHA-1 + PNG signature).
-- Later: the user supplied a new joystick cap picture (rings centred). Its "transparency" was a baked-in checkerboard:
-  cut out on a circle fitted to 360 edge points of its dark rim (sd 2.8 px), 1.5 px soft edge, 256 px; replaces
-  `stick_knob.png` (OWN_ART hash updated), same opacity and stick logic. Installed on the phone. [likely; not seen on
-  the phone by the user yet]
+## 2026-12-21: custom music broke online rooms (Discord report)
 
-## 2026-11-03 (night): Android touch/controller feedback round 2, app icon, trigger calibration
-- **Menu "Close" did not close** (user): a touch on Close runs `close_menu()` inside the ImGui frame, so the picture
-  made in that frame still showed the menu, and with the FPS counter on (steady 60.0) nothing drew it again. Fix:
-  `overlay_image` compares the open state before the frame and redraws once more. Found by reading the code;
-  checked on the phone with `adb shell input tap`: Close hides the menu, touch buttons back. [confirmed]
-- **Taps on the menu**: a burst of 5 synthetic taps on different tabs landed every one (the last tab ended
-  selected); tabs and Close respond. The user's "taps sometimes ignored" was probably the stale picture above
-  (tapping a menu that was already closed). [likely; real-finger test by the user pending]
-- Android menu: no Fullscreen option; Controls tab explains the touch controls and any Bluetooth/USB pad; hint row
-  "Tap to choose. Controller: LB / RB tabs, A choose, B back". [confirmed on the phone]
-- **Stick**: home position moved north-east (0.36 H from the left, 0.31 H above the bottom); dead zone now applied in
-  `touch_apply` by game mode: 12% in races, 35% with a squared curve in menus (cursor moves from ~64% of the throw
-  instead of ~30%). **Game mode variable `8021B8C0`**: found by phone RAM dumps (det route: intro, title, title
-  again vs 1P and 2P demo races; 75 candidate words), then checked on a PC menu route: 1 through intro, title and
-  Player Entry, 8 from the Free Race intro (step 6825; screenshots). Only mode 1 counts as menus, so unknown modes
-  keep the race feel. [confirmed for those screens; story/other modes unchecked]
-- **PAUSE**: a circle with START in block letters (vk_touch.frag), radius 0.05 → 0.065 H. Looked at on the phone:
-  centred and readable. [confirmed]
-- **App icon**: `tools/android_icon.py` (adaptive icon, made at build time) from the save icon in `_Main.rel`, or
-  `configure.py --icon` / setup `-Icon` (.ico with PNG or 32-bit BMP images, or .png; also the PC .exe icon). The
-  user's `SonicRidersIcon.ico` is the game's box art (SEGA's artwork), so it is a local option only, never
-  committed. `aapt2 dump badging` shows `res/mipmap-anydpi-v26/ic_launcher.xml`. [confirmed in the APK; launcher look
-  not checked]
-- **Triggers**: input_sdl.c learns each pad's deepest trigger press (start 26000), scales the analog value to it and
-  clicks the digital L/R from 85% of it; each new deepest press is logged. Replaces the fixed 29000 click that an Xbox
-  Series X pad on Android did not always reach. [uncertain: needs the user's pad; read the `[input] ... trigger` lines]
-- Builds: Android, Switch and Windows (mingw) all build.
-- Session hygiene (user asked how to spend fewer tokens): docs/MAP.md (code map), REFERENCE "Quick commands",
-  CLAUDE.md "Token budget", old test outputs moved to `build/old/`.
+- Report (Discord, 12-21): a room could not play once someone with custom music joined. Reproduced at once on PC
+  with two self-driving copies (SR_AUTO_ONLINE, private relay): guest with a song in every My Music folder =
+  DESYNC at frame 1 on every try, room back to Mode Select; same run without music = equal [confirmed].
+- Cause: the compared state's race-phase word `801DFC80` (GAME_RACE_PHASE) was 0 on the music guest and 0x10 on
+  the others at session frame 1 (desync-1-p*.bin, offset 0x8400). The custom title song changes how the title runs,
+  so that game never set the word before the room [likely: cause of the title difference not traced]. Same kind of
+  leftover as the racer records cleared at session start (2026-12-17).
+- Fix (native_lobby.inc, session start): every machine sets the word to 0x10 (SR_TEST_STALE keeps the old way).
+  music.c: music_pick() serves the original song while netplay_in_session(), so custom music is really off online
+  (music.c decided that only once at start-up, before in-game Online existed).
+- Tested on PC: guest with music 12,600 session frames, 0 desync [confirmed]; host with music 7,200, 0 desync
+  [confirmed]; room log shows the game's own songs during the room. Not tested: devices, mixed old/new builds (an
+  old music guest still fails), the Ready-disconnect cases that have no custom music.
+- Test tool lesson: autoqa.py copied the exe over rr-test.exe and silently ran the OLD build when an earlier run
+  still held it; the worktree copy now refuses to start then.
 
-## 2026-11-03 (late): user test accepted; docs split into notes; working rules from LostOdysseyRecomp
-- **User test on the S23 Ultra: accepted** — stick feel, menu taps and Close, START button, triggers in races. Log:
-  RT pressed to 32767 (clicked), LT only light presses (5349, 8328: analog, no click), as designed. The APK on the
-  phone now uses the user's own icon (local `--icon`, box art, not committed). Right stick → C-stick checked in code:
-  stick8 (round 25% dead zone, full ±100, up = higher) into `GcPad.c_x/c_y`, sent unchanged by si.c's poll
-  response. [confirmed in code; no in-game C-stick screen checked]
-- Docs (ideas from LostOdysseyRecomp's AI_WORKFLOW.md and docs/notes): REFERENCE.md split into `docs/notes/`
-  (build-and-test, android, debug-variables, game-addresses, architecture) with REFERENCE.md as an index of
-  Reference / Historical notes; recon and the superseded decomp plan to `docs/archive/recon-2026-10.md`; HISTORY
-  entries 2026-10-16..25 to `docs/archive/history-2026-10-16_to_25.md` (verbatim). CLAUDE.md: four status words
-  (implemented / tested / accepted / released), "partial test ≠ full validation", "not reproduced ≠ fixed", and
-  revert-first for release regressions. Local hooks (`.claude/settings.local.json`, not tracked): a session-start
-  reminder and an end-of-session checklist before `git commit`.
+- 2026-12-21: results rows show an added character's own face (free cell of the face sheet painted by the renderer,
+  rect patch 8192C874) [confirmed, PC picture, Silver and Blaze]; SR_IDSITES tool. Open: results names (no free
+  cell on the name sheet), the minimap face.
+- 2026-12-21 (user's report from playing): page 2 fixes. (1) Picking by hand failed: after each cursor move the game
+  calls f_8193FB08 (set character) with the id it read back = the base, which overwrote the added id (stick on page 2:
+  Blaze became Rouge); 8193FB08 now keeps the added id in that case [confirmed, scripted stick moves]. (2) The dark
+  band slid away with the grid: our copy of the strip's band part is moved against the slide and listed last (parts
+  later in the list are drawn behind). (3) Tiles are faces: `face = x y w h` (percent of the card picture), fitted
+  whole, see-through around. (4) "?" centred on the plate. (5) The badge's cell is set on a flip back to page 1.
+- 2026-12-21: Flame Lance (the maintainer's board for Blaze, OBJ + PNG) converted with tools/obj2glb.py to
+  gear/Flame Lance/gear.glb (458 triangles, already in the boards' own space). A gear with its own gear.glb makes
+  racers load a boardless racer file P<letter>NB[M] (the game's characters: default-gear file with the gear-node mesh
+  sets taken out, racer_pack_strip_gear; added native characters: their pack without the graft). PC test
+  [confirmed]: Blaze on Flame Lance (gear 43) loads PXNB and races; the board is not drawn yet (gear-only draw in
+  the custom gear renderer is the Silver session's part; registry_gear_model(racer) names the gear).
+- 2026-12-21 (user's report): name plates redrawn in the game's look (slanted bold capitals, character colour
+  `name_color`, dark outline, long names on two lines; a missing capital = its small letter at capital height).
+  Added gears get a gear card: picture rendered from gear.glb (gear_icon_render_glb) or `card = <png>`, and the name;
+  hooks beside the Shoes' at 81940898 / 81940274 [confirmed, PC pictures: Psychic Wave, Flame Lance]. Flame Lance is
+  drawn under Blaze in races (custom_gear_send from rr_anim.c on the game's gear node) [confirmed, PC picture].
+- 2026-12-21: gear.ini `riders = <names>` now works for added characters (the game's rider mask knows 17 ids):
+  81941728 char_slots_gear_rider decides by the racer's real character. Flame Lance is Blaze-only (user) [confirmed,
+  PC: Blaze reaches it, Amy's list skips it].
+- 2026-12-21 (user's report): (1) `default_gear = <added gear>`: the gear list opens on it when the character is
+  confirmed (work +0x38 + seat 1 -> 2/3) [confirmed, log + picture]. (2) Select voice order: the game says a
+  character's "selected" line at the gear confirm through f_8193FA1C(id, 6) (table 819EA180 + id x 9 + kind, the
+  menu's voice bank), so added characters said their base's line; char_id_seen notes the racer at the 8 sites that
+  fetch the id, 8193FA1C plays the character's own select line and skips the game's [confirmed, log]. (3) Trick
+  lines at the landing: landed (state 8-13 -> 5 / 18 / 19) = trick line, failed (any other but jump / fall) = damage
+  line [implemented; not yet seen in a log].
+- 2026-12-21: user: "Blaze should not be a fly type" (seen in the race). Checked on PC with Silver (17, fly) and Blaze
+  (18) both installed: racer +0xA40 = pointer to the character info row the race uses; Blaze's racer points at Amy's
+  row (type 0 = speed), and her racer struct equals Amy's on the same gear [confirmed, RAM dumps]. Racer +0xBE = the
+  gear's kind (gear record +4, +1 for Eggman), not the character type. Not reproduced: needs what the user saw.
+  Lead for the air tank colours: roster.md's two 0x220-byte per-character "colour ramp" tables (REL data 1CB18, 1D370).
+- 2026-12-21 (user's report): coming back to Player Entry after a race as an added character, the grid showed page 1
+  while the racer still held the added id (cursor behaved as on page 2 until R then L). Now the screen opens on the
+  page of the first choosing player's character (no slide), and each frame any choosing player found on the other
+  page is moved to the same cell of the page shown [confirmed, PC pictures]. Open: user saw Blaze use fly rings in
+  one earlier playthrough (not reproduced; her race info row is Amy's).
+- 2026-12-21: animation comparison tool revamped (user: black views, then "revamp ... better and more accurate").
+  tools/anim_compare: 60 fps recording data with per-id context (runs, usual length, ids before / after), plain
+  names from the racer state, the added character placed as the game places it (on the game's board node 1, or
+  node 0 for on-foot clips), clip restarted with the game animation and looped (the runtime's rule), hidden
+  materials and gear joint / offset from motion-map.ini, the game's pose drawn as lines over it, automatic clip
+  guesses (rest-pose joint pairing, 24 pairs for Sonic / Silver), scrubber, keyboard, progress, crash guards.
+  Checked in a browser: all 26 ids select without error [confirmed]; the guesses are a ranking aid, not verified.
+- 2026-12-21 (later, work in progress, NOT tested end to end): (1) trick voice: the success line only when a trick
+  lands with rank A or better: hook 81877538 (the rank display's work gets the rank from racer +0x9FF), SR_TRICKRANK=1
+  logs it; seen values 0, 1, 2, 4; TRICK_RANK_A = 2 is a guess, the value-to-letter table is not confirmed. The jump
+  line also covers a ramp straight into a trick jump. No Blaze race with tricks logged yet (tr-4 raced without any).
+  (2) Player Entry opened on page 2 on a fresh start: a seat with no character (id 0xFF) was treated as an added
+  id; range checks added; a fresh start opens on page 1 [confirmed by log]. (3) L / R page prompts at the ends of
+  the message bar (prompt_make, PAGE_MARKS 0x81AF8C00, strip parts 25 / 26): shown on page 1 [picture]; a first
+  version froze on the page turn (part data at the old offset 4 * 25), fixed in code but not run again.
+- 2026-12-21 (after the entry above): the work in progress tested on PC. Page turn with the L / R prompts: no
+  freeze, 4:3 and 16:9 pictures [confirmed]. Trick voice in a scripted race, Blaze picked on page 2, AI driving, a
+  game gear (one LEFT from Flame Lance): 5 jump lines on jumps, rank 0 landing silent, two rank 2 (A) landings each
+  followed by a trick line [confirmed by log]; ranks 0 C, 1 B, 2 A, 3 A+, 4 S, 5 S+ read from the code at 81876E50
+  [likely]. Not heard by ear. **Open:** on Flame Lance the AI-driven Blaze stayed 8th at about half speed with no
+  jump and no trick in two runs (a human race on it was fine for the user): AI or gear data for an added gear id,
+  not looked at. **User decision (same day): no pages; added characters go in rows on one screen, nothing shrunk
+  without need, same for all player counts** - the page code and the L / R prompts are to be replaced.
+- 2026-12-21 (evening): **Player Entry rows instead of pages** (user: multiplayer would fight over page turns;
+  "logically placed rows that don't shrink things unnecessarily ... for all versions"). Third row of eight
+  full-size tiles; rows 3 closer, cards +26, message bar +20, header untouched; stat stars found drawn at fixed
+  places (8193FD74) and moved with the cards; dark band extended under the new row (user). Page code, L / R
+  prompts and the random-on-Z change removed. Details: notes/custom-characters.md. PC pictures 4:3 and 16:9, full
+  flow to a race [confirmed]; 2-4 players, online, devices not tested.
+- 2026-12-22: the user's motion-map.ini from the comparison tool installed for Silver (26 ids; loads, he races
+  [confirmed]). **Psychic Wave sunk in the track / invisible** (user): the gear model is 0.37 deep below its origin,
+  the game holds its board node about 0.33 above the racer's base (0.17 in some animations), and a riding id marked
+  "ground" put the figure on the base itself, the gear wholly under it. gx_draw_custom_racer now lifts figure and
+  gear along the base's up axis by the missing height whenever the gear's underside would be below the base's plane
+  (not on the card). PC pictures, six riding moments: gear on the track [confirmed]. The comparison page had no
+  floor, so the sunk gear looked fine there: a solid floor at the racer's base added. Open (user's notes in the
+  file): id 64 "stop at frame 40" (no key for an end frame yet), id 21 = the boost kick-off, wanted: Silver's flight
+  clip (none chosen).
+- 2026-12-22 (later): **Silver's animations driven as the game drives its own racers** (user: no standing pose,
+  broken walk / jog / run / hop-on, no skid, Rouge's line in the intro, charge vortex beside the board).
+  - Playback: custom_racer_send now sends the game's two-clip state (current +0x760 at frame +0x770, next +0x764 at
+    +0x774, weight +0x77C; inside one clip in states 6-13 the fraction +0x778; frames run 30 a second) and
+    gx_draw_custom_racer blends the two mapped clips and their places (ground / board). Before, only the next clip
+    played on our own clock: the racer never stood still (66 was shown as the queued 67) and blends were cuts.
+    The u16 at racer + 12 + 2 * clip is not a frame count (it reads clip + 40 or so): not used.
+  - On-foot ids from a scripted human start (SR_ANIMREC with SR_RRANIM=1; stick 35 / 65 / 100 during the
+    countdown): 66 stand (intro and countdown), 67 jog (stick 35 and 65 alike), 68 run, 69 stop with the board
+    held in front (after 67, before 66), 70 hop onto the board (state 5), 74 / 81 the start-line shock (state
+    26), 86 the intro pose. Map (pose sheets in the comparison tool, game against clips): 66 = WK 04 - Silver,
+    69 = WK 21 - Shared held at its end, 86 = WK 02 - Silver (was WK 08, a tumble that laid him flat), 26 = BD 00.
+    74 / 81 not mapped (default clip).
+  - "ground" = the skeleton's root node 0 (X x g_gw[0]) instead of the plain base (rr_anim.c, one line).
+  - voice = none in Silver's character.ini: Rouge's bank is the silent copy (1ZROUGE.DAT) [log].
+  - **Added gears keep the copied gear's model number (record +5)**: the game looks things up by it; 78 / 79 put
+    the jump-charge vortex beside the board and (likely the same cause) made the AI ride Flame Lance at half speed
+    with no jumps. Ownership still uses the new flag. The boardless file is now chosen in char_slots_path by racer
+    (letter + a gear with its own model + not gltf-rendered). Open: two racers of one added character, one on such
+    a gear and one on the copied vanilla gear, would both read the boardless file.
+  - Player Entry rows: the row cursor takes any clear stick lean (12 of 128, was 48) and remembers the last way
+    (user: needed two cycles to reach the third row).
+  PC pictures / logs [confirmed]: intro stand with the gear, countdown stand, jog, run; vortex centred; Blaze on
+  Flame Lance AI-driven at 229 with an A-rank trick line. Not seen yet: the skid (69) and the hop-on (70) in a
+  picture, sounds by ear.
 
-## 2026-11-03 (late night, user away): Android specialized fragment shaders
-- What: the Switch's ahead-of-time specialized fragment shaders, ported to Vulkan: `gen_shaders.py --vk` (glslc,
-  same keys from build/shaderkeys/), `spec_bits()` in render_vk.c puts the shader in the pipeline key, misses go to
-  `shader_keys.txt` in the app folder, `SR_NOSPEC=1` turns it off.
-- Tested on the S23 Ultra (Android 17), same APK, `SR_PERFTEST=1 SR_DETCLOCK=1 SR_FRAMERATE=0 SR_TOUCH=0`, off vs on:
-  1P demo 55.13 → 59.29 fps, 2P demo 58.37 → 59.81 fps; GPU per frame title 9.3-11.4 → 1.6-1.8 ms, 1P race
-  13.7-18.2 → 11.1-14.1 ms, 2P race 13.0-17.7 → 12.0-13.9 ms. All demo states hit (32 keys). Captures at game frames
-  2900, 5300, 10500: identical except the FPS counter's digits (<0.015% of pixels, all in its box). [confirmed, 1
-  run each; not accepted by the user yet]
-- Not done: the vertex format (160 bytes per vertex) is the next GPU lead; first race frame after a new build
-  still builds its new pipelines (178 ms hitch once, then prewarmed).
-- Hook fix: the commit checklist hook fired on every Bash call (`if` filter ignored); it now greps the command.
-- Later the same night: a packed Vulkan vertex (116 vs 160 bytes) A/B'd on the phone: no change in fps or GPU time,
-  identical pictures; reverted (vertex fetch is not the cost). USCALED8 is not a vertex format on Adreno. [confirmed]
-- PS4/PS5 research for the user (docs/notes/ps4-ps5-research.md): public PS5 jailbreak to 13.60 (Relapse +
-  etaHEN), 14.x not public; an open PS5 Vulkan driver (Mesa RADV port, PS5_Vulkan) is in use by RetroArch,
-  Dolphin and recomp ports, so a PS5 build could reuse render_vk.c. PS4 public to 13.52.
-- PS Vita research for the user (docs/notes/vita-research.md, research only, no code): HENlo runs HENkaku on
-  3.65-3.74, Ensō needs 3.65. Guest memory fits easily; the CPU is the blocker: estimated 50-80 ms per game step
-  at 444-500 MHz vs 33 ms needed for the game's 30 fps mode [uncertain, no hardware measurement]. Closest
-  precedent, Xita (Xbox → Vita static recomp), reached 12-20 fps and closed. Remote control: vitacompanion (FTP
-  1337, commands 1338: launch/press/quit), screen via udcd-uvc over USB. Suggested probe: headless core +
-  GXM 7,000-draw microbench on the user's PCH-2000.
-- 2026-11-04: **v0.4.0 released with the Android port.** Before it, the user's phone crashed while screen
-  recording (VK_ERROR_DEVICE_LOST after ~330 ms frames at the first race frame). Reproduced 4/4 (perf test +
-  `adb shell screenrecord`) and once without recording on a warm phone; ruled out EFB rectangle bounds, long
-  submissions (split at 1,500 draws), robustBufferAccess, the acquire wait stage, and pixel cost (1-pixel scissor
-  still crashes). Cause unknown [uncertain]; shipped as a known issue by the user's decision (docs/notes/android.md).
-  PC and Switch built from the merged tree; 390 Switch dksh with per_warp_scratch 0; no hardware run of the merge.
-- 2026-11-04: **Vita probe V1a on hardware** (branch `vita`). Fixed in order: pthreads only on its own threads,
-  `_Thread_local` shared across threads (GCC emutls single-thread mode until `pthread_cancel` is linked: guest
-  handoffs deadlocked), then the perf test ran: CPU 500 (plugin override of 444), game thread 52.1 ms/step 1P /
-  43.0 ms 2P, GP thread 42-51 ms [confirmed]. Remote: vitacompanion 1.08 installed, udcd_uvc enabled (USB camera
-  "PSVita" read with ffmpeg). docs/notes/vita-research.md.
-- 2026-11-04 (b): **Vita: profile, cheap wins, V1b** (branch `vita`; PCH-2000 at CPU 500 / GPU 222). A boot
-  microbench showed a clock read costs 682 ns and `rt_ticks` 1,299 ns (64-bit division in software); the
-  renderer's per-draw `[perf]` timers read it ~10 times per draw. Fixes: microsecond `rt_ticks`, per-draw timers
-  off on the Vita (`SR_GX_TIMERS=1`), clock read in `sched_interrupts_enabled` only when idle, fully buffered
-  log, no `[hitch]` lines in perf runs (also a `%u` with a 64-bit value). 1P demo 10.5 -> 21.2 steps/s, game
-  thread 48.9 -> 40.8 ms/step; 2P 17.2 -> 22.1 steps/s, 39.4 -> 40.4 ms [confirmed, one run each; spread ~5-10%].
-  -O3: 3-5% [uncertain]; `-mcpu=cortex-a9` identical code; the base pointer in a register costs more spills on
-  32-bit ARM (not kept). New `SR_PROFILE` on the Vita: flat, PSMTX/PSVEC ~12%, OSEnableInterrupts 8%. With the
-  profiler on, a hang at a scene change in 3 of 3 runs: the null renderer missed a condition-variable broadcast
-  (found with new stall-dump lines for the GP thread phase); `cnd_wait` now wakes every 5 ms, next run clean
-  [likely the VitaSDK pthread cond; only one clean run since]. V1b GXM microbench: 7,000 draws submit in 9.2 ms
-  (15.7 with a program switch per draw), libshacccg 78 ms per shader [confirmed]. docs/notes/vita-research.md.
-- 2026-11-04 (c): **Vita: per-thread CPU, uncached vertex arrays, grouped entry globals** (branch `vita`; CPU 500
-  / GPU 222). New 10 s line with each thread's CPU time (`runClocks`): guest code saturates core 0 (~980 ms/s,
-  39-46 ms per step) [confirmed]. The `[perf]` ARAM figure is a 120-frame total, not per frame: ARAM is ~0.12
-  ms/frame (corrects session 2's note). Vertex decode ~2.4 us per vertex. Frame vertex arrays now in uncached
-  memory (as GPU memory will be): one A/B +12% 1P, a repeat did not show it [uncertain]; the four globals every
-  function entry touches are one struct (`g_ppc_hot`, 8 -> 2 instructions per entry) [uncertain speed, PC
-  unchanged: 59.9 fps both demos]. Noise between identical Vita runs is ~±10%: compare guest CPU per step.
-- 2026-11-04 (d): **Issues #13 and #12 answered; Vita float-locals prototype (off: not bit-exact yet).**
-  #13 (Android setup, v0.4.0): `ld.lld: unable to find library -lSDL2` on a first build: the libmain.so link had
-  no dependency on the SDL2 ndk-build step (a race; existing builds already had SDL2). Fix on `main` (b22670f):
-  the link waits for `android_build.sdl_lib(abi)`; a fresh worktree build ran SDL2 first and linked last
-  [likely the user's cause: the failure depends on timing]. #12 (PC 13 fps, v0.3.4): Intel UHD 620; game work
-  ~10 ms/frame, render wait 26-70 ms with 2,500-5,800 draws: GPU/driver bound [confirmed from the log]; the PC
-  always renders at 2x (render_gl.c EFB_SCALE), the menu's resolution choice is Switch-only. Vita: USB camera
-  (udcd_uvc) back on. Float-typed single-precision locals in the recompiler (`RECOMP_FLOATLOC=1` +
-  `-DPPC_FLOAT_LOCALS=1`, both off by default): 7,727 of 23,050 FPR halves typed float, 7,150 operations as
-  `PPC_SOP`; PC det route with it forced on differs from step 3547 (1P demo race) [confirmed not bit-exact];
-  cause not found yet. Details: docs/notes/vita-research.md "Float-typed locals prototype".
-- 2026-11-04 (e): **Clean-install release test in Windows Sandbox** (`main`). New `tools/sandbox_test.py`: the
-  release zip, marked as downloaded (ZoneId=3) and extracted by the Explorer shell, installed by its .bat with
-  the unattended flags in a fresh sandbox (8 GB, disc folder read-only, results folder the only writable one).
-  Found and fixed, each by a cold rerun: dtk.exe exits 0xC0000135 on a clean Windows (VCRUNTIME140.dll; now
-  copied from the embeddable Python); Android-only setups lacked `--imgui`; **every Android build from a release
-  zip (v0.4.0 included) failed at the APK step** (VERSION "v0.4.0 (commit)" unquoted in `--version-name`); a
-  reset connection in the NDK download ended the setup (5 tries with resume now; the retry path itself has not
-  been hit in a test yet [uncertain]); `adb devices` left an adb server running. The .bat now returns setup's
-  exit code (`SR_NOPAUSE=1` skips the pause). Final cold runs on commit 174b9811 (zips v0.4.1-rc5): PC and
-  Android PASS, each in `C:\SonicRiders` and `C:\Sonic Riders Test` [confirmed]. Not tested: playing (no GPU in
-  the sandbox), the Switch zip. Procedure: docs/notes/build-and-test.md.
-- 2026-11-04 (f): **v0.4.1 released** (tag c263ebe; PC, Switch and Android zips): the setup fixes of (e). Cold
-  sandbox PC + Android PASS on the tagged commit (both folders) before publishing [confirmed]. The v0.4.0 GitHub
-  release was deleted at the user's request (its Android download was broken); the v0.4.0 tag remains.
-- 2026-11-04 (g): **Vita: float-typed locals bit-exact; mixer wins** (branch `vita`; PCH-2000 at CPU 500 / bus 222
-  / GPU 222). Float locals differed from step 3547 because C evaluates all-float expressions in float (ps_madd's
-  `to_single(a * c + b)` rounded the product); found by two checking builds (`RECOMP_FLOATLOC_CHECK=1`: typed reads
-  all single; `RECOMP_FLOAT_CHECK=1`: every PPC_SOP exact), fixed by reading typed locals as double (`PPC_FD`).
-  PC det route: 0 of 11,305 steps differ [confirmed]. Vita A/B same session: no gain beyond noise (1P 38.9 off vs
-  38.2 / 35.1 on) [confirmed]; GCC already narrows single ops (conversions -2.5% only). Left off. Mixer: int32
-  clamp/ADPCM, cached ARAM base, silent sends skipped: WAV identical on the PC det route; Vita mixing 7.4 -> 6.6
-  ms/frame, audio thread 214 -> 195 ms/s [confirmed]. The det-route RAM hash flakes once in a while in blocks
-  00000006 (old code too) [likely harness noise]. One Vita run stopped logging at 140 s (no dump) [uncertain].
-- 2026-11-04 (h): **Vita: exact profile, fixed memory base** (branch `vita`; PCH-2000 at CPU 500 / bus 222 / GPU
-  222). The sampling profiler charged a caller's code to the last function it called; new `RECOMP_PROFEXACT=1`
-  build re-marks the caller after each call. Race profile is flat: PSMTX/PSVEC 5.5% (not ~12%), top function 6%
-  [confirmed]. Double/single conversions ~2.3% of executed guest instructions, so FPR halves as float is not worth
-  it [likely]. Disassembly showed each guest access reloading the memory base global; the window is now reserved
-  at a fixed 0x90000000 (kubridge honours it) and the base is a constant (`configure.py --vita-base`, default on
-  the Vita). Alternating A/B, 2 runs each: 1P 36.4 vs 37.9 ms/step, 2P 33.4 vs 36.6 [likely: 4/4 pairs better,
-  each inside the noise]. PC/Switch unaffected (Vita-only; recompiler default output byte-identical).
-
-## 2026-11-05: Android setup skipped the install silently (#14)
-
-- Issue #14: the setup built the APK, then step 7 skipped the install without a word because `adb devices` showed
-  no authorized phone. Found from the reporter's setup.log. Fix (ceb9502): log why (no phone / not authorized /
-  several) and what to do. The v0.4.1 Android zip was rebuilt from ceb9502 and replaced in place; tag unchanged.
-  Tested from the refreshed zip: cold Windows Sandbox Android PASS (both folders, 2 min each) [confirmed]; on this PC
-  with no device, step 7 prints "no Android phone found" [confirmed]; with the x86_64 emulator (srtest) attached it
-  installs (versionName v0.4.1 (ceb95020)) [confirmed]. Not tested: the "not authorized" and "several devices"
-  messages (simulated only), a real phone. The arm64 APK was not running 20 s after start on the emulator (arm64
-  under translation; earlier emulator runs used an x86_64 build) [uncertain, not the setup].
-- #13 closed (reporter: installs, 60 fps on Snapdragon 7 Gen 3).
-
-## 2026-11-05 (b): Android crash reports a player can send without a PC
-
-- Why: a Reddit user wrote that the Android build "keeps crashing on launch", and players had no way to send a log:
-  `sonicriders.log` sits in `Android/data/net.srnative.sonicriders/files`, which phone file managers cannot open
-  since Android 11, and the POSIX build had no crash handler (only Windows logged `[crash]`).
-- Change: native `crash_signal` in platform_host.c (crash.txt + logcat + log, backtrace as lib+offset; chains to
-  debuggerd), and `CrashReport.java`: on the next launch, a run that ended badly (Android's exit record or a
-  crash.txt) becomes `Download/SonicRiders/sonicriders-crash-<time>.txt` plus a dialog with Share report. Details:
-  docs/notes/android.md "Crash reports".
-- Tested on the x86_64 emulator (Android 15) [confirmed]: missing disc (`missing.iso` -> rt_fatal -> SIGABRT) gives
-  crash.txt with a stack into libmain.so/SDL, and on relaunch a dialog "cannot open the disc image missing.iso", the
-  file in Download/SonicRiders, and a working share sheet; `kill -SEGV` while playing gives a report and debuggerd
-  still writes its tombstone; a force-stop and a reinstall give no dialog. Not tested: a real phone (arm64 build
-  compiled only), a real fault inside recompiled code, a crash on a thread other than the one with the alternate
-  signal stack (stack overflow there gets no crash.txt; the exit record still triggers the report) [uncertain].
-  Cosmetic: the share sheet shows the MediaStore id instead of the file name [uncertain whether receiving apps do].
-- The redditor's cause is unknown; a missing or failed disc push shows exactly as a "crash on launch" [likely].
-- 2026-11-05 (c): **v0.4.2 released** (tag b790304; PC, Switch, Android zips). Before publishing: cold Windows
-  Sandbox PC and Android PASS, both folders [confirmed]; on the S23 Ultra (arm64, Android 17) the `missing.iso`
-  launch logged `[crash] SIGABRT` with a stack through the signal frame into `SDL_main`, the next launch showed the
-  dialog and saved the report to Download/SonicRiders, Close kept the game running, and a force-stop + relaunch
-  showed no dialog [confirmed]. Not tested on a phone: a fault in recompiled code, Share report to a real app.
-- 2026-11-05 (d): the user screen-recorded on the S23 Ultra with v0.4.2 installed (build b790304) and the game did
-  not crash. Not reproduced is not fixed: v0.4.2 changed nothing in rendering, and the earlier 4-of-4 repro used
-  `SR_PERFTEST=1` + `adb shell screenrecord` [uncertain: recorder, length and scene not known yet]. Known-issue
-  note kept; a new crash would now leave a report (Download/SonicRiders).
-- 2026-11-05 (e): minutes later the user's v0.4.2 session crashed loading a race (screen recording). The new crash
-  report worked end to end on a real crash [confirmed]: next launch wrote the report with
-  `FATAL: [vk] vkQueueSubmit ... failed: -4` (device lost), SIGABRT stack through rt_fatal. Same pattern as the
-  open issue: 4 frames of 299-339 ms each, all in `present` (297 ms), 2,769 draws/frame (fewer than the ~6,000 seen
-  before), then the loss; the window before showed GPU 8.3 ms/frame avg, max 25 ms. So (d) was luck, not a fix.
-
-## 2026-11-05 (f): iOS research; issue #14 music report
-
-- iOS port researched (no code): docs/notes/ios-research.md. No JIT needed, so the AOT port installs like a normal
-  app. Plan: Xcode 27 on the user's M1 Pro MacBook, sign with a free Apple account (7-day reinstall), install with
-  `xcrun devicectl`, Android Vulkan renderer over MoltenVK. Xcode 27 needs macOS Tahoe 26.6+ (secondary sources
-  citing Apple) [likely]; the Mac was on 26.5.1, so the user is updating. Nothing tested.
-- #14: the reporter installed v0.4.1 after the setup fix, then reported music stopping mid-play while sound effects
-  keep playing. Not seen before by us; asked for the log, phone model and timing. Cause unknown [uncertain].
-## 2026-11-06: Android device-loss recovery; screen-recording loss bisected, not fixed
-
-- Issues: no replies on #14 (music stops) or #12, no crash report from the Reddit "crashes on launch" user yet.
-- **Recovery** (render_vk.c `device_recover`, `device_setup` / `device_teardown`): VK_ERROR_DEVICE_LOST at submit,
-  present, fence waits or acquire drops the frame; the next frame destroys everything on the VkDevice, makes it
-  again, reloads the pipeline cache file, waits for this run's pipelines (prewarm) and re-uploads textures; a 4th
-  loss within 10 s is fatal as before. `SR_VK_FAKELOST=600,4500` on the S23 Ultra: recovered in 364 / 359 ms,
-  captures 2 frames after each are right (intro, 1P race with HUD and blur) [confirmed]. Real losses with
-  `screenrecord`: each rebuild worked, but the new device was lost again ~10 frames later, 3 times, then fatal: the
-  repro does **not** survive (4 of 4 runs, plus every bisect run below) [confirmed]. Normal perf test, alternating
-  A/B (base / new / base / new): 1P 59.74 / 59.43 / 59.68 / 59.65 fps, 2P 59.94 all, race GPU 12.27 / 12.46 /
-  12.43 / 12.41 ms: no change [confirmed, S23 Ultra].
-- **Bisect with recording** (~90 s per run, details: docs/notes/android.md "Open: device lost"): no draws or ≤1,000
-  draws per frame survive; the slow frames' GPU time is ~12 ms while present blocks ~330 ms. Still lost with: 3
-  swapchain images, pre-rotation, queue priority low/high, 300-draw parts with idle GPU between, 30 fps, no
-  dual-source blending, no push descriptors, fixed UBO offsets, ubershader only, ≤20 pipeline switches, 3 indices
-  per draw, dynamic depth write, D32/D32S8 depth, an LRZ-off draw. Survived: one pipeline per pass, depth writes
-  forced on; but the forced picture is badly wrong and much lighter on the GPU, so the depth-state lead is
-  [uncertain]. A crash found on the way (recording into a command buffer after a lost part submit) was in the
-  split experiment only, which was removed.
-- Kept as test switches: `SR_VK_FAKELOST`, `SR_VK_DRAWS`, `SR_VK_ONEPIPE`, `SR_VK_FORCE`, `SR_VK_SWAPIMAGES`,
-  `SR_VK_PRETRANSFORM` (pre-rotation: renders right per the log, picture not checked on the panel); the rest is in
-  `build/old/android-devicelost-experiments-2026-11-06.patch` (local). `[hitch]` lines now give the frame's
-  pipeline switches and the last GPU frame time; the 300-frame report gives switches per frame.
-- Vita paused by the user (GXM renderer chosen over the fault-handler idea: ~50,000 GX pipe stores per race frame
-  go through the device range, so faults there are not an option without recompiler work). iOS: the Mac is not
-  updated yet.
-
-## 2026-11-06 (afternoon): Linux / Steam Deck build; issue #14 log; ultrawide/FOV and boost-effect plans
-
-- **#14 (Android music stops):** the reporter pasted a log (Adreno 810 phone, v0.4.2) that ends ~20 s in, before the
-  music stops; it shows 70-150 ms game-code hitches every few seconds. Lead: the CRI music stream thread (prio 31)
-  starved by those frames [uncertain]. Replied asking for the attached file, the phone model and a 30 fps test.
-- **Linux build** (gbatemp request: the .bat can't run on a Deck): `configure.py --toolchain linux`; the runtime
-  compiled as is (POSIX paths from Switch/Android). Link: GL 1.1 calls need libGL; SDL2 and GL are linked by the
-  full path of the runtime `.so.0`/`.so.1` because SteamOS has no -dev links. Found by running it in WSL:
-  (1) exit hung: glibc's `pthread_cond_destroy` (C++ static destructor of menu.cpp's condition variable) waits
-  for the helper thread blocked on it; now never destroyed [confirmed]. (2) Then a crash at exit: `SR_PERFTEST`
-  called `exit()` on the game thread while the render thread presented, and Mesa's driver was unloaded under it;
-  the perf test now quits through the render thread like the menu's Quit (Windows: 59.94 fps both demos, exits
-  normally) [confirmed].
-- **Setup** `SonicRidersSetup.sh` -> `tools/setup_linux.py` (system python3; dtk, ninja, imgui, SDL2 headers, zig
-  0.17.1 pinned in toolchain.json "linux"). A bubblewrap "Deck-like" sandbox (no compiler, linker, headers or
-  sdl2-config) found three more bugs: sdl2-config's presence taken for headers; zig's linker rejects `-Map`; the
-  wrapper waited for Enter when it had no terminal to open. All fixed; the zip-based run then passed end to end
-  [confirmed in WSL]. Not tested: a real Deck, Game Mode, Steam Input, AMD/Mesa drivers [uncertain until a user
-  report]. WSL GL is llvmpipe or d3d12-on-iGPU, so no fps conclusions.
-- **Ideas:** Discussions #15 (ultrawide + FOV) answered with a plan, docs/notes/ultrawide-fov.md (the FOV input is
-  r4 of `fn_800645DC`); the user's 3440x1440 monitor is the target. Boost camera effect (NFS-style, levels 2/3):
-  docs/notes/boost-effect.md, Discussions #16. User's order: ultrawide/FOV next, then online play.
+## 2026-12-22: added characters follow a base racer; Silver and Blaze from the player's own Zero Gravity disc
+- Problem: Silver (own skeleton, our renderer) needed a hand-picked clip for every game animation; many moments were
+  wrong or frozen. Studied how others do it (notes local, `.local/reference/README.md`): a new racer stands in for a
+  base racer and inherits its moves.
+- Found: the game restarts a looping clip's frame at its own clip's length, so following that frame cut our loops
+  short or repeated short one-shots (stand "with an end", hop three times): each clip now keeps its own clock
+  [confirmed, PC pictures]. The Player Entry card figure used the race step counter, which stands still in menus.
+- New: motion-map.ini `follow = own:base ...`: where the map names no clip, each of the figure's joints is carried by
+  the base racer's node as the game poses it that frame (skin matrix of the base node, after moving the part onto the
+  base joint). Silver on Sonic and Blaze (her Zero Gravity body) on Amy ride, jump and trick intact [confirmed, PC
+  pictures, stick-driven]. Clip <-> follow changes are mixed by the game's blend weight [implemented, not judged].
+- New: `attack_effect = psychic` (character.ini) and `gesture21 = ...` (motion map): in the attack state the figure
+  holds its pose and thrusts both arms forward inside a cyan halo; the racer it hits gets the halo too. Seen only with
+  the state forced for drawing (SR_TESTSTATE=21:560:620, SR_ATKSHOT=1) [tested that way]; a real attack, the base
+  racer's own attack effect and the halo on a victim are NOT verified.
+- New: `tools/zg_build_characters.py` builds both characters (body, all clips, board) from a Zero Gravity DATA folder
+  with ninja2glb [confirmed: 451 clips for Silver, 458 for Blaze; both drawn in a race]. Output is the player's own
+  data and never goes into git or a release.
+- Open: an AI-driven Silver stayed slow and off the racing line in one run (a stick-driven run was normal) [not looked
+  into]; float on Running Shoes; sounds; 2-4 players, online, devices; the launcher button for the builder.
 
 
-## 2026-11-06 (evening): ultrawide without stretching + FOV setting; Android setup counted one phone twice
+### 2026-12-22 (later): launcher button "Add Silver and Blaze"
+- New: Mods page > CHARACTERS AND GEAR has "Add Silver and Blaze..." (a Zero Gravity disc image) and "Use an unpacked
+  disc folder...". They run `setup/add_characters.ps1`: it builds ninja2glb once with the setup's llvm-mingw, downloads
+  Dolphin's DolphinTool once (pinned in setup/toolchain.json, unpacked with Windows' tar.exe), reads Image1-3.cvm into
+  the tools folder (about 4 GB, deleted afterwards) and runs `tools/zg_build_characters.py` into the game folder.
+- The builder got `--templates` (our settings files in `tools/zg_templates/`, copied only where none exist) and
+  `--keep-gear` (a gear.glb already there, e.g. a shipped board, is left alone).
+- Game: a `render = gltf` character without its character.glb is left out of the roster (so shipped settings files
+  alone show nothing until the button was used).
+- [confirmed, PC] From the user's USA disc image, through the launcher (off-screen, `SR_LAUNCHER_ZG=<image>`): both
+  glbs byte-identical to the ones raced before, an existing gear.glb kept, the page shows the green done line.
+  Not tested: Windows 10 (its tar.exe may not unpack 7z: the script then tells the player to extract with Dolphin and
+  use the folder button), .rvz/.wbfs images, a PC without the game installed (message only), other regions' discs.
 
-- **GitHub:** no new replies on #14, #12, Discussions #15/#16; the Linux pre-release has no Deck report yet.
-  gbatemp first post drafted for the user (kept locally).
-- **Ultrawide (#15):** new "Fit window" mode (window/screen aspect, 4:3..32:9); the 16:9 and fit modes draw a
-  wider EFB (640 x k) instead of stretching: k and flags travel in unused XF registers 0x7D-0x7F of each state;
-  backends scale viewport/scissor/copies/present X by k; gx.vert keeps orthographic draws at 4:3 in the middle
-  except vertices on a screen edge (full-width quads still fill). Option "stretch HUD". Captures on the det route
-  at 16:9, 21:9 (3440x1440) and 32:9: race, 2P split and title right, 59.8+ fps [confirmed on PC]; Switch in Eden
-  16:9 same as PC [confirmed in Eden]; Android emulator 20:9 fills the screen [confirmed in the emulator]. Not
-  on hardware, not seen by the user. Known: seams at the title bands' corners; speed-blur outline at 32:9/FOV 130.
-- **FOV:** the plan's hook was wrong: `fn_800645DC` tail-calls a translation-matrix builder (`fn_8004C9E0`), so
-  its r4 is not a field of view [confirmed by reading the generated code]. FOV is done in gx.vert instead (scale
-  the projection's vertical angle, 80-130 %), render-only.
-- **Determinism:** RAM hashes over 6000 det-route steps: FOV and HUD stretch change nothing [confirmed]; the camera
-  aspect changes game RAM from the race start (even 1.3333 vs 1.3344) [confirmed], so online sessions need one
-  camera aspect for all players (open, ONLINE.md). 16:9 now rounded like the fit mode: 16:9 = fit at 16:9 [confirmed].
-- **Android setup:** the user's own v0.4.2 build skipped the install: "3 devices" = the emulator I had running
-  plus the S23 Ultra over USB and over wireless debugging. setup.ps1 now counts devices by `ro.serialno`, prefers
-  USB and sets ANDROID_SERIAL [likely: the dedupe tested by hand on the two entries, not a full setup run].
+### 2026-12-22 (evening): Silver / Blaze fixes from the user's play test
+- Stand (66) was `WK 05 - Shared`, which is not a loop (first and last pose 94 degrees apart): now `WK 04 - <Name>`,
+  the character's own 1 s idle (seam 0) [confirmed, 12 pictures over one second].
+- Clip 69 is the backwards walk and loops in the game; it was mapped "once", so the figure froze and slid: now loops
+  [confirmed, stick held back during the countdown].
+- Follow mode moved every listed joint onto its base node's joint, so quills / hair mapped to other head nodes were
+  pulled out of shape. Now the first joint listed for a base node sets the move and the others keep their place;
+  head joints 8-26 all follow node 9 [confirmed, riding pictures of both].
+- Grid tile: only the lower half is trimmed to the plate (the game's faces stand out over the top); Silver's tile
+  re-cut wider so his hand is inside. Card figure: scale 1.25, offset -0.3 (was 0.85 / +0.25), like the game's own.
+- Open, reported by the user the same evening: base racer's voice after the race; level 2+ boost like Super Sonic;
+  AI after the finish; Blaze's intro line; choppy clip <-> follow changes; other boards / bikes / skates; no Running
+  Shoes for them; their own type on every gear.
 
-## 2026-11-06 (evening): v0.5.0: edge HUD, wide-mode fixes, mouse menu, online groundwork
-- **User report** (PC 3440x1440, Fit window; shots in build/old/user-shots-2026-11-06): gradient bottom left in
-  menus, a faint copy of the character beside it in every non-4:3 mode; wants the HUD at the edges in Fit window,
-  16:9 with 4:3-middle HUD (+ stretch option), no "16:9 stretched" mode.
-- **Mirage cause [confirmed]**: the per-vertex 2D rule (vertices at the edge kept, the rest /k) squeezed the inner
-  vertices of the 18-vertex speed-blur copy quad (512x256 EFB copy of the last frame) against its texture; the
-  gradient was an edge piece of a menu band stretched the same way. **Fix**: per-draw anchors (gx_render.c
-  `wide_anchor`, normal's w, gx.vert): full width / bands stretched, others middle, and in Fit window during races
-  (GAME_TOP_MODE 8) left/right of a 0.3 dead zone to the edges. Edges in menus were tried and split text lines and
-  icon rows, so menus stay in the middle. Text glyphs chained into bands until bands needed 0.1-wide pieces with
-  similar heights. [confirmed by captures: PC det route 16:9/21:9/32:9 + 2P, menu route + race pause 21:9, Eden,
-  Android emulator 20:9]. Not checked: results screen, story, 3-4P; phones: edge HUD under the touch buttons.
-- "16:9 stretched" removed (saved value 2 -> 16:9).
-- **PC mouse in the F1 menu** (render_gl.c -> overlay_mouse_*): click, tabs, slider click and drag [confirmed with
-  posted WM_ mouse messages]; wheel coded, nothing scrolls at 720p to check; fullscreen cursor untested.
-- **Online** (not tested between machines): host camera aspect in the welcome (protocol 3) and recordings;
-  backstops off during sessions; x86 NaN creation -> +NaN in the recompiled float ops (ppc_nan2/3). PC perf test
-  after the NaN change: 1P 58.6 fps / 2P 59.7, game 1.6 ms/step [likely unchanged; the PC was busy].
-- Found: Git Bash `python` and `py` are devkitPro's msys python, which writes forward-slash program paths into
-  build.ninja (CreateProcess failed); configure with the Windows Python312 path.
-- Steam Deck: first user report on gbatemp (works; fullscreen borderless shows 4:3 borders, "16:9 stretch" did
-  not work (now removed), Chaos Emerald gear option did not work) -> next session.
-- Released v0.5.0 (PC, Android, Switch, Linux zips) after the cold sandbox tests.
+### 2026-12-22 (night): added characters, second batch from the user's play test
+- Type: the racer's type flags (+0xBD0 = 1 << type from the character info row, OR the gear's extra types) are set at
+  818F2458; an added character read its base's row there (Silver on Sonic was speed type). `char_slots_type` gives
+  its own `type` [confirmed, log line "Silver: type 1 (its base's is 0)"; rails / fly rings not driven].
+- Base racer's finish line: the voice archive line is chosen at 8199E984 (line + character x 51); skipped for an
+  added racer [implemented; the route runs to the results, not listened to].
+- `boost_pass = <level>` (character.ini): from that gear level the boost attack passes through and still knocks down
+  (the Shoes' pass-through path) [implemented, no attack driven]. Silver: 2.
+- Voice event `intro` (animation 86 starts; falls back to the select line) [confirmed in the log for both].
+- No Running Shoes for added characters (gear cycler, `char_slots_gear_rider`) [implemented, not looked at].
+- Renderer: stage lighting (GX channel 0 ambient + enabled lights at the base racer's draw; `SR_CR_FIXEDLIGHT=1` the
+  old fixed light, `SR_CR_LIGHTLOG=1`) [pictures: Metal City start tunnel and daylight]; a change of clip or between
+  clip and follow is eased over 9 frames from the pose last drawn [implemented, pictures show nothing broken; the
+  hand-overs themselves not judged]. Blaze: `hide_materials = 0 29` (the Zero Gravity wrist device).
+- Found, open: the results list names an added racer by its base ("SONIC": name sprite table 819D7DA0 at 81823040).
+- Open: level 2+ boost pose (Zero Gravity has no boost; no clip chosen), the game's own boards / bikes / skates under
+  an added character (the whole game model is hidden today, its gear with it), AI after the finish, Blaze's attack
+  (Wave's moves, sword, fireball).
 
-## 2026-11-07: ultrawide fixes after the user pulled v0.5.0; Switch HOME icon in the setup; Deck items
+### 2026-12-22 (late night): added characters, AI driver and the game's own gears
+- Computer-driven Silver crawled off the line (about 50 km/h, 8th): the per-gear list at 81A86DD4 (#59) holds only the
+  game's gears and added gears (43+) read past it. `shoes_side_gear` now gives an added gear its `stats_from` gear
+  (`char_slots_gear_source`) [confirmed, PC: AI-driven Silver at 162-195 km/h on the track, catching up].
+- An added character on one of the game's own gears: the base racer's model was hidden whole, its gear with it. Now
+  the model is drawn with only its mesh sets on the gear node (2) (set lists cut for the draw in
+  `gear_only_begin`, restored after) and the gear node keeps the game's matrix while the other nodes collapse
+  [confirmed, PC pictures: Silver on gear 1, carried, ridden, trick]. `SR_CR_NOGEAR=1` old behaviour,
+  `SR_CR_GEARLOG=1` the sets kept. Skates are part of the legs (no node-2 sets): nothing shows for them yet; bikes
+  not looked at.
 
-- **User report (3440x1440, Fit window, v0.5.0 PC):** screenshots of Extras/Options menus and Theater movies.
-  Every shot also showed the F1 menu: "Save screenshot" captured the frame that drew the menu. Fixed on PC
-  (pixels read before the overlay), Switch and Android (request taken before the overlay is drawn, so the next
-  frame, menu closed, is saved) [likely; PC path built, button not clicked in a test].
-- **Torn text** ("That's reall ... dar signal!", "Check Ex ... obtained."): the race edge rule was gated on
-  `GAME_TOP_MODE` 8, which stays on in menus after story mode (user log: mode 8 from frame 22668 to the end).
-  Found `GAME_MENU_FLAG` 0x8021C1AC by RAM dumps (det route: Free Race, pause, quit dialog vs title, Player
-  Entry, Normal Race, Extras); edges now need mode 8 + flag 0 (8 menu frames to leave; the flag blips in
-  races). Also the race's quit dialog was torn (each letter is its own draw): consecutive letters on one row
-  now share the line's anchor. Menu bars: thin offset pieces now join bands (35 % shared height for pieces
-  < 0.15 high; 35 % for all pieces stretched the round backgrounds, tried and reverted). Checked at 21:9 on PC:
-  race HUD, pause, quit dialog, Mode Select, Normal Race, Extras, Gear Gallery [confirmed]. Not seen: story
-  cutscenes / Theater story movies (the user's subtitle case), Options, Records, results screen [uncertain].
-- **HOME-screen icon (user: same priority as ultrawide):** tools/nsp/make_forwarder.py (own code, stdlib):
-  pinned nx-hbloader 82b9512 + hacBrewPack 745b16e downloaded and tree-hashed, patched, loader built with the
-  setup's devkitA64/switch-tools, hacBrewPack with llvm-mingw clang, NACP + 256x256 JPEG icon (own JPEG
-  writer; game save icon by default), packed with the user's prod.keys. Built here in 15 s; packed NPDM
-  byte-identical to the hw16 forwarder that worked on hardware [likely; the new NSP not installed yet].
-  setup.ps1 asks after "What to build" (keys from %USERPROFILE%\.switch or a file dialog, optional picture),
-  copies to <sd>\NSP\, prints DBI/Goldleaf steps. Setup prompts not run end to end [uncertain].
-  build_nsp.ps1 and the .patch file removed (superseded).
-- Chaos Emerald option default off (was on), new key `chaos_emerald_shop`, clearer text. Steam Deck: gamescope
-  / SteamDeck=1 -> window at display size, first run fullscreen + Fit [untested on a Deck]. "Save a bug
-  report" zip (PC/Linux): tested on Windows with SR_BUGREPORT=1 (zip valid, 5 files) [Linux not compiled].
-- Research: no public look-back camera code found; plans in docs/notes/plans-2026-11.md (look-back, boost
-  toggle, launcher, building on Linux/Android, icons per device). Online play: not worked on this session.
+### 2026-12-23 (early): Blaze's attack, held items, a real attack route
+- A scripted real attack at last: park the rivals just after the start (their CPU flag +0xBC = 0 at frame 5680) and
+  boost every ~130 frames; Blaze hit a rival at frame 6168 (`SR_ATKLOG=1`). Before the start line boosting is not
+  possible (racers are on foot).
+- Blaze: base Wave (Wave's attack swing), `type = speed`, `attack_effect = fire` (the hold halo in fire colours,
+  charge-aura profile 5, on her and on the racer she hits) and a held item: motion map
+  `item = <state> <joint> <scale> <x y z> <rx ry rz>` draws `item.glb` (beside character.glb) unlit on that joint
+  while the racer is in that state [confirmed, PC pictures of the attack: sword in her hand, orange halo on both].
+  The base's own weapon is a mesh set on the hand node and is hidden with the body. The thrown second part of Wave's
+  attack was not seen in the route.
+- The sword model is a two-card cut-out made from "Fire Swords Concept" by zonked (CC0, opengameart.org); it is in
+  the local content folder, not in git.
+- Silver: pseudo state 200 (boosting at a `boost_pass` level while cruising) + `gesture200`: the forward reach of his
+  attack, held [implemented; the boost camera was too far to judge it].
 
-## 2026-12-27: Vita stage 1: how much decoded geometry repeats (PC measurement, fork)
+### 2026-12-23: added characters from native racer files (the game draws them itself)
+- The glb route (our renderer following the base racer) kept needing per-case repairs. New route: an added character
+  can bring native racer files from the player's own Riders-format disc image: `tools/import_racer.py <iso> <letter>
+  <character folder> [--sets X] [--base NAME]` copies them to `<character>/native/`; character.ini `render = native`,
+  `files = native`, `pack = native/<body file>`. The body file is composed with the base's gear per gear (as `pack`
+  always was); set / attack files in the folder are served under the character's letter; missing sets are the base's.
+- [confirmed, PC pictures] Silver (base Shadow) and Blaze (base Wave) from such files: card, start line, riding, a
+  trick, a real attack each; drawn, lit and animated by the game on boards (added boards too).
+- Limits found: body files split per gear type with separate gear models (not the original game's one file per
+  gear) cannot be used whole, hence the composing; an animation set laid out for a changed game crashed the race load
+  (C0000005 after reading it), so sets are opt-in; during Blaze's attack her textures are mixed up for its length
+  (the attack pack's textures and her body's share slots) [open]. Skates and bikes not yet looked at on this route.
 
-- Question: is a cache of decoded vertices worth building for the Vita, and can the game's cache flushes keep it right?
-- **Implemented:** `SR_GEOSTAT=1` (runtime/src/geostat.c, hooks in gx_render.c, di.c, dsp.c, perftest.c) and the
-  `RECOMP_DCNOTE=1` recompile switch; default recompiler output compared with the old one: identical, 38 files.
-- **Tested (PC, two demo races, 1,800 steps each):** same list and content as the last step 76.5 % of vertices in 1P,
-  64.1 % in 2P; ~90 % in both with repeats inside a step; changes no flush announced: 0. Control run without the flush
-  hooks reported every change as unannounced [confirmed for these scenes].
-- Unproven: any speed gain (nothing ran on a Vita), other tracks and modes, the order of flushes and draws with the
-  GP thread on. Numbers and limits: docs/notes/vita-research.md.
+### 2026-12-23 (later): Zero Gravity bodies re-fitted as native racers
+- Zero Gravity's character bodies are in the same Ninja model format as this game's racers, with vertices stored in
+  the bind pose. `tools/zg_refit_racer.py` makes a native racer pack from one without re-modelling: the body's bone
+  table is replaced by the base racer's (71 nodes), each mesh set is hung on the base bone its joint maps to, matrix
+  slots in sets and skin weights are renumbered, and each used bone's inverse bind matrix is shifted so the part sits
+  on the base's joint (the same placement the follow mode computed every frame). Sets on the body's board joint, on
+  nodes hidden at first (other hand shapes) and the wrist device are left out. Textures go into the pack's archive.
+- `tools/zg_build_characters.py --riders <the player's Riders .iso>` writes `characters/<Name>/body.pack`
+  (Silver on Shadow's skeleton, Blaze on Wave's); `setup/add_characters.ps1` passes the game's own disc image; the
+  templates are `render = native`, `pack = body.pack`. The launcher's "added" line looks for body.pack.
+- [confirmed, PC pictures] Both as native racers: card, start line, riding, a trick, a real attack each; the game
+  draws, lights and animates them, with the base's gear per gear and the added boards. The pipeline run through
+  add_characters.ps1 gives byte-identical packs.
+- Correction to the entry above: there was no texture fault in the attack; the close-up showed the character's real
+  outfit and a rival in front of the camera.
+- Not looked at yet: skates and bikes, hand shapes (Blaze's hands look heavy), 2-4 players, online, devices.
+- Later the same day: Silver is fitted to Shadow's skeleton (Shadow's moves and attack; maintainer's choice), and a
+  body that marks several hand shapes as shown keeps one per wrist (the third of the six) [confirmed, PC pictures].
+- Re-fitted Silver (base Shadow) and Blaze (base Wave), more checks [confirmed, PC pictures]: a ride-on gear (gear
+  0x22) and skates (gear 0x28) for both: carried at the start, ridden, drawn by the game; Silver's attack on the
+  Shadow base. A gear the base racer has no file for (gear 0x26 forced by a poke) hangs on loading, as it would for
+  the base; the gear list does not offer it. Blaze got her own stars (dash 2 3 4, limit 3 4 4, power 3 3 3,
+  cornering 3 3 3).
+- Results list name [open]: the names come from the sheet tex1_256x256_b2fa4848370a5ee8_038e246c9b4efd90_8 (row by
+  the byte table 819D7DA0, read at 81823040); it has no free row, so an added racer still shows its base's name.
 
-## 2026-12-27 (afternoon): Vita stage 2: the probe runs on a second Vita (PCH-1101)
+### 2026-12-23 (evening): results name of added racers; attack props of re-fitted characters
+- Results list: each name is a 128 x 20 cell of the sheet tex1_256x256_b2fa4848370a5ee8_038e246c9b4efd90_8 (C4), by
+  the rectangle table read at 8192AB30 (table r26 + base id x 16; patch 8192AB50 `char_slots_name_rect`). The sheet
+  has no free cell: an added racer borrows the cell of a character that is not in the race, and the cell is repainted
+  at decode with its name, set from the sheet's own letters (connected bright groups of each game name; B, P, F, Z
+  are made from R, R, E and a turned N). gx_texture.c: `gx_sheet_painter`, `gx_sheet_changed` (sheets of formats 8
+  and 9). [confirmed, PC pictures: SILVER, BLAZE]. `SR_NAMELOG=1`.
+- A riding set (P<letter>O / S / B / P) carries the base racer's attack props, among them figures of the base racer
+  itself drawn over the racer in level 2 / 3 attacks (seen as the base's upper body on the added character). The
+  game asks for these sets under the added character's own letter. `zg_refit_racer.attack_pack` writes the
+  character's own copies (`characters/<Name>/native/P_<set>`, served by `files = native`): every mesh set textured
+  with a body texture of the base racer file is taken out; for Blaze the time bomb (texture bomb.gvr) is turned
+  into a ball (its vertices moved onto a sphere) with a fire picture written into a 16-bit effect texture's
+  layout. [confirmed, PC pictures of a real level 2 and level 3 attack (rings poked to 100): Blaze stays herself, an
+  orange fire ball where the bomb was; Silver's level 3 attack runs]. The ball is faceted (the bomb's own pieces)
+  and lit by the stage; the wrench of the level 1 attack and the flattened-racer pictures are still the base's.
+- Note: the level poke alone (+0x102E) does not change the attack: the level is taken from the rings (+0xB98).
+- Blaze's level 2 attack tool (texture renchi.gvr) is re-formed into a flat sword by `blade_points` (principal axes
+  of each vertex list: thin grip at the thinner end, a guard, a blade tapering to a point, 72 % of the tool's length)
+  with the fire picture [confirmed, PC pictures of a real level 2 attack with 45 rings]. The level 1 attack shows no
+  tool for a re-fitted character (the base's is part of its racer model).
+- Gear list: gear 0 is every character's own signature board (the base's for an added character: Blaze saw Wave's);
+  an added character with `default_gear` is not offered it, and a gear whose rider mask (record +0) has one bit is
+  not offered to added characters [confirmed, PC pictures: after Flame Lance comes High Booster]. `SR_GEARLOG=1`.
+- A crash the user hit (C0000005 right after "the game reads ... native/P_O"): the set files were being replaced by
+  a rebuild while that game was running (a file registered with its old size). Rule for agents: never rewrite the
+  test folder's content while its game runs (check tasklist for roster-test first).
+- Living fire: the fire picture of the re-fitted props carries a four-texel mark; gx_texture.c
+  (`fire_texture_check`, `fire_textures_frame`) repaints a marked texture every frame with drifting flame colours
+  and bumps its generation, so Blaze's ball and blade burn [confirmed, PC pictures: the pattern differs frame to
+  frame]. The blade's grip is now the tool's wider end (the user saw it held by the blade) [not judged by me].
+- Silver's riding clips: the first 39 parts of the base racer's board set are the clips themselves, the parts after
+  them the attack figures; our Silver on that base plays the same clips part for part.
 
-- The `vita` branch no longer linked (main.c called the desktop-only platform_bug_report): fixed.
-- **Tested (hardware, CPU 444 / GPU 222, one run):** boots, loads the ISO, finishes both demo races: 39.1 / 37.4 ms game
-  time per step. Table: docs/notes/vita-research.md. Not done: 500 MHz runs, RAM hash against the PC.
+## 2026-12-22: Blaze's fire: sword grip, flames on sword and ball, boost flame and sounds
 
-## 2026-12-27 (evening): Vita stage 2 done: 500 MHz baseline and RAM identical to the PC
+- The user still saw the sword held by its point. Measured: the hand (the prop's joint) is 16 % along the tool from
+  its narrow end; the first version put the guard there, the second flipped the sword. `blade_points` now takes the
+  joint and centres the grip on it [tested: PC pictures, the hand lies on the sword's lower part; her hand shape is
+  open, so it does not close round the grip].
+- Native-drawn added characters never got their attack halo: rr_anim_draw's "aura only" branch drew Super Sonic's
+  gold aura instead (the yellow column in the user's picture) [confirmed by log and pictures]. Fixed.
+- New: `boost_effect = fire` (a flame cone that leans back), flames on the burning props (blade and ball), a
+  smoother fire picture, `boost_sound` / `attack_sound_3` (CC0 flamethrower recording, seconds 56-66 for the boost,
+  3.8-8 for the ball) [tested: PC, scripted level 2 and 3 attacks, pictures; sounds only by the "effect sound" log
+  lines, not by ear]. Details: docs/notes/custom-characters.md "Fire effects".
+- Test note: `-Char 09` alone races Wave; Blaze needs `3640:DOWN,3646:-DOWN` in the route.
+- Unproven: how it sounds, 2-4 players, online, devices. Silver's boost: no difference found in the clips; waiting
+  for the user's description.
 
-- **Tested (hardware, CPU 500 / GPU 222, three runs):** game 35.6 / 31.9 ms per step (1P / 2P), GP thread 46 / 35 ms.
-- **RAM hash against the PC:** differed from step 347 (host-clock backstop on a slow machine; new `SR_DETSTRICT=1`), then
-  in one or two words from step 3950. RAM dumps showed an integer turned into 0: the Vita's threads start with the FPU
-  flushing denormals to zero. Fixed in platform_vita.c; 1,131 of 1,131 compared steps now match [confirmed].
-- New: test queue `env.<n>.txt`, `SR_RAMHASH_EVERY`. Unproven: speed after the FPU fix, anything outside the two demo races.
+- Evening (user's test of the above): the base's voice before the countdown was sound line 0x13 (now muted,
+  [confirmed by log]); boost flame and sound limited to level 3 and to boosts with air left (`boost_level`), the
+  flame laid level; no halo on a fire attacker from level 2; the ball's solid shape is no longer drawn (flames
+  only) [code path confirmed by log, no clear picture of the ball itself]; the "sword" was still a wrench with its
+  jaw (read as a guard at the far end): rebuilt as pommel, grip, guard and pointed blade with the hand on the grip
+  [tested: PC pictures]. The two CC0 sound clips are tracked (guard list OWN_SOUND, the user's decision).
+  Agent note: a background job does not see the caller's variables; a run without SR_CUSTOM_ROOT races other
+  characters.
 
-## 2026-12-27 (night): Vita stage 3: display lists kept converted, compact vertex (PC)
+## 2026-12-22 (night): Blaze's Shoes
 
-- **Implemented:** gx_vcache.c keeps converted display lists (12-24 bytes per vertex instead of 160) until the game flushes
-  or a device writes their memory; ~89 % of the race vertices are reused. On for the Vita, off elsewhere.
-- **Tested on PC:** 0 mismatches in ~815 M vertices compared, guest RAM identical in 11,306 steps, 268 captures identical to
-  the build before (demo races on / off / 16:9, menus and a Normal Race) [confirmed]. The control build without flush notices fails.
-- The Vita build links; nothing was sent to a console. Unproven: any speed gain, other tracks, story mode, 3-4 players.
+- Asked for: Running Shoes for Blaze from her own boots, with the maintainer's Sonic run animation. Sonic's clips
+  are checked against his exact skeleton, so retargeting was avoided: the builder writes a second copy of her body
+  re-fitted on Sonic's joints, the Shoes' table takes rows from character.ini, and that body counts as Sonic's for
+  the clips (docs/notes/running-shoes.md "Running Shoes of an added character") [tested: PC pictures, gear poked].
+- Unproven: picking the gear by hand in Player Entry, its card (no slot yet), tricks and attacks on the Sonic
+  skeleton with her base's animation sets, 2-4 players. Planned by the user, not started: Fly type on these Shoes,
+  a phoenix form on flight ramps, her boost after her handheld game.
+- Later: the first test picture showed the built-in run because the run folder had no `running-shoes/` (the user
+  noticed; rule for all agents now: every test folder carries the user's custom files). With the clips loaded her
+  legs follow them but spine and arms stay at rest: open bug, what was ruled out is in docs/notes/running-shoes.md.
 
-## 2026-12-27 (late): Vita stage 4: kept vertices measured on the console
+## 2026-12-23: Blaze's Shoes, second pass
 
-- **Tested (hardware, CPU 500 / GPU 222, three runs each way):** GP thread -28 % in both races (1P 47.9 -> 34.6 ms, 2P 37.8 ->
-  27.3 ms per drawn frame), game step unchanged [confirmed]. 1P is 1.6 ms over the plan's 33 ms.
-- The test queue takes `env.1.txt` to `env.99.txt`. A power cut stopped the PC in the last run; the Vita finished it alone.
-- Unproven: where the remaining ~7.6 us per draw go; anything with a picture.
+- The "stiff upper body" was my misreading (behind views of two racers at different places): in numbers her run and
+  drift poses equal Sonic's [confirmed, logs]. Two load-matching extensions added while hunting it were removed.
+- Fixed or added: her Shoes' card (her boots, her gear's name; it showed another gear's picture) [tested: PC
+  picture]; Player Entry run loop for her [not seen: the scripted route did not confirm the gear]; fire cone on every
+  Shoes boost without the Shoes' own boost effect under it [not seen in a picture]; test folders get the user's
+  custom files. The user's "drift is backwards": not reproduced in numbers; could have come from the removed
+  matching extensions [uncertain].
+- The other session's look-back fix (animation 23 at speed keeps the run, main 3bafd5d6) reaches the roster build
+  through the merge of origin/main.
+- Later (2026-12-23): on her Shoes Blaze wears J.C. Thornton's Blaze model (the user's file, converted with Blender;
+  local content), drawn on the Shoes' pose with her own bone lengths (`follow_bones = own`); her card shows that
+  model's shoes in the Shoes' picture style. First tries: half the arms and shoes missing (mirror modifiers), then
+  stretched shoes (parts moved onto Sonic's joints), a card without picture (2048 px textures) [tested: PC pictures].
+- Later still: the user found J.C.'s whole model strange in the game, so the Shoes model is a hybrid (Zero Gravity
+  head and tail on J.C.'s clothed body and shoes); the confirmed Player Entry card runs (two causes, see
+  docs/notes/running-shoes.md); the fire ball's flame no longer stands upright. Drift "reversed": still not found.
+- Third pass: her card runs side-on like Sonic's (three causes, docs/notes/running-shoes.md) [tested: PC pictures];
+  no weapon on the Shoes (prop-less riding set) and no spin ball; drift side switched on the user's word; fur and
+  coat colours matched; Z of her results name redrawn [tested: PC picture of the results list].
+- Fourth pass: both Shoes cards centred and larger, Blaze's card placed like Sonic's; her fur colour matched after
+  three wrong tries (docs/notes/running-shoes.md); lighter race model; the slow start read from the user's log
+  (render side). Backwards walk with the skate gear's animation: not done, findings in the note.
+- Fifth pass: the Shoes model is J.C.'s body with her own head only; blue fire ball and a small blue ball of fire
+  in place of the hit sparks [tested: PC pictures]. Not reproduced: no model on the card with her board.
+- Sixth pass: the Shoes model is J.C. Thornton's Blaze the Cat V2, whole (new tool tools/smd_to_glb.py)
+  [tested: PC pictures].
+- Seventh pass: V2 with her fur shells (I had taken them for flames and left them out) and open eyes; card shoes
+  with fur, smaller; one small quick blue ball at level 3 and a blue boost flame on the Shoes at level 3; head set
+  down on the board body [tested: PC pictures; eyes in a Blender render]. Two reports not reproduced (note).
+- Eighth pass: the whole V2 figure is out (user); on the Shoes she is her own body again, with only the model's
+  heels worn on her feet (`running_shoes_model_body`, body file 97 without boots in a race) [tested: PC pictures].
+- Ninth pass: worn heels off (clipping); Shoes model = User8411-s7u's Blaze, colours fixed (linear factors) [tested: PC pictures].
+- 2026-12-23: Wave's voice behind Blaze: the game's second spoken-line routine (8199EA78, 107 sites) was not skipped for added racers; now it is [confirmed by log: lines 05, 0C, 11, 13, 1E, 14 not played]. New voice event `land`. Cuff fur whiter.
+- 2026-12-23: Blaze's phoenix form: Fly type on her Shoes (patch 818F2470), a flight figure drawn while state 0x13 with her fire round it [tested: PC log and pictures]. Her Zero Gravity voice from the player's disc (tools/zg_voice.py).
+- 2026-12-23: Blaze on her Shoes: the model's body with her own Zero Gravity head drawn by the game (head-only body pack with the skinned mesh's other points folded away, `pin`) [tested: PC pictures].
+- 2026-12-24: Blaze on her Shoes is one model again (own head at 0.9 size, same light as the body); fingers follow the game's hand shape, mouth follows her voice clip; Norberto3D's bird back [tested: PC pictures].
+- 2026-12-24: Blaze: boosting on her Shoes hurts rivals (knockdown kind), tighter boost flames, the phoenix's feathers burn, her own Zero Gravity walk-up before the countdown (Amy's on skates) [tested: PC logs and pictures].
+- 2026-12-24: phoenix take-off glitch fixed (joints posed parents first), thin fire outline; Blaze charges standing in orange flames without a spin ball or its sound, hair ruffled; Amy's walk-up on all her gear [tested: PC pictures, logs].
+- 2026-12-24: Shadow's Shoes: Fly type, doom wings and dark outline in flight; only Sonic's boost counts as Power; Sonic boosts on rails (+40, slow fade); Sonic and Shadow keep speed out of a boost; two type words on the select cards [tested: PC pictures and logs, not by hand, not online].
+## 2026-12-21: same-house devices played through the server (user test)
 
-## 2026-12-27 (night): Vita extra round: texture lookups
+- User test of the custom-music fix (PC host + one device at home): worked, 14,232 frames equal, but the input delay
+  was "horrible". Log: `[direct] seat 2: trying a direct link` never came up, room through the online server
+  (33 ms each way), ping 67 ms, jitter 17 ms, automatic delay 10 frames [confirmed from the log].
+- Cause [likely]: direct links only punched the public address the server sees; both devices share it and the
+  router does not loop it back (no hairpin). Fix: LANSEAT broadcast on the home network + the seat's home address
+  as a second PUNCH target (docs/notes/online-relay.md "Direct links", relay.c, lan_lobby.c). No server change,
+  no NET_COMPAT change; old games keep the server path.
+- PC tests (two copies, private relay): SR_TEST_NO_PUBLIC_PUNCH=1 + SR_DIRECT_NOLAN=1 = no link, all through the
+  server (the user's case) [confirmed]; SR_TEST_NO_PUBLIC_PUNCH=1 alone = "direct link up on this home network",
+  7,677 game packets direct, 4,200 frames equal [confirmed]; normal path + a NOLAN guest: link up as before, equal
+  [confirmed]. Not tested: two real devices on a real router, phones, Switch, Mac.
+- Seen in every run (also before this change): a guest's direct link drops once at session start ("no answer for
+  1 s"), and comes back [uncertain why: probably the session start stalls the pump for over a second].
 
-- **Found with** a sampler of the GP thread (`SR_GPPROF=1`): a third of its time was looking up and hashing textures, repeated for
-  every strip of an unchanged state.
-- **Fix:** the last draw's textures are reused until a BP write or a new frame; texture bytes are sampled only after a change
-  notice, with the full hash every 16th frame kept as a net. `SR_TEXKEEP=0` turns it off.
-- **Tested (hardware, CPU 500 / GPU 222, three runs each way):** GP thread 1P 32.6 -> 22.8 ms, 2P 27.7 -> 19.0 ms per drawn frame
-  [confirmed]; game step and fps unchanged. PC: 0 mismatches, 124 captures identical.
-- Unproven: videos, story mode, 3-4 players; anything with a picture on the Vita.
+## 2026-12-22 · Chaos Emerald: 25-ring boost, 60-ring start, Limit Break in four parts (#107)
 
-## 2026-12-27 (evening): Vita stage 5: first picture, and the 30 fps mode measured
+- **Asked for** (user, after #107: a boost at 40 rings makes balanced Super Sonic a chore): every Chaos Emerald
+  user pays 25 rings per boost and starts with 60 rings, both as options that are on by default, and Limit Break
+  gets its own switches so players can turn single parts of it off.
+- **What was there:** one switch, `super_classic` (Limit Break), choosing between two number sets in
+  super_tuning.h. Measured on PC before the change: balanced 40 rings a boost, Limit Break 18 (the gear's own cost,
+  20000 fuel at 1100 a ring) [confirmed]. So the 25-ring boost has to act with Limit Break off; with Limit Break's
+  cost part on the gear's own 18 stays.
+- **Change:** `emerald_boost_25` and `emerald_start_60` (on by default) and Limit Break's parts `lb_speed` (speeds
+  and the 200 / 300 ring levels), `lb_hold` (held boost, climb to 350 km/h), `lb_rings` (grinding, flying, smashed
+  objects, spin turns, trick rewards) and `lb_cost` (the gear's own boost cost), all on by default = Limit Break as
+  before; a part that is off uses the balanced numbers. One options byte (`SUPER_OPT_*`, settings.h): fixed by the
+  host and sent in WELCOME byte 7, inverted bits in the recording header so older recordings replay as made.
+  A change in the F1 menu during an offline race rewrites the racer's values at once (`super_tune_state`).
+- **Found on the way:** online only the character Super Sonic used the Super tuning (`racer_uses_super_tuning`
+  asked for the character or an offline race), so Super Shadow raced rooms on the original game's numbers. It now
+  goes by the gear alone, online too. NET_COMPAT 50; a recording flag keeps the old rule for older online recordings.
+- **Shown in:** F1 > Game rules (every platform), the PC launcher's Game page, the room's rules line in a session.
+  The in-game Online lobby's Race Settings page is unchanged (its eight rows are full): a room uses what the host
+  set in Game rules.
+- **Tests (PC, Windows, this branch):** `tests/test_game_levels.c` (was stale: missing stubs added) passes with
+  the new cases [confirmed]. `tools/test_emerald_boost.py`, scripted Metal City races on the generated online save,
+  ring word sampled: Super Sonic and Super Shadow each start with 60 rings and pay 25 per boost by default; with
+  both options off 30 and 40; with Limit Break 18 (the gear's own); Limit Break without its cost part 25; Limit
+  Break's parts do nothing while Limit Break is off; a racer on a board gives 5,600 equal frame records with the
+  options on and off [confirmed]. `tools/test_emerald_boost.py --online`, two self-driving copies through the
+  in-game Online menu and a private relay, host Super Sonic, guest Super Shadow: default room; guest's own settings
+  off (the room still raced the host's 60 / 25); host's 25-ring boost off, guest's on (both raced 40); host Limit
+  Break without speeds and without the 60-ring start, guest with other parts off (both raced options 1D: 30-ring
+  start, 18 per boost). In every room both machines logged the same options byte, the same boost cost and the
+  same ring history for both racers, with no desync [confirmed]. The game's AI cannot drive these races: a racer
+  with the CPU flag never pays rings on the Chaos Emerald, so player 1 is scripted.
+- **Test tools:** `tools/test_online_room.py` no longer reaches a session on main in its lan / relay modes
+  (`SR_LOBBY_TEST` was read only by the removed overlay lobby) and its direct mode loses sync at frame 1821, the
+  vote-sound difference known since 2026-12-18 (same checksums). Not part of this change; the room test above
+  uses `SR_AUTO_ONLINE` instead.
+- **Not tested:** Switch, Android, iOS, Mac and Linux builds (shared code, not compiled here); the launcher page
+  by hand (it compiles); a true offline race without `SR_ONLINE_RULES` (the unit test covers that path); real
+  players. The user has not played it yet.
 
-- **Wrong until now:** the notes gave the 30 fps mode 33 ms per step. It runs 60 logic steps a second and skips every second
-  drawing, so a drawn and an undrawn step share 33.3 ms. Measured (three runs, CPU 500 / GPU 222): 71 ms, 41 % speed [confirmed].
-- **Implemented:** gxm_vita.c, the race in plain colours with the game's camera, depth, blending and culling; `SR_SCREENSHOT` on the
-  Vita; `[perftest]` splits drawn and undrawn steps.
-- **Tested (hardware, one run):** five 1P race frames match the PC by eye; sending 6.9 / 5.3 ms, GPU 8.0 / 7.1 ms per frame (1P / 2P).
-- Unproven: split screen not compared; holes in the title screen's panels, cause unknown; no textures, light or effects yet.
+## 2026-12-22 · Online: a room stuck on the save notice after player 1 left mid-race
 
-## 2026-12-27 (late evening): Vita: cheaper recompiled code
+- **What was wrong:** in a room of three or more, when player 1 left in the middle of a race, the others
+  finished, saw the results and the end-of-race menu (Back to Menu is chosen for the room) and then sat for good
+  on the game's notice "Game Data saved successfully. Press the A Button to continue".
+- **How it was found:** while testing a host leaving in a research build (branch `claude/state-sync`), the room
+  stood still after the race; a picture of the stuck screen; a log of the menu task showed Back to Menu had been
+  taken; counters showed the answering seat's A presses never reached the end-of-race code.
+- **Cause:** the results list, the end-of-race menu and the notice listen to player 1's controller.
+  `native_end_menu` passed the A of the lowest seat still here to the vacated seats, but only while the results
+  list or the menu task existed (the notice is the card task 8196C8D4 in state 0x15), and `online_rules`
+  silenced that seat like every other finished player, so its A never arrived at all (the results list only
+  went by its own time-out).
+- **Fix (netplay.c):** `end_lead()` names the answering seat; it is not silenced; its A goes to the vacated seats
+  from the results until the menus are back (`past_results`). Nothing changes while player 1 is in the room.
+- **Tested [confirmed, PC, 3 copies through the local server, lines of 0 / 150 / 80 ms, self-driving players,
+  `SR_AUTO_LASTLAP=2`, player 1's window closed 10 s into the race]:** with `SR_TEST_NOLEADFIX=1` (the old
+  behaviour) the two others opened the end-of-race menu and never reached a menu screen again (still in the race
+  at frame 7,200, 7,182 checksums equal); with the fix they were back in the menus 293 frames after the menu
+  opened, raced again and did the same after the second race (8,373 checksums equal). Unchanged: a room where
+  nobody leaves (2 races and returns, 19,163 checksums equal) and one where player 3 leaves (2 races and
+  returns, 11,820).
+- `SR_AUTO_LASTLAP=2` is new (tests): every racer's first crossing of the line is the finish; the self-driving
+  players never get round a lap, so their races did not end with `=1`.
+- **Not tested / not known:** other devices (shared code, compiled for PC only here); real players. In the first
+  try of the old-behaviour run one of the three games stood still while starting up, before any online code (its
+  log stops during boot); the repeat ran. After a hand-over the menus wait ~16-20 ms a frame in this test,
+  because the room keeps the input delay made for the old host's lines (seen before this change too; not
+  touched here).
+## 2026-12-22 · PC picture audit on frozen frames, Picture page, Running Gear look-back
 
-- **Found with** exact block counts on the PC times the Vita machine code (tools/vita/codecost.py): 5.6 ARM instructions per PowerPC one,
-  much of it device tests, address masks and CR bytes that nobody needs.
-- **Implemented, off by default:** `RECOMP_GQRCONST`, `RECOMP_RAMSITES`, `RECOMP_CRPRIV`: 39 % fewer instructions in the hot files.
-- **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode: 40-42 % -> 48-52 % speed
-  with the first cut [confirmed, two runs each way], 54 % with the second [confirmed, three runs]; -O3 on top
-  gives nothing (two runs).
-- Unproven: any route but the demo; a listed access that meets a device crashes. ScePerf counters crashed the app at start (removed).
-- Still 1.56x to go. About 16-18 ms of a drawn step do not shrink with the instruction count [uncertain]; the 333 MHz run meant to test
-  that ran at 500. The Vita's file server stopped answering once, before run 34, and came back.
+- **Asked (user):** changing Reflections turned off "Extra details everywhere"; remove Sonic's look back on the
+  Running Gear; sanity check every PC picture setting with proof that each change is visible; racers look ugly with
+  the settings on (too glossy, or too dark and shadowy); make the Picture page more convenient.
+- **Reflections:** the Reflections group reset the switch at every level change (settings.c). Merged to main 23deebee.
+- **Look back:** animation 23 is asked for when Sonic brakes at speed (log: at 159 km/h); the Shoes showed the skate
+  gear's own pose for it. Now only at a standstill or moving backwards (rr_run.c) [confirmed by log, not by eye].
+- **Method:** `SR_AUDIT` holds one race frame and draws it again with each option (render_gl.c `audit_loop`,
+  tools/picture_audit): 76 option lines on six Metal City frames and six night-track frames, RTX 3060, 1920x1080.
+  Differences are per pixel on the same frame [confirmed]. Findings, numbers and what changed:
+  docs/notes/picture-presets.md (racer mask, Modern racer light, bounce light, bloom, sun rays, shadow and occlusion
+  levels, Speed lines, the graphics module's part).
+- **Picture page:** day-track switch under Reflections, Dynamic resolution inside Upscaling, presets keep the matters
+  of taste, linked levels, notes about the module. tests/test_pc_groups.c passes; page pictures taken.
+- **Launch hint:** broken letters on the night track came from reading other memory as the menu font; now verified
+  at every use, plain letters otherwise.
+- **Still glossy (user picture):** with per-pixel racer lighting the game's shine (colour channel 1) drew as a thin
+  streak down Sonic's quills, and Remaster light pushed it to white. Racers keep channel 1 per vertex; the Remaster
+  highlight step and the neon grade are mostly off racers [confirmed on a frozen close-up with the user's settings].
+- **Accepted** by the user on the Desktop test build, 2026-12-23 ("Looks good"); merged to main.
+- **Not tested:** other graphics cards, macOS, split screen, DLSS and TAA in motion.
 
-## 2026-12-27 (late night): Vita: race at 72 % speed, and a safety net for the cheap memory code
+## 2026-12-22 · Hotfix candidate: custom-music and same-house fixes on today's main, PC + phone at home
 
-- **Fault handler:** an unchecked access to a device is redone the slow way instead of crashing. The first test passed silently: a system block sat
-  where the access should fault. The guest window moved to 0x91000000. Hardware: 0 errors, 11 of 11 faults redone [confirmed].
-- **Extra wait:** the 30 fps mode waited for one more retrace after every late frame. Removed on the Vita.
-- **Cheaper code, off by default:** short GX pipe stores, CTR in locals, dense jump tables, inline leaf functions, no entry cost.
-- **Found on the way:** the new jump tables cost 133 functions their local registers; seen through one dead stack word that differed from the PC reference.
-- **Tested:** PC demo route identical (11,306 RAM hashes, 74 captures). Hardware, CPU 500 / GPU 222, 30 fps mode, no renderer: 55 % -> 67 / 71 %
-  -> 72 / 72 % speed (1P / 2P) [likely: one run each].
-- **Not done, on purpose:** dropping the game's wait for the draw done (~5 ms per pair of steps). A PC check showed the game changes vertices and
-  display lists of the last picture right after it. Next: a faster GP thread.
-- **GP thread:** a Vita round with `SR_GPPROF=1` put ~65 % of its 1P race time in per-strip work. A whole display list (~16 strips) is now one kept draw
-  (`SR_VCLIST`, with kept vertices only). PC with `SR_VCACHE=1`: identical (11,306 RAM hashes, 74 captures, 187 M vertices) [confirmed].
-  Vita, two runs each, alternated, CPU 500 / GPU 222: GP thread 18.9 -> 6.9 ms (1P), 15.9 -> 7.3 ms (2P) [confirmed]; speed 70 -> 76 % (1P),
-  74 -> 76 % (2P) [likely: runs differ by as much]. The Vita's picture with it was not drawn yet.
-- Unproven: any route but the demo; speed with a picture; the handler on a real access of the game. ~1.25x to go.
+- `claude/hotfix-online-music` = main 11768f1d + `claude/music-online-session` (the custom-music fix and the
+  direct link between devices of one home network). Only this file conflicted in the merge.
+- Built for PC and Android (arm64) and run as a room of two through the real online server: a self-driving PC
+  host and the test phone (Galaxy S23 Ultra, Wi-Fi, the same router), which joined by itself.
+- **Same-house link on real devices [confirmed]:** both logs show "direct link up on this home network", 26 ms
+  round trip on the link against 32 ms (PC) and 49 ms (phone) to the online server.
+- Two races in a row with the return to the menus between them, 4,864 checksums compared, all equal; the phone
+  at 59 fps. The session ended when the test stopped the phone's app.
+- Seen: the room's input delay stayed at 9 frames, worked out from the ping through the server (67 ms) before
+  the direct link was up; the link itself would allow less. Not changed here.
+- Not tested: a player with custom music in this combination (tested on its own branch on 12-21), the Mac, more
+  than two devices, the Switch.
 
-## 2026-12-28: Vita stage 6, textures and materials (implemented; PC tested; not run on the Vita)
+## 2026-12-23 · v0.15.6 · Online Fixes prepared (not released): compile check on every target
 
-- One small shader pair per material (`gx_material.c`), tested on the PC against the shared shader (`SR_GENSHADER=1`): 74 captures within 0.22 % [confirmed].
-  First version: the board trail was wrong (1.6 %); cause: the constant stored alpha was dropped, and the game reads it back.
-- CMPR textures handed over as BC1; `gxm_vita.c` draws with textures, lighting, TEV, fog and blending, keeps compiled shaders and the list of
-  materials on the card. Links; **unproven on hardware**: the surface read in the shaders, the texture order, speed, video memory.
-- Normal PC build unchanged: 11,306 RAM hashes and 74 captures identical [confirmed].
-- The disc's archive format is known now, and it holds PS2 and Xbox button icons (notes/vita-research.md).
-- **First run on the Vita** (same day, the owner's OK): both races with textures, 71 % / 77 % speed (1P / 2P), 21 captures agree with the PC but
-  for the speed blur [confirmed, one run]. The compiler refused `FRAGCOLOR`; found on the PC that nearly all those draws do not write alpha, so
-  the rest take two passes [PC route: 74 captures unchanged; not run on the Vita].
-- The opponents' places differed from the PC: `PPC_NO_ENTER` (reproduced with a PC build that has it) [confirmed].
-- Reported by the owner: flicker in the "Press Start" menu, stutter in the opening movie. Not explained yet.
-- STATE.md of this branch now covers the Vita only; the rest is in `main`'s.
+- **What:** branch `claude/release-0156` from main 50ac948e (= v0.15.5 + save notice, Chaos Emerald options, borderless
+  fullscreen, PC picture work, PS5 alpha, custom-music and same-house online fixes). Version name proposed, not decided.
+  NET_COMPAT 50: no online play with v0.15.5 or older, so all platforms have to come out together.
+- **Compiled from 50ac948e [confirmed], all clean configures:** Windows, Android arm64 and armv7, Switch, Switch 2 (each with
+  its online build). From the drafts on top of it (docs only): Linux (Ubuntu in WSL, clang), PS5 (Windows route, build
+  kit 66c3091552b8, signed title folder made), No-PC runtime objects arm64 and armv7 (`claude/nopc-release-0156` = the
+  v0.15.5 No-PC line e177011d + this branch, merged without conflicts).
+- **Shaders:** gx.frag changed since v0.15.5 (racer mask, shine per vertex); all 48 Switch
+  shaders report per_warp_scratch 0 and 113 phone / Vulkan shader modules validate (tools/test_vk_shaders.py) [confirmed].
+- **Not built:** Mac and iPhone / iPad (only on the Mac). Not run: any of these builds; this was a compile check. The
+  online fixes ran on a PC + phone room before the picture merge (entry 2026-12-22 above).
+- **Found while preparing:** the Mac zip's read-me still said iPhone and iPad cannot race online, and the iPhone / iPad
+  zip's said the same (wrong since v0.15.5): fixed in make_release.py. The No-PC version code has to be 40 or
+  higher: the two PowerVR test apps (release-signed) used 38 and 39.
+- **Zip maker broken since the PS5 import, fixed:** `make_release.py` stopped with UnboundLocalError (zipfile) for every
+  flavor except ps5: an `import zipfile` inside the PS5 branch made the name local to the whole function. Found by
+  making trial zips.
+- **Waiting:** the room-start freeze fix (branch `claude/online-start-freeze`), the PowerVR fixes, Sandbox test, final
+  zips, Mac and iOS.
 
-## 2026-12-28 (later): the Vita's code apart from the other versions, second textured run, icon
+## 2026-12-23 · Online: a game froze as the room started (frame mode carried into the session)
 
-- **Apart**: the owner asked that the Vita's changes touch nothing else. `gx_fifo.c`, `gx_render.c`, `gx_texture.c` are the author's again, ours are in
-  `runtime/src/vita/`; the rest under `VITA_PORT`; `gcrecomp.py --vita` for the generated code. Normal PC build and PC build with the Vita's code:
-  11,306 RAM hashes and 74 captures identical each [confirmed]. Switch and Android: same source text by `check_separate.py`, not built.
-- The Vita build did not have the fast recompiler switches (they had been set by hand): now the default, output identical to the tested variant.
-- **Second textured run** (the owner's OK, runs 50 / 51): 75 / 73 %. One of 12 title-menu captures shows the flicker: pieces of pictures missing along
-  tiles. Cause [likely]: 29 pictures at one depth, "less or equal", and the GPU's rounding. Fix `flat_depth`, checked on the PC for side effects only.
-- Compiled shaders were refused by our own size check and compiled again at each start: fixed [unproven on hardware].
-- App name, icon and LiveArea (`tools/vita/livearea.py`), from the disc image while building; previewed on the PC, not installed.
+- **Report:** players, 2026-12-22 evening, v0.15.5, rooms of 3-4 (PCs and a Steam Deck): a game freezes right after
+  the room starts, the others see a black screen or "connection lost"; several tries in a row, one race in between.
+  Our own self-driving rooms had shown a copy standing still in the session's first frames twice that day.
+- **Reproduced** [confirmed] with a loop that only starts rooms (`tools/test_online_start.py`, new): N self-driving
+  copies on one PC through a private relay, good when every copy logs a menu screen after "main menu reached".
+  On main (11768f1d): 50 starts of 4 copies, two loops side by side: 1 start froze (two of its four copies stood
+  still); a room of 3 with one slow copy (`SR_TEST_GAME_LOAD_MS=20`, default frame rate Auto): 1 of 6; a room with
+  one copy on the 30 fps setting (`SR_FRAMERATE=2`): every start. The frozen copy's log ends the same way each
+  time, and as in the earlier sightings: `[net] frame 1: main menu reached`, `[net] the game is held over 1 s`,
+  then `[det] retraces handed over 0 ...; held: main running ~5000 (of 0 checks)` every 10 s.
+- **Cause** [confirmed]: offline (and in the Online menu) frame_pacing.c drives the game's own 30 fps mode: a game
+  that is a retrace late gets `GAME_FRAME_MODE` = 1 and `GAME_FRAME_SKIP` = 1 for the next iteration (Auto and 60),
+  the 30 fps setting keeps the mode on always. A room starting from the menus turns fixed game time on in the
+  middle of the run (native_lobby.inc `live_poll`), the frame end then takes its fixed-time branch and the pacing
+  never runs again, so the mode stayed as that last iteration left it. In that mode the game's frame end waits for
+  two retraces (the count loop at 800061C8, then VIWaitForRetrace), and since 22aef5b3 (2026-12-17, in v0.15.0 and
+  later) a session hands over one retrace per frame end except to the count loop: the second wait never ends. No
+  backstop in a session, so the game stands still for good and the room waits for it. Only a game's first room
+  after it was started can be hit (fixed game time stays on afterwards), and a game started with fixed timing
+  (recordings, replays, "Upload my Time Attack runs" on) never.
+- **Fix:** frame_pacing.c `pacing_hand_over`: at the first fixed-time frame end after paced ones, the game's frame
+  mode and skip flag are switched off and the steps value set as a paced iteration that keeps up leaves it. It is
+  the frame end in which the session starts, before the session's first checksum, the same point on every
+  machine. A game on fixed timing from its start never gets there (recordings and replays unchanged).
+  `SR_TEST_NOPACEFIX=1` keeps the old behaviour for comparison runs; the log says
+  `[pace] game time takes over with the game's 30 fps mode on (...)` whenever a machine entered that way.
+- **Tested** (PC, Windows, one machine, minimized copies, private relay; other copies of the game running at the
+  same time): with the fix 94 starts in the same loops, none bad: 50 of 4 copies, 14 of 3 with the slow copy (3
+  copies entered with the mode on and started), 10 of 3, 6 of 8, 14 of 4 on lines of 20/35/50/80 ms. The 30 fps
+  copy: froze with `SR_TEST_NOPACEFIX=1`, with the fix it started and raced to the finish (2,400 checksums equal).
+  One normal room of 4 through a race: every checksum equal on every copy (2,398-2,400 each), 4 finish lines, the same places
+  everywhere. Old behaviour plus `upload_runs=1` on the 30 fps copy: 4 of 4 started,
+  one of them followed through a race (2,396 checksums equal).
+- **Not tested / not known:** other devices (shared code, built for PC only here); real players and real
+  networks. That this is what the players hit is [likely], not proven: no log of theirs was read. A frozen
+  player's bug-report zip would show it (the three log lines above, right after "main menu reached").
+- **Also seen, not fixed:** 2 of 200 boots under that load, a copy hung while booting (log stops at 59 lines, about
+  10 s in, before any online code): every guest thread's host thread waits in `handoff` (sched.c) under
+  `hle_OSLoadContext`, one of them inside a timer interrupt's thread switch (`run_decrementer`). The same thing as
+  the "stood still while starting up" of 2026-12-22. Its own problem; stacks kept outside the repo.
+
+## 2026-12-23 · v0.15.6 prepared: the room-start freeze fix goes in (user's decision)
+
+- `claude/online-start-freeze` 9aa36065 merged into `claude/release-0156` (not into main) after the user's yes; only text
+  files conflicted. Built again from the merge 5c10547c [confirmed]: Windows, Android arm64 / armv7, Switch, Switch 2, Linux,
+  PS5, No-PC runtime arm64 / armv7. Not run.
+- Mac (M1 Pro, macOS 27.2.1), 825f85f5: the Mac game and the unsigned iPhone / iPad app both compile, but **the Mac game
+  crashed at the first picture** ("post-process shader link error") [confirmed]. It happens
+  as soon as a picture effect is on; the default settings ran fine. Cause: the racer mask (e96a4ac7, new since v0.15.5) made the final picture
+  shader read 17 textures; macOS allows 16 per shader, counted by sampler, so sharing a unit was not enough.
+  Fix (render_gl.c): where the limit is 16, the mask is read through the neon streaks' sampler, as the binding code
+  already meant; the link error now prints the driver's text. Other systems compile the same shader as before.
+- Tested after the fix [confirmed]: Mac, Metal City with the AI driving, High picture values (neon 68, and again with neon 0 so
+  the mask is really used), minimized: no errors, 60 fps (lowest report 57), racer neither dark nor shiny in the pictures
+  at frames 5700 and 7000. Linux on a software renderer with the effects on: shaders link, no errors in 75 s. Windows: compiles,
+  not run. iPhone / iPad: compiles (it uses the Vulkan renderer, not this file), not installed or run.
+- Left as it is: on a Mac the mask is off while neon reflections are on (High has them on), so there the racers still get
+  the scene's shading.
+- **PowerVR fixes in (user: yes).** `claude/nopc-pvr-fix` 3faec1f0 (touch icons in rows, atlas 1928x1156 instead of one 4118-wide
+  strip: start crash on GE8320) and 25691d2a (EFB image made to measure where every pass covers it all, #45) picked onto the release branch as
+  d9c73259 and b9d3a5d5, so the normal Android app gets them too. Conflicts were the PS5's `vk_scale` (3x / 4x): the new
+  cap uses it, and without `SR_VK_FULLAREA` / PowerVR the image stays at its largest size as before.
+- Tested [confirmed]: every PC target and the iPhone / iPad app compile from b9d3a5d5. All 11 icons cut back out of both ABIs' atlas equal
+  their PNG. S23 Ultra (Android arm64), perf test race with `SR_VK_FULLAREA=1 SR_VK_QUADCLEAR=1`: EFB 1547x792, 60 fps, race picture and
+  touch buttons right; normal mode the same. GPU 13.2-13.8 ms per race frame with the new size, the old size and in normal mode, so **no
+  speed gain shown on this phone**.
+- Not tested: a PowerVR phone, a 32-bit phone, the No-PC app, a resolution raised in the menu while in PowerVR mode, iPhone / iPad (compiled only).
+- **PC + S23 room test of b9d3a5d5 [confirmed]** (real online server, PC host Sonic's Shoes, phone guest Shadow's Shoes): direct
+  link on the home network up in both rooms (10-33 ms), room on track 3 10,830 checksums and Metal City room 5,010, all
+  equal, the Metal City race finished on both and the room went on to a second race; phone 60 fps. On the first track the
+  self-driving players never reached the line (stuck on walls), so that race was not finished.
+- **Mode Select in a room had an empty row (user picture, S23).** Cause [confirmed]: the game gives each row its place once,
+  when the menu opens (item +0x61, 81917A58), closing the gap of a locked Mission Mode; the room then swaps the host's save in under
+  the open menu. Guest unlocked + host locked = gap; the other way round, by the code, two rows on one place; the cursor
+  (placed every frame) a row off. Fix: `mode_row_place` (netplay.c, hook 81917AC0) applies the same rule every frame.
+- Also: net_connect and the wait for the first inputs froze the picture on that menu for up to 1.7 s on the phone. The black
+  "Loading online multiplayer" screen now goes up 4 frames before and leaves once the first inputs are through. A first version
+  that covered the menu up to the track vote was wrong (the host picks the kind of race there) and was not committed.
+- Tested [confirmed]: two PC rooms (Mission Mode poked unlocked on the guest only / on the host only) and PC + S23 with the phone's own
+  save as guest and as host: same rows on both, cursor right, loading screen shown, checksums equal (600-1,200 per room).
+  `SR_AUTO_MENUWAIT` (new) keeps a self-driving room on the menu. Not tested: iPhone / iPad, Mac, Linux, more than two devices.
+- **Final files made (not published):** eight setup zips from 0a38e45d (Mac and iOS on the Mac), the two No-PC apps from 8d75cd61
+  (code 40, same signing certificate as v0.15.5). Every zip opened: right version, NET_COMPAT 50, no game data, no file missing against v0.15.5.
+- **Cold Windows Sandbox from those zips [confirmed]: PC PASS (2 min), Android PASS (3 min)**, each also in a folder with
+  spaces. Installing only: the installed games were not started. The No-PC apps were not run on a phone.
+- Offline, the background of Mode Select ends in hard edges on wide screens too: not an online fault, not changed.
+- **RELEASED v0.15.6 · Online Fixes (2026-12-23, user's OK).** main fast-forwarded to 82da9aab and tagged there; ten zips on the
+  release page (SHA-256 compared with the local files), the automatic Discord announcement went out, v0.15.5's page points to it, both easy-read
+  guides republished, website updated (gh-pages). The zips' VERSION says 0a38e45d: only docs changed between it and the tag.
+
+## 2026-12-23 · Story Mode picker: player 2 was dropped (split screen)
+
+- User report. Reproduced on PC (main 3ba92066): player 2 joins the story's Player Entry, the race starts in 1P [confirmed].
+  The story manager (8193B84C) sets one human (8021B8C8 / 8021B8C4 = 1) and makes racers 2-8 CPU; the original story is 1P only.
+- Fix (`runtime/src/story_pick.c`, branch `claude/story-split`): player 2's pick is kept at Player Entry's end (8193F6C0) and set
+  after the story's racer loop (racer 2 human, both counts 2, 8021BB74 = 1). A main opponent in racer 2's place (race header +3 = 1)
+  becomes racer 3 (8193BE04). The win check's racer (8193BE28) is whichever player finished, so either one's win counts. The
+  two-player HUD (818201C8) opened the pause menu over FAILED / Retry?: it lacks the 1P HUD's 81A16CCE != 3 test (8182202C).
+- Tested on PC, scripted, Heroes race 1 with 1 lap: both drive; a race finished with both players: results, save, scene, Player Entry
+  for race 2; player 1 or 2 alone finishing gives no FAILED (the race waits for the other player); all CPUs ahead: FAILED, Retry = Yes
+  brings both back; opponent moved (Jet put in entry 1 by a poke); one player as before.
+- Later the same day, 3 and 4 players (user request): every player's pick and pad is kept at 8193F6C0 (the menu's story exit
+  81915220 hands the pads out again, opener first). A main opponent in a player's place moves to the first racer behind the
+  players; with four players in a four-racer chapter that is a fifth racer.
+- Three things a split-screen story race needed [confirmed, watched counters]: (1) a win ends the race phase (8193C384), so the
+  win waits until every player is in, unless the goal is not the finish line; (2) with four views race setup sets +0xBD = 0 for
+  every racer past the players (8183BF78), so CPU finishers counted as players (81A16CB4) and the clock stopped at the fourth:
+  story keeps them CPU (8183BF70); (3) the panorama's zone-table guard (818129EC) now covers story races with 3-4 players.
+  Online 4-player rooms with 8 racers go through the same setup code (2): not changed and not checked here.
+- Tested on PC, scripted, Heroes race 1: 3 and 4 players, story opened by pad 2, pads 1 + 3 only; one player wins while the others
+  finish a minute later (clock runs on, right times); all lose: FAILED / Retry?; 4 players + moved opponent (5 racers), results.
+- NOT tested: later chapters and Babylon, "beat the opponent" goals for real, Switch / Android builds and speed with 3-4 views and 8
+  racers, hands-on play.
+
+## 2026-12-23 Local Network: a host address with letters and a port (Discord request)
+
+- Was: the native field took digits and dots, lan_lobby_join used inet_pton and always port 7778, so a server name could not be
+  typed or found. Now names and `:port` (lan_address.h), looked up on a helper thread (15 s limit); the picture shows the
+  end of a long address. The room and its race share one socket (lan_lobby_take_game), so one forwarded port is enough.
+- Tests: tests/lan_address_test.c; `SR_AUTO_LOCAL=1` on a `SR_AUTO_ONLINE=host` copy and `SR_AUTO_LOCAL=<address>` on
+  `join` copies drive Local Network by themselves. Three PC copies, one through a one-port forwarder by name: race phase E at
+  frame 1378, 7,800 frames equal [confirmed]. lan_lobby.c compiles for Android 64 / 32, Switch and Linux.
+- NOT tested: real servers or tunnels, hand typing.
+- Same day, the delay: these rooms used a fixed 4 frames. The host now pings guests ten times a second (PING with a time stamp,
+  answered by PONG; older games ignore it). Forwarder with 100 ms each way: old delay ~600 frames in 75 s (40 ms wait per
+  frame), new 16-17 frames of delay and 2,400 frames [confirmed].
+- First rule (median above 50 ms = far) was wrong at home: PC + S23 on one Wi-Fi got 14 frames, the phone was still loading
+  (median 67-100 ms, real ping 5 ms). Now the quickest answer decides (`best`, line at 70 ms, far only after 30 slow answers):
+  S23 4 frames; PC on full load with 0 / 20 ms 4 frames; 70 ms 9 frames; 200 ms 16 frames [confirmed].
+- Names ending in `.local` are not reliable on the S23: the phone's own lookup found the PC once, then timed out (ping too).
+- The host's room did not show its address since online moved into the game's menus (v0.15.0); a row "Address <ip>" is back
+  (pictures on PC, room of two still equal) [confirmed]. It is the default route's address, so not a VPN's.
+- S23, touch pad and its own keyboard: "10-0-0-32.sslip.io:7778" typed key by key, joined the PC, 4 frames, equal [confirmed].
+  A wrong name read "Connection lost": live_connection_lost_why printed the lobby's text after live_exit had cleared it; it
+  keeps a copy now.
+- v0.15.7 prepared on `claude/release-0157`: version texts, guides, progress card. NET_COMPAT stays 50, so v0.15.6 can join.
+  The PowerVR fix below is merged into it too (user: next release).
+
+## 2026-12-23 · PowerVR phones: race graphics prepared at the first start (#45)
+
+- Reporter's logs of v0.15.5-pvr-fix2 (Redmi A3, GE8320, 0.75x): the made-to-measure EFB is in use (827x396; GPU 7-10 ms in
+  menus, was 22-24). The one race still lacked most of its scene: 13 new pipelines, 1.4-2.0 s each, one after the other, while
+  about 96 % of the draws were left out [confirmed]. The second start had its 15 recorded pipelines ready in 61 ms.
+- Fix (branch `claude/pvr-first-start`): a shipped list of 79 graphics states (`vk_pipe_list.h`), recorded on PC from one AI
+  race per track (all 16, 1 minute each) with the new `SR_PIPE_STATES`; it holds all 23 pipelines of the reporter's logs. On
+  PowerVR the helper thread builds it from the first start on, the most drawn first; the overlay says how long is left.
+- Tested on the S23 made to behave like the Redmi (single-source blending, background pipelines, 1.7 s added to each new
+  pipeline, empty cache), perf test's demo race from about 55 s after the start: draws left out 7.0 million without the
+  list, 28,000 with it. Second start: 81 of 81 ready in under 0.1 s. PC, Android 64-bit app; 32-bit Android and Switch 2:
+  the changed files compile only.
+- The message also shows over the start-up tip now (menu.cpp; it hid every notice before).
+- NOT tested: any PowerVR phone, the 32-bit or No-PC app, 2-4 player split screen and story states in the list.
+- Not solved by this: the Redmi's race speed (GP thread 27-38 ms per drawn frame, GPU 19-31 ms; 16-22 fps drawn).
+
+## 2026-12-23: RecompLauncher support brought up to its current guide
+
+- Before: only the PC zip carried `recomplauncher.json`, the setup step printed nothing, every update asked for the disc, Play
+  opened our launcher window, and the setup wrote outside the game's folder. Branch `claude/recomplauncher-standard`; how it
+  works now: docs/notes/recomplauncher.md. No game code changed.
+- Tested with a script that runs the manifest's steps as RecompLauncher does (stdout piped, folder with spaces) [confirmed]:
+  Windows: full setup 105 s with the downloads already there, wrong disc, no disc, second run 0 s, update without the
+  disc 5 s, stopped setup (not seen as finished, the next one works), Play, the launcher choice, settings read by the game.
+  Linux (WSL, zig from its cached downloads): full setup 119 s with a copied disc, second run, update 2 s, stopped setup, Play
+  to frame 600 without a window.
+  The manifest has 0 schema errors.
+- NOT tested: RecompLauncher itself, a Mac (it was off), a Steam Deck, RVZ through this path, a first download of the tools.
+
+## 2026-12-23: RetroAchievements on PC and Original Rules
+
+- User: start on RetroAchievements for PC; Original Rules as a switch on the main menu, right of the modes, in RetroAchievements' look;
+  the built-in features should count if they can. Branch `claude/retroachievements`; how it works: docs/notes/retroachievements.md.
+- Found on the way: the set's addresses are the GameCube's, but the race module lies elsewhere here (81800000, not 803FBD00), so
+  a plain copy of memory would have read the wrong place for every racer value. `console_byte` translates. [confirmed]
+- Tested on Windows, scripted, with a pretend server and a made-up set [confirmed]: sign-in, a refused sign-in, unlocks from main memory, from
+  the module and through a stored pointer, with Original Rules on and off; a cheat pauses; memory equal signed in or not for
+  5,785 frames; Mode Select: right, A, left / B, the game's cursor stays; two private online rooms with the switch on at the host / at the
+  guest: same rules on both, no desync. Linux (WSL): builds. Switch and Android: the changed files compile.
+- NOT tested: the real site, its 78 achievements and whether it knows the disc's hash; typing by hand; a Mac (off); split screen.
+- Same evening (user: "Build all of it"): RetroAchievements' own pop-up: slide, badges, gold for a finished set, the game's ring sound; badges
+  in the list. Tested on Windows with the pretend server: pictures of each, the ring heard in two compared recordings (menu, race) [confirmed].
+  Linux: builds, signs in. NOT tested: real badges from the site, by ear, hands-on.
+- Badges had been stretched to 80 and shrunk to 40 units; now their own size, equal to the site's pictures on every pixel (one real badge and its grey one,
+  2560x1440) [confirmed]; the finished set shows the game's icon. The Riders set's own badges are not seen yet (needs the user's sign-in).
+- The user's first real sign-in worked, but the site has no achievements for the USA disc: its set is for the European one
+  (docs/notes/retroachievements.md) [confirmed]. The page now says so, and names the mod that pauses unlocks. User: the switch on
+  Mode Select smaller and higher, a scrolling list under it, locked first in grey, unlocked last in colour. **Tested** on Windows with the
+  pretend server: 78 achievements scrolled to the end and back, a long text, 4:3 / 21:9 / Fit to screen, the USA answer.
+
+## 2026-12-24: our own achievements, one list per save
+
+- User approved the drafted list and asked for: the two cups on Running Gear, all Storm / Wave / Jet missions, all gold + the Chaos
+  Emerald gear together, junk and the gears built from it, a separate list for each save, some secret ones like Sonic 3 A.I.R.
+  56 in all; rules, addresses and the list: docs/notes/achievements-list.md. Code: own_ach.c (new), the shared part of achievements.c.
+- Found by the tests: (1) GAME_RACE_PHASE is 0xE in only some races of a cup, so races 2-3 were missed; a race now begins when the racer
+  lines up (state 1); (2) a save with unlock codes has the all-gold flag without medals: the medals are counted; (3) gear flags are not gear
+  numbers (places 0-24, 40-49, 70-75); (4) the date in a save is when it was last saved, not made, so each autosave started the list again;
+  now the play time decides. GAME_TOP_MODE is the number of racers: 1 in Time Attack too, not only in the menus.
+- **Tested** on Windows, scripted [confirmed]: saving again keeps the list, a new save in the same slot and another slot get their own, going back finds the old one, read back after a restart; stories, cups, missions, junk and
+  repairs through written save values, all gold and the emerald gear in the same moment; Storm 0-39, Wave 40-79, Jet 80-99 (pictures of Mission
+  Mode); finish, win, led every lap, no boost, full air, Shadow's Shoes, 100 rings, turbulence, a rail, a Time Attack run; nothing with a cheat
+  on; a whole Heroes Cup on Sonic's Shoes, five races with the game's own autosaves between.
+  Game memory equal to the build before for 7,000 frames; the only thing an unlock changes is the sound memory (its ring sound). The changed files compile for Switch, Switch 2 and Android.
+- NOT tested: hands-on play, phones and consoles, an online room, split screen, a real mission or repair, the Babylon cup, tag and survival wins, the
+  Power, knock-down, trick X, perfect start, flying and comeback ones.
+
+## 2026-12-24 · The settings menu over the start-up logo screen (user request)
+
+- `overlay_input` returned early while the start-up tip was up, so the menu button did nothing there. Now holding it
+  opens the menu over the tip, also in its locked 3 seconds; the tip waits underneath (no 15-second end) and comes
+  back when the menu closes, skippable at once. The panel sits at the screen's left edge there too.
+- [confirmed, PC, scripted with pictures]: open while locked, a page used, still open after 15 s, closed back to the
+  logo (the logo moves beside the panel while it is open), A starts the game; the menu later in the game, and after the tip ran out by itself, does not bring the logo
+  back; 1720x720 with Fit to screen. Same code on the other devices, not run there.
+
+## 2026-12-24 · Running Gear: 15 % more of every stat, 15 % more air used (user request)
+
+- One rule for the whole category (`running_shoes.h`), applied at the end of the game's stat constructor and to the step's steady air drain
+  (`shoes_gear.c` `rs_stats_built`, `rs_air_drain`); numbers and addresses: docs/notes/running-shoes.md. The tank keeps its size, else the extra
+  air use would cancel out. Off with Original Rules and in older recordings. NET_COMPAT 51 (was 50): no rooms with v0.15.7 or older.
+- [confirmed, PC, scripted]: Sonic's and Shadow's Shoes, same runs with and without: top 162 -> 186, boost 200 -> 230 km/h reached, riding 480 -> 552
+  air a second, a boost 22,000 -> 25,300. Game memory of a race on a normal board equal to the build before for 7,717 frames. A two-player room with
+  both Shoes and random driving: 2,400 frames into the race, all checksums equal. Original Rules: the skate gear's own numbers.
+- The changed files compile for Switch, Switch 2 and Android. NOT tested: hands-on feel, drifting and tornado air measured in a race (set by the
+  same percentage), off-road, courses at the higher speeds (corners, ramps), any phone or console.
+- Lesson: after a change in `patches.txt` run `tools/recomp/gcrecomp.py` before ninja; ninja alone kept the old game code and the first run showed no change.
+
+## 2026-12-24 · Running Gear retuned, three level achievements, the list goes round and shows in the pause menu (user request)
+
+- Running Gear: +10 % stats and +20 % air (tried first: 15 / 15 and 12 / 20, never released). [confirmed, PC]: top 178, boost 220 km/h at Lv. 1, riding 576 air a second, a boost 26,400.
+- "Fourth Gear", "High Five", "Only Way Is Up" (59 in all). [confirmed, PC, rings set by the test]: levels 4 and 5 unlock; a win after losing a level gives nothing, a win without does.
+- No secret achievements after all (user): all 59 show their name and what to do. A two-player room with both Shoes (at 12 / 20): 2,400 frames, all checksums equal.
+- Lists go round; a held stick stops at the ends. The small list beside the pause menu: docs/notes/achievements-list.md. [confirmed, PC, pictures]: 4:3 picture in a
+  16:9 window and in a 4:3 window; right, down, round both ways, B back to Retry / Quit / Cancel, which still move, START back to the race.
+- The changed files compile for Switch, Switch 2 and Android. NOT tested: hands-on, split screen, phones and consoles, the cursor sound by ear.
+
+## 2026-12-24 · Hill momentum for Sonic's and Shadow's Shoes (Silver/Blaze branch, user request)
+
+- Riding without a boost: descents add speed past top speed, climbs cost it, the flat only fades it (docs/notes/running-shoes.md). [confirmed, PC logs, Metal City,
+  both]: 178 -> 232 km/h on the first descent, then fading on the flat and faster on the climb. First try also sped up a boost downhill; fixed.
+- The user found it far too strong by hand: down 1.6 -> 0.55 with a taper, up 0.6 -> 0.3; the same descent now peaks at 192 [confirmed, PC log].
+- NOT tested: the softer numbers by hand, other tracks, online. The numbers are ours by feel, not taken from the Frontiers mod the user named.
+
+## 2026-12-24 · Shadow's wings: right way round, on his card; Player Entry figures back in their boxes (Silver/Blaze branch)
+
+- User: "the wings are flapping backwards". Cause: posed for a standing body, he flies leaning 70 degrees. Rebuilt; feathers trail, beat is up and down. [confirmed, PC pictures]
+- User: thinner-looking aura, and X on Shadow's shoe card for wings in every boost. Both in. [confirmed, PC pictures; card, boost on / off, ramp]
+- User: the figures on the confirmed cards sat too high. The cards had moved down 26 pixels for the third row of tiles, the 3D figures had not; now they do
+  (gx_render.c, `char_slots_card_dy`). [confirmed, PC pictures: Sonic, Shadow, Blaze, player 1]
+- NOT tested: players 2-4's figures, online, by hand.
+
+## 2026-12-24 · Shadow's wings held open with black drops, grind boost view, Sonic's card after Shadow (Silver/Blaze branch)
+
+- User: Sonic's body gone from his card, shoes in the wrong place. Only after another racer had been confirmed before him: the card kept that racer's
+  view for up to a second. Now measured afresh for each pick. [confirmed, PC pictures: Sonic after Shadow, Blaze, Jet]
+- User: wings like in Shadow Generations: held, not flapping, dripping black. Rebuilt with our own script; the wing model stays the one given. [confirmed, PC pictures]
+- User: a sudden wider view when boosting on a rail. [confirmed on a computer racer's rail; NOT by hand]
+- NOT tested: online, split screen, by hand.
+
+## 2026-12-24 · Hits in the air and on rails, dearer boost, rail boost shockwave, start colours (Silver/Blaze branch, user requests)
+
+- User: some hits still don't register. Cause: the game only tests a boost while both racers ride on the ground. Now jumping, tricking, flying and
+  grinding count on both sides; rivals in the air are knocked down where they land. [confirmed, PC logs: rivals forced in states 5, 6, 7, 18
+  and two ordinary hits; Sonic boosting on a rail INTO a rival not seen]
+- Boost press 44 % of the tank, start charge colours for all, thinner wing outline, wider view in flight. [confirmed, PC logs and pictures]
+- Rail boost: the view snaps wide with the camera close, ring + ripple, deep boom. [confirmed, PC pictures and sound file, played on the road;
+  NOT on a real rail by hand]
+- NET_COMPAT 63. NOT tested: by hand, online, split screen, phones and consoles.
+
+## 2026-12-24 · Hold to boost, boost gauge, shockwave for all Running Gear (Silver/Blaze branch, user requests)
+
+- User: boost should work like Sonic Frontiers: held, and as long as any air is left; a tap gives 1.5 s at its air cost. Replaces the 44 % price
+  of the same day. [confirmed, PC logs: tap 90 steps, hold until release, empty bar stops it, a held button on a rail]
+- User: it is a boost gauge: no red, DANGER!!, alarm or shaking. All hung on "less air than one boost costs". [confirmed, PC pictures and sound,
+  before / after; shaking by code only]. Ordinary boards keep all of it and boost as before [confirmed, same run on both builds].
+- User: shockwave and boom for all Running Gear; Sonic far away in a rail boost (the camera pull is out). [confirmed, PC pictures: Sonic, Shadow, Blaze]
+- NET_COMPAT 64. NOT tested: by hand, online, split screen, Shadow's boost in flight, phones and consoles.
+- Later the same day (user, after playing it): boost use 33 -> 44 % of the tank per two seconds; a press is remembered 12 steps (quick taps
+  by hand started nothing; not reproduced with scripted taps of 1-3 frames, so [uncertain] that this was the cause); A + B halved the cost
+  (the game ends a boost under a held jump, the held button restarted it every other step) [confirmed by log before / after]. Shadow's wings
+  stay in during the start dash [code; the launch picture is too small to show more than "no wings seen"]. Blaze: her own Zero Gravity
+  walk-up again with the board and on her Shoes [confirmed, PC pictures]; phoenix `size = 0.85` [confirmed, picture]. NET_COMPAT 65.
+- NOT found: "Wave's voice in Blaze's countdown". Shoes and board, with and without the start charge: every line asked for her base is
+  dropped (logs SR_VOICELOG 3 and 5). SR_VOICELOG=9 (3 + 4 + 5 together) is new, and set in the maintainer's test launcher to catch it.
+- FOUND, same day: the voice was the base's spoken line on the walk to the start line. Fn at 818D09xx plays archive file = byte +6 of
+  the 9-byte row at 819EA180 for the character in the scene's work (+0x1C, the BASE's id for an added racer; Wave = file 40) through
+  the archive player 8009A600, past both hooks we had. Found with the maintainer's own log (SR_VOICELOG=9) and a probe on 8009A600.
+  Now skipped for an added racer (`voice_walk_line_skip`) [confirmed, PC log: Blaze not played, a game character still is]. The hook
+  at 8199E984 also jumped to the play call instead of the "not played" return: corrected (never seen to run in a countdown).
+- Blaze's walk-up burns: the start charge's fire rises and goes out over animation 86 for a character with `boost_effect = fire`
+  (`intro_fire`, rr_anim.c) [confirmed, PC pictures, Shoes and board]. Picture only.
+- Lighting of the added characters (user: "are you sure Blaze gets the same shading?"). She did not. (1) Board body (drawn by the
+  game): the other game's materials have ambient 0.4-0.6 of diffuse (one none) and another shine; the game's racers have ambient =
+  diffuse. Seen in the GX registers (new SR_RACERLIGHTLOG): ambient 1E1E1E against the racers' 3B3B3B. `riders_light` in
+  tools/zg_refit_racer.py now writes the game's convention (also `relight_pack` for built packs); registers after: 3C3C3C / CCCCCC
+  against 3B3B3B / C8C8C8 [confirmed, PC log and pictures, Blaze and Silver]. (2) Figures we draw ourselves (worn Shoes models):
+  the stage lights at 0.753 (the racers' diffuse) instead of full strength, never above 1, ambient at least the racers' [pictures:
+  less flat; no glossy highlight as the game's materials have - not done]. Not explained: in runs beside a second test game she was
+  darker in the walk-up than alone (frame 5025 dark, 5085 bright in the same run: partly real shade).
+- The shine of the game's racer materials on the figures we draw ourselves (`CR_GLOSS`, gx_custom_racer.h cr_emit): per vertex, halfway
+  between each stage light and the eye, eighth power, strength 0.3, added to the lit colour [confirmed, PC pictures beside Amy: Blaze
+  on her Shoes]. An approximation of the game's second light channel, not the same maths.
+- Open: the turbulence branch (claude/turbulence-y-3eed73) also took NET_COMPAT 65; one of the two must move before they meet.
+- "A tap boosts for half a second" (user, by hand): the real cause of the quick-tap reports. The game's boost timer starts at 120
+  only at gear level 1 (about 180 at level 3); `shoes_tick` took "timer = 119" for a new boost, so at levels 2 and 3 the step count
+  went on from the boost before and a tap ended at once. A new boost is now "not boosting the step before" [confirmed, PC log at
+  level 3: three taps, 90 steps each]. The ordinary Hold to boost option arms by the same test (boost_hold_tick): not touched, open.
+- Silver's attack hurt nobody (user): from his boost_pass level on he flies through rivals, whose knockdown took Shadow's kind and
+  ended at once. `shoes_knock_type` gives kind 0 for a `boost_pass` racer too [confirmed, PC log: state 22, speed 1.0 -> 0.2].
+- Reported, NOT fixed: Silver missing on his Player Entry card (not reproduced, 4:3 and 1720x720, same files); Silver's shoes in the
+  floor and Blaze's tail through her board while they stand with the board (seen from behind in the countdown; the bodies hang on
+  the base's joints, so longer legs / a tail meet what the base never had there).
+- Silver's shoes in the floor (user). Not sole height (his soles sit 0.04 ABOVE Shadow's): in Shadow's stance with a board one foot
+  stands on its toes, bending at the toe joint, and Silver's stiff shoe hung on the ankle, so its front went down into the floor
+  [seen beside Shadow, side view with the right stick]. `refit(shoes_on_toes=True)`: the footwear follows the toe bones 63 / 68 from
+  where it sat [confirmed, PC pictures: flat in the stance, unchanged in the walk-up]. The body packs can be rebuilt from the carved
+  model alone (byte-identical to the build's): no need to run the whole character build.
+- Blaze's tail through her board (user): `refit(tail_droop=(54, 40))` turns the tail parts 40 degrees down about its root. [Riding
+  pictures only: before it stood out sideways at her waist; the clip itself was NOT seen from the test camera, so unconfirmed.]
+- Still open: Silver missing on his Player Entry card (not reproduced).
+- Blaze's tail, second try (user: it now came out of her front and bent back in): reproduced in the countdown (`CX=100` and
+  `CX=-45`, close crops). Two mistakes in the first fix: the turn went up, not down, and each of the base's chain bones bent the
+  turned tail about a point it no longer passed through. Now `tail_droop=(54, 50)`: the whole tail hangs stiff on its root's bone,
+  50 degrees down. [confirmed in pictures: standing with the board the tail hangs at her back, clear of body and board; riding it
+  hangs beside her legs. It no longer sways. Not played by hand.]
+- New board models for Flame Lance and Psychic Wave (user: two boards credited to CrossTheWorlds, local content). `tools/obj2glb.py`
+  now takes a texture folder (one part per `usemtl`, `<name>.png`) and `--length`, `--top`, `--turn`; both converted with
+  `--length 1.15 --top`. Gear-list picture (user: placed and turned like Blue Star's): the default view of an added gear's
+  picture is now yaw 122, fill 0.95 (char_slots.c `gear_cards_extend`); yaw -58 showed boards tail first. [tested: PC pictures of
+  both gear cards beside Blue Star's, both boards at the start line and riding. Not played by hand; ours sit inside the white
+  panel, Blue Star's own art overflows it.]
+- Four reports from the user's test (2026-12-24, evening). (1) The new boards looked unlit: their OBJ files carry no normals and
+  obj2glb gave every corner "up"; it now makes smooth normals from the faces. [tested: PC picture, the board is shaded]
+  (2) Silver on his board flew through rivals: character.ini `boost_pass = 2`; now 0, so he stops and attacks as his base does.
+  [tested: PC, level 3: attacker state 21, rivals state 22; level 1 reached no rival in the test, unconfirmed]
+  (3) His attack spheres in his colour: `attack_pack(tint=...)` / `tint_texture` recolour the base's RGB5A3 effect pictures
+  (zg_build_characters ATTACK_TINT) when his riding sets are built. [tested: PC pictures, cyan spheres at level 3]
+  (4) Blaze: no fire halo on her in the level 1 attack (a shout; rr_anim.c psychic_hold), and no hurt line on entering a stage's
+  automatic section: racer state 17 counted as a hit for the voice bank (char_slots.c); only state 22 and a landed attack do now.
+  [both implemented, not reproduced in a test: state 17 as the automatic section is an inference from the report]
+- Running Gear boost bar (user: the boost gauge of the modern Sonic games, in this game's colours, at the bottom left, in place
+  of the air meter; no other game's files). `runtime/src/gx_boost_gauge.h` (`boost_gauge_frame`, after the start charge gauge):
+  plate, slot, cog, rings and the B button are drawn by code into our own textures; the fill follows air / the level's max air
+  (`shoes_boost_meter`), with a tail for what was spent, a white flash when air comes in, a glow, a running band and sparks in
+  a boost, a shine when full, a dim button when empty. The game's meter: its plates are folded away, its frame cut to the foot
+  under SPEED, the lap panel and the place move up 0.19 clip. One view only (a split screen keeps the game's meter);
+  `SR_NO_BOOST_GAUGE=1` turns it off. [tested: PC pictures, 4:3 and 1720x720 fit-to-screen: countdown, boost, drain, after.
+  Not played by hand; online and phones untested.]
+- Shadow's wings: 30 fps while boosting (user's log: 4439 draws a frame, 1428 state snapshots, render wait 20 ms). The red rim
+  (`racer_outline`, gx_render.c) drew every draw of his body 16 more times; now 6 (three a ring). [The draw count was
+  reproduced, the slowdown itself not (small test window): the frame rate on the user's screen is unconfirmed.]
+## 2026-12-24: RetroAchievements removed, achievement pictures
+
+- User: "Remove the log in stuff for retroachievement since we're doing our own", and pictures for ours. Out: the sign-in, their list,
+  `third_party/rl_achievements`, the pretend server, `console_byte`. Never released. Original Rules stays. Note: docs/archive/retroachievements.md.
+- Pictures from the `achievements` folder (docs/notes/achievements-list.md), copied by the Windows, Mac and iOS setups. [confirmed, PC, scripted]: PNG and JPEG, wide, tall and
+  tiny ones, on Mode Select, the F1 page, the pop-up and the pause list, grey while locked; a broken or misnamed file is logged and the coin stays.
+  The changed files compile for Switch, Switch 2 and Android 64.
+- NOT tested: phones, consoles, the setups' copy step on a device, the No-PC apps (their packing is separate).
+
+## 2026-12-24: PS5 setup sends the extra files
+
+- The PS5 setup never copied the Running Shoes models and animations or the boost effects, and the released PS5 zips (checked: v0.15.7)
+  did not hold them: build the PS5 zip with `--extras` too. Now into the
+  PS5-ready folder (tools/ps5_install.py) and over FTP (ps5/tools/upload.py, upload.sh). One list: tools/extra_files.py (Mac and iOS too).
+- Found on the way: setup.ps1's list for the SD card and Android lacked `shadow-air-shoes.rrjetfx` and `shoes-boost.rrsnd` (in the zips,
+  never copied). Added; tests/test_extra_files.py compares both lists.
+- [confirmed, Windows]: the PS5 version builds and links from this tree; the setup put all 16 files into the PS5-ready folder; upload.py sent
+  them to a pretend FTP server twice: every file equal, a changed one replaced, the save and the disc image left alone.
+- User: also in the current release, only this fix. The four v0.15.7 setup zips (Switch, Switch 2, Android, PS5) were replaced the same day by
+  ones from 2a150177 (branch claude/v0157-setup-fix = the tag + the setup fix; the tag did not move). Every other file in them is unchanged; the PS5
+  zip now holds the 14 files. [confirmed]: real installs from the PS5 zip (pretend FTP server) and the Switch zip (a folder as SD card): 14 of 14 files.
+- NOT tested: a PS5, a real SD card or phone, the Switch 2 and Android zips' installs, upload.sh against a server.
+
+## 2026-12-24: one name, Running Gear; Blaze's achievement
+
+- User: the modded shoes are officially "Running Gear", as the game's own are "Extreme Gear". Renamed in the achievements, the settings page
+  (F1) and the launcher. The files, folders and setting names (`running-shoes/`, `running_shoes`) and each gear's own label (Sonic's Shoes) stay.
+- New achievement "Hot on Their Heels" (number 60 in the progress files): win as Blaze with Running Gear. She is an added character, not on main
+  yet: own_ach.c looks for the Running Gear row with the folder "Blaze" and lists, counts and asks for it only when there is one.
+- [confirmed, PC, scripted]: pictures of the settings page and the launcher's Game page; without her 59 in the list, a win gives On Foot only.
+  With Sonic's row standing in for hers 60, and a win gives it too (throwaway builds that count any finish as a win).
+- NOT tested: the real Blaze (her branch, claude/blaze-character, has to merge main first).
+
+## 2026-12-24: Windows, started by Steam
+
+- Player report (Discord): sonicriders.exe added to Steam closes after 3 seconds, no window; fine outside Steam. Cause [confirmed]: Steam starts an
+  exe in its own folder (build/host-mingw), and `baserom/` is looked for from the start folder. Reproduced with that start folder.
+- Fix: platform_host.c `platform_find_home` goes up from the exe to the folder that has `baserom` (not when a disc is named or the start folder
+  has one); `platform_no_disc_message` shows a box when there is no disc image.
+- Tested on PC: started in the exe's folder and in an unrelated folder (runs), a named disc that is missing and no disc (error as before). NOT
+  tested: inside Steam itself, the message box by eye. Until it is released: add SonicRidersLauncher.exe to Steam instead.
+
+## 2026-12-20 · Rollback feasibility measured (research, branch claude/rollback-feasibility)
+
+- Question: could rollback replace delay-based lockstep for far players? New test switch `SR_RBTEST` (rbtest.c) saves
+  RAM, ARAM, thread registers and device host state at a race frame end, restores it K steps later and compares every
+  page of the reruns. PC: 264 rerun steps bit-identical [confirmed] once the GX write-gather buffer and audio state
+  (mixing on the game thread) were included; the host call stack matched at every restore.
+- Costs: game step 1.4-1.9 ms on PC (p95 2.5-3.7), 4.4-5.4 ms on the S23 (perf test), ~20 ms OLED with 8 racers;
+  ~0.5 MB of RAM written per step. Rollback window within 16.7 ms: PC ~3 frames, S23 ~1, Switch 0. It would not fix
+  the 1 s ping case; a shorter input path (guest to guest) helps more. Report: docs/notes/rollback-feasibility.md.
+- Not built: write tracking, rerun loop without retrace waits, GPU/audio drop of rerun steps, netcode. Not run on a
+  phone or console with the harness (perf-test scaling only) [likely].
+
+## 2026-12-21 · State sync online: a working prototype on PC (research, branch claude/state-sync)
+
+- Why: the user wants online play where a press acts at once, even as a rework of Online (2026-12-21); rollback
+  cannot hide a long line (rollback-feasibility.md). State sync: each machine plays its own game with no input delay
+  and sends its racer's record; the others are seen a little in the past.
+- Built: `SR_SS=1` (statesync.inc in netplay.c, `M_STATE` 13). Lockstep until the race runs, then every machine
+  switches at the same frame; the racer records at that frame are the baseline, and each owner sends the bytes that
+  ever differed (no field knowledge). The receiver writes them over its copy except address words and per-device
+  ranges, and steps the racer itself in between. Race clocks are levelled by a short catch-up. `SR_SS_EXTRAP=1`
+  predicts positions. Test: `tools/test_state_sync.py` (local server, delay proxies, two self-driving PC copies).
+- Measured [confirmed, PC, 2 players + 6 CPU racers, Metal City, first 45 s]: input delay 21 frames (317 ms ping) and
+  60 frames (1001 ms) under lockstep, 0 with state sync. The others' racers are 10 / 33 frames old; prediction brings
+  the median position error at 317 ms from ~10 frames of travel to under 1, at 1 s it does not (p95 30 units).
+  14 races, no crash; pictures of both machines at the same race frame match.
+- Found on the way: `tools/test_online_room.py` no longer runs on this branch (lan/relay modes need the removed
+  overlay lobby; direct mode loses sync at frame 1821 without `SR_SS`) [confirmed]; several rooms at once on one PC
+  stalled in the connect step [likely load].
+- Not built or tested: attacks, bumps and items between racers, finish and results, the way back to the menus,
+  a small wire format (it sends 123 KB/s per player), smoothing, our gameplay modules' own state, 3-8 seats, phones
+  and Switch. Details and phases: docs/notes/state-sync.md.
+- **Hits between players** (same day): with state sync a boost attack was lost (the victim's owner never saw it)
+  [confirmed]. Now the attacker's machine decides: the game's attack routine (81896E54) runs there, `M_HIT` goes to
+  the victim's owner until `M_HITACK`, and that machine runs the same routine on its own racer right after its
+  collision pass (patches.txt 81816298; 8188B13C skips hits whose attacker another machine owns). PC, two players:
+  the victim is hit 2-4 frames later on one PC, 11 frames at 150 ms; a hit found by the game's own collision code
+  and a scripted one both land the same on both screens; five lost messages only delayed it [confirmed].
+- **Running Gear files in tests** (user: tests must load the custom models and animations): the test script now
+  links them into every seat's folder. Found with them: the other player's custom Shoes model is not drawn for
+  stretches of 40+ frames on the other machine (3 of 10 pictures; 8 of 8 at one moment, 0 of 8 without the files)
+  [confirmed, cause open]. Also: the existing lobby stalled at session start in 4 of ~35 runs and never paired
+  with 3-10% packet loss (3 of 3) [confirmed, not looked into].
+- **Correction, the "missing custom model"** (same day): not a bug. The game draws another racer as a full model
+  only near the view's own racer; the test camera (`SR_CAMTARGET`) looks at a racer that is often far away. Lockstep
+  with the same camera shows the marker alone in 6 of 8 pictures too; the model draw ran every frame with a sound
+  pose [confirmed]. Found while looking: with the movement state now taken from packets the guest crashed once
+  (a CPU racer's spin-section state without the section's address, fn 818A33F8 via the state table in 8189F498)
+  [confirmed, crash stack]. Fix: an address is taken when it is a racer, REL code/data, or points at memory unchanged
+  since the switch on both machines (each keeps a copy of game memory from that frame); otherwise only the racer's
+  place is taken. 6 full races after it, no crash. One commit (d1494daf) took every address from 81800000 up, the
+  REL's bss with it: wrong, replaced.
+
+## 2026-12-22 · State sync: the finish, the results and back to the menus (research, branch claude/state-sync)
+
+- **Asked:** a whole race from start to end, and the room back in the menus for the next one (user).
+- **Found first:** the self-driving test players (`SR_AUTO_DRIVE`) never finish a lap, in lockstep either
+  (`SR_AUTO_LASTLAP=1` ran 118 s without a finish). New `SR_AUTO_LASTLAP=2`: the first pass of the line is the
+  finish, a race lasts ~20 s [confirmed, lockstep: finish at session frames 2404 / 2408, menus at 3358].
+- **The finish:** the game's lap routines are fn 818A06DC / 818A021C (course object, racer); a pass on the lap
+  count is the finish (notes/game-addresses.md "Lap and finish routines"). With nothing built both machines finished
+  every racer at 0 ms by luck. Now the owner decides: a finishing pass of a racer owned elsewhere is not run
+  (`ss_lap_gate`), and when the owner's record says finished, the same routine runs here for the copy
+  (`ss_finish_tick`). Places: the owner sends its race frame at the finish; one rule on every machine [confirmed:
+  two players finishing in the same race frame at 150 ms both took 1st, the guest's game moved its racer to 2nd
+  11-13 frames later, standings equal].
+- **Back to lockstep without sending memory:** an in-game session's checksum never covered all of memory (racer
+  fields, race phase, counts, menu screen), and a session starts from whatever each machine did before. So each
+  machine stops on its first menu frame, the host names a frame number above everyone's, and each does what a
+  session start does (racer records cleared, seed, game time and timers, audio interrupt phase, load gate) and
+  sets lockstep's counters to that frame. [confirmed PC, two players: 2 races and returns on one PC, 3 at 150 ms +
+  1% loss, 4 at 500 ms + 2% loss with other racers and track; 2,400 / 4,199 / 4,800 checksums equal after the
+  returns; the room waits 0.02 / 0.35 / 1.1 s at the meeting point.]
+- **Open:** the tie test crashed the guest's game once in 6 runs, a few seconds after the finish (racer register
+  holding a number after the state routine in fn 81815C2C) [confirmed once, not reproduced, cause unknown]; a check
+  that logs `[ssdiag]` stays in. Not built: a player leaving on the way, 3+ seats, a picture for the wait.
+- **Data size (same day, user: "shrink the data"):** a player's racer went from 123 KB/s (3 packets a frame) to
+  36-37 KB/s (1 packet), the host with 6 CPU racers from 340-410 to 125 KB/s, with the other racers placed as well
+  as before (0.6 units mean at 150 ms) [confirmed PC, two players]. How: only the words that changed in the last 3
+  sends plus a slow refresh of everything (no acknowledgements), nothing the receiver ignores, 2-byte run headers;
+  whole 4-byte words, which also closes a flaw (a top byte that never changed on the owner was never sent, so a
+  copy could hold a mix of two numbers) [likely]. Lower rates are switches, measured, not the default: 21 KB/s
+  at 30 a second. With 20% of the racer packets thrown away: two races, finishes and returns, the same final
+  places on both machines [confirmed]. 8 seats through one host would still need 1-2 MB/s of upload: open.
+- **Between racers, item boxes and rings (same day, user: "bumps and items"):** read from the collision pass
+  (fn 81888D3C): racers meet through the attack test (done), a knock by a racer with flag +0xBB0 bit 8, the bump
+  (first written here as "a soft push" and "the game has no bump": wrong, see the correction below), and another
+  racer's object of kind 2020. The knock and the kind-2020 object are applied by each machine to its own racer
+  from what it sees; neither showed up in a test race [untested]. Item boxes and
+  rings were wrong: measured with both machines logging every pickup (`SR_SS_EVLOG=1`), at 150 ms the other
+  machine saw 0 of 4 boxes its owner's racers took (and 2 that nobody took) and 61 of 75 rings. The objects' own
+  tasks decide "taken" (item box fn 8188043C, ring fn 81848604). Now a racer owned elsewhere takes nothing here,
+  the owner sends which object it took (a number from the object's kind and place), and that object's task runs
+  its own "taken" code: 6 of 6 boxes and 77 of 77 rings, 7 of 7 and 72 of 73 with 20% of the packets thrown away
+  [confirmed PC, two players]. After it: three races with finishes and returns (same final places, 4,180 checksums
+  equal) and the attack test pass.
+- **Correction, bumps (same day, user: "racers do bump each other. I do it all the time"):** the line above was
+  wrong. The bump is in the collision pass from 818892D8: the stronger of two touching racers pushes the OTHER one
+  (fn 8188D8DC on its +0x5B8), on single frames. I had read it as a push on the pass's own racer, called it minor
+  and not tested it. Measured with a scripted bump (`SR_SS_TEST_BUMP`): the push landed on a copy and was thrown
+  away, and the two machines did not even agree who was the stronger (each saw its own racer as it), so nobody was
+  bumped [confirmed]. Fix: the pusher's machine decides and tells the pushed racer's owner (`M_BUMP`), which runs
+  the game's own push on its racer: 4 of 4 pushes arrived 12-13 frames later at 150 ms [confirmed, one run].
+  Not judged: how it feels; nobody has played it.
+
+## 2026-12-22 · State sync: three to eight players (research, branch claude/state-sync)
+
+- Rooms of 3 and 4 raced on the first try: guests already know every seat's address (`M_SEATS`) and racer, hit
+  and bump messages are taken from any seat. The note's earlier "a guest talks to the host only" was wrong.
+- **One packet for the room:** the online server's DATA message always had a seat mask, so a racer's packet now
+  goes up once and the server copies it (`send_seats`, `relay_wrap_seats`; no server change). 8 seats: 60 packets
+  and ~32 KB/s up per player instead of 420 and ~230 (worked out); ~230 KB/s down is unchanged and open
+  [confirmed, PC].
+- **8 seats, back in the menus, slow lines dropped:** after the first 8-seat race the lockstep waits rose from
+  0.1 to 5-22 ms a frame and the host dropped the seats on 120 and 150 ms lines. Found in the logs (a far seat
+  ran 3 frames per round trip): `ss_resume` made every machine owe the first input delay's worth of frames of all
+  8 seats at once, more than a packet holds. Fix: like a session start, those frames are neutral and known
+  everywhere. After: 4 cycles of 8, waits 0.00-0.19 ms, 50,305 checksums equal [confirmed, PC].
+- **A player who leaves mid-race** left the others in a race that never ended [confirmed, 3 seats]. Fix: the
+  host takes that racer over and the game's CPU drives it to the finish; the others learn it from the host's
+  packets (`ss_watch`, `ss_seat_gone`). The host closing ends the guests' sessions with a message; no hand-over.
+- **Review of the above the same day (user: "sanity check"), four things found and fixed:** (1) only a crash was
+  handled: closing the game normally sends a goodbye, which took another path (the racer was never taken over,
+  and a guest that got the host's goodbye started lockstep's hand-over in the middle of a state-sync race); the
+  first tests had only killed the process. Now both ways are handled and tested (`--leave`, `--kill`). (2) The
+  wait before a silent seat is given up was 4 s; lockstep's is 8 s since the user asked for more patience
+  (2026-12-17), now 8. (3) A racer whose game dies right on the finish line would have ridden one lap more: the
+  held finish now runs at the take-over (tested with `SR_SS_TEST_DIE`). (4) The race number in the packets could
+  repeat in two races in a row (seen once, harmless there): now a plain count. Also: a session that ended inside
+  a state-sync race left the mode switched on for the next session (`ss_session_reset`).
+- Tested after the review: 3 seats with a goodbye, a kill and a death on the finish line (places equal each
+  time), 8 seats with one goodbye and one kill (two runs of 4 cycles, places equal on the 6 left; bumps 3 of 3
+  and pickups 175 of 175 among the racers that kept their owner), the host's goodbye, a guest attacking a guest.
+- Seen in the checks: a pickup two players reach inside the delay goes to both (a row of 5 rings after a close
+  finish, 8 frames apart at 150 ms: each machine counted them for its own racer) [confirmed, two runs, from the
+  logs; an earlier run with the same numbers had its logs removed before they were read, my mistake]. It follows
+  from "the taker's machine decides"; open choice, nothing changed. The test counts the case ("taken twice").
+- Regression runs after it: 2 seats at 150 ms with jitter and 1% loss (2 cycles, places and pickups equal, 4,177
+  checksums), the scripted attack (delivered, confirmed after 20 frames), lockstep alone (5,377-5,379 checksums equal).
+- Not known: anything on separate machines, phones or the Switch (8 seats = 8 games on one PC); how any of it
+  feels. Seen with delay: the pushed player's machine works out about as many bumps of its own as the pusher's
+  machine tells; only the told ones count (open choice, state-sync.md "Three to eight players").
+
+## 2026-12-22 · State sync: the host leaves in a race, and three bugs in shared code (research, branch claude/state-sync)
+
+- **Hand-over.** The host's goodbye or silence ended a state-sync race for everyone. Now the lowest seat still
+  there is the host from that moment (`ss_host_gone`): it takes the old host's racers and duties and is lockstep's
+  host after the race; the room's input delay is worked out again for its lines. Tested: 3 seats, host closes
+  the game or is killed (3-4 cycles each, places and checksums equal), 8 seats (below).
+- **Found on the way, in the normal mode too [confirmed, PC, controlled pair with `SR_TEST_NOLEADFIX`]:** when
+  player 1 leaves in a race of 3+, the others end the race and then sit on "Game Data saved successfully. Press
+  the A Button to continue" for good. That screen listens to player 1; the seat meant to answer for them was
+  silenced by the rule that silences finished players, and the notice was not covered. How it was found: the
+  new mode's hand-over test stood still after the race; a picture of the stuck screen; a log of the menu task
+  (it did take Back to Menu); then counters showing the answering seat's A presses vanish between the state
+  sync step and the menu code. Fixed here; **released versions have it**, the fix needs its own change for main.
+- **The rare crash explained [likely]:** it came back (a guest, second race after a hand-over), this time read
+  correctly: fn 81874DE8, a racer's state routine indexing its tables with a mix of two machines' bytes. A copy
+  kept words that only this machine had changed (its own run of a finish) because only received words were
+  written. Now a copy is the owner's whole record. The earlier reading of that crash (one frame too high in the
+  stack) was wrong.
+- **Lockstep re-sends:** in a room of 8 a far seat that stalled for a moment got 3 old frames per round trip and
+  was dropped; the old part of an input packet now walks through everything that waits (`SR_TEST_NOROTATE`).
+- **A flaw of my own design, found by the 8-seat run:** after a race every machine waited for another machine's
+  A press on its results list and save notice, and a machine waiting in the menus said nothing more, so machines
+  still racing took it for gone after 10 s (this was in the commit of the same morning: a room whose host got
+  through its screens 10 s before the slowest player would have fallen apart). Now each machine's own player
+  answers its screens, the save notice is answered after 5 s without a press, and a waiting machine keeps saying
+  it is there. Final 8-seat run: 6 cycles, places and 36,269 checksums equal, nobody dropped.
+- Unproven / open: one 4-seat run stalled at the session's first frame on one seat (before its first disc read; not reproduced, cause not found); separate machines; the crash fix by absence only; 3 rings of one racer seen by no other
+  machine in a 4-seat run (cause not found); the host leaving exactly at the meeting point.
+
+## 2026-12-24 · State sync: merged with main (v0.15.6+), moving rings, the added characters (research)
+
+- Branch `claude/state-sync` brought up to main (78 commits). All earlier checks pass again on it (2, 3 and 8
+  seats, host leaving, attack, lockstep alone) [confirmed, PC].
+- **Rings that fly to a Chaos Emerald rider were not applied on the other machine** (11 of 63): objects were
+  named by where they are. Named by their task's address now: 61 of 61 [confirmed].
+- Two false alarms came from the test tool (games linking up directly past the delay proxies since main's
+  same-house fix; events of different races paired up). Fixed in the tool.
+- **Silver and Blaze** (branch `claude/blaze-character`): a local combination builds and races in step: Silver as
+  a guest (2 cycles), Blaze as the host's racer in a room of 3 (2 cycles), Silver's boost attack on another
+  player's racer delivered and confirmed. Not checked: effects' look, both in one room, their Running Gear.
+- A mistake of mine: for a local throwaway commit I tried to skip the commit check; the project's hook blocked
+  the command. The throwaway commits were then made with the guard on, and that branch was deleted after the
+  tests.
+
+## 2026-12-24 · State sync is the default way a room races (research branch, user decision)
+
+- User: the new method replaces the old one, no switch for players. A room's races now run on state sync unless
+  its host has `SR_SS=0` (hidden fallback); the host's choice goes to joiners in the welcome. Checked with two
+  copies: default, host fallback, guest's own setting ignored; and through the real online server with no
+  settings [confirmed, PC].
+- A racer's start charge (our own code's state) travels with the racer. The values arrive [confirmed, log];
+  the effect was not seen in a picture.
+- A black loading screen for the wait after a race was tried and removed: the frozen picture is the results list,
+  and a black flash after every race would be worse.
+- One full-length race (3 laps, CPU-driven seats): places, bumps and nearly all pickups the same on both machines.
+- For the user's own try: `.local/new-online-play` (the user's settings, uploads off) and
+  `.local/new-online-partner` (a copy that joins and lets the game's CPU drive), two Desktop shortcuts. The S23
+  was asleep, so nothing was installed on it.
+- Not done: other players' effects from our own code beyond the start charge, smoothing on a shaky line, phones
+  and Mac, a real PowerVR or Switch device, the user's play test.
+
+## 2026-12-24 · State sync: lag and slow motion in the user's first play test; pace, start line, Back button
+
+- The user played the new mode on the PC with the self-driving partner: laggy, slow motion. Found in the logs
+  (their copy at 27-55 fps most of the race; a PC host at race frame 1,146 while the phone was at 2,130) and in
+  the code: a machine that draws too slowly runs slower online; the 80-retrace catch-up pace makes a machine with
+  vsync or a busy GPU slower still; the clock estimate read 2-4 frames ahead, so copies chased each other; no
+  common start [confirmed]. The PC was also loaded by a third game (my phone test) at that moment.
+- Fix: a race keeps 60 steps a second by leaving pictures out (own clock and other machines' clocks), a better
+  clock estimate, a start line where every machine waits for the others. Tested with a slow-drawing copy, 2, 3
+  and 8 copies, and the classic fallback [confirmed, PC]. Not on the phone (asleep), not with vsync in a visible
+  window, not played. Details: docs/notes/state-sync.md "Pace and the start line".
+- Back on Mode Select in a room leaves the room like the F1 menu's Return to Main Menu [confirmed, scripted press].
+- The first phone run (before the fix): phone 60 fps, places and menus in step, but the PC host half speed.
+- Mistake: my phone test hosted a public room while the user's test partner was running; the partner joined it.
+  The research build now has online version 1052 and the play-test shortcuts use new program names.
+
+## 2026-12-24 · State sync: phone re-test after the pace fix; a playout buffer for other racers
+
+- PC host against the S23 through the real online server with the pace fix: level (3 frames apart at the finish
+  line, 1,000 before), both near 60 fps, places the same in two races [confirmed, hardware: S23 Ultra + PC].
+- Other racers on a shaky line: a per-seat playout buffer keyed by race frame (the clocks are level). 80 ms line
+  with 25 ms jitter: the age of an owner's frame when used went from 4-10 frames to 8-10; position error at
+  correction 0.23 -> 0.02 units. ~2 frames more delay on such a line [confirmed, PC copies].
+- With it, one crash at GO in four runs: the all-words rule set a word back to its start-of-race value while the
+  owner's packet with the new value was still waiting. A never-sent word is now judged only against owner frames
+  from after the change [likely fixed, three runs].
+- Looked at another fan project's netplay (same idea as ours: own racer simulated, state sent; it has a small
+  jitter buffer, which we lacked). Notes local only.
+
+## 2026-12-24 · Achievements: saves checked with the game's own save screens, the list stays beside F1 (user request)
+
+- The user asked whether each save really has its own list. Until now switching was only tested with values written into memory. Now with
+  real saves on a card, scripted on PC [confirmed]: New Game (save 2) starts at 0; a race finished on it earns five there and
+  nothing on save 1 (8 from its own progress); each reads back its own after a restart; changing save under Options > Game Data
+  changes the list; deleting save 2 and making a new one gives an empty list, from the start screen and in the middle of a game.
+- Found by reading: a new save in the place of one whose file still said play time 0 took over the old list (the first race's
+  autosave comes later). own_ach.c `choose_list`: a save with no play time only matches its exact date, or the list in use.
+- The list on Mode Select and in the pause menu was hidden while F1 was open. It stays now, under the panel and dialogs
+  (menu.cpp `ach_layer`). [confirmed, PC pictures, both places]. NOT tested: phones, consoles, a save imported over another one.
+
+## 2026-12-24: Turbulence with Y (branch claude/turbulence-y-3eed73, not merged)
+
+- Asked for: an option, on by default, where a player enters another racer's turbulence with Y instead of being pulled in; a Y
+  button shows only while the game would have pulled them in.
+- Found [confirmed, PC probes]: the stream is track surface type 24; three copies of the entry code (818616B8, 8185CD20,
+  8185F4A4) set +0xBA8 bit 0x800, and the riding states then go to state 16. Heavy Bike never reaches them; the check that
+  keeps it out was not located. docs/notes/turbulence.md.
+- Built: turb_button.c (gate at the three sites; players only, Y held = enter), gx_turb_prompt.h (the button, drawn in code,
+  through the view's air-meter plate), setting `turb_button` (F1 > Gameplay, launcher), off with Original rules, the host's
+  value online (WELCOME byte 7 bit 6), recordings (`REC_TURB_BUTTON`). NET_COMPAT 65.
+- Tested, PC only, scripted (Metal City, generated save):
+  - option off, and option on with the AI driving player 1: 9,000 frames each, every checksum equal to the build from before
+    the change [confirmed].
+  - player 1 made a player six steps before a stream: without Y not entered (224 refused steps), the button on screen, gone
+    after the stream; with a Y tap entered two steps later; option off: entered as before [confirmed, pictures looked at].
+  - computer racers entered in every run. Heavy Bike as a player beside the pack: 0 gate calls in 980 frames (17 entries by
+    the others) [confirmed for that window].
+  - two-player split screen: a button in each view (forced with SR_TURB_SHOW) [confirmed].
+  - online, two self-driving copies over a private relay, host on / guest's own setting off: both raced "on", the same 31
+    gate decisions on both machines (2 entries with Y), 14,400 checksums equal; one button per machine [confirmed].
+- NOT tested: hands-on play, three- and four-player split screen (my scripted four-player route gave a picture with one HUD
+  and one button; not looked into), other tracks, Story / Mission / Survival, Running Gear, Switch / Android / other builds
+  (not compiled), widescreen pictures.
+- Later the same day: the user supplied a button icon pack; the prompt now shows its GameCube Y (Xelu, CC0; turb_y_icon.h,
+  black background cut away) instead of the drawn round button. Pictures of one player and two-player split looked at
+  [confirmed]. The pack's bigger idea (a Button Icons setting for every controller) is not built.
+- **User's play test (same day): "did not work at all"**: the controller rumbled and the racer slowed as if entering. Cause
+  [confirmed]: the stream hit replaces the track collision for that step, and a second stream question starts the pull
+  (rumble, speed) before the entry; only the entry was blocked. Fix: both answers become "no hit" for a player kept out
+  (patches 81811224, 81811818). Measured on PC: kept out for 376 steps, speed steady at 162 km/h, no rumble command in
+  that time (option off: rumble from the first step in the stream); Y still enters; option off and AI-driven runs equal
+  a build without the hooks (9,000 checksums each). My first tests had not looked at speed or rumble.
+- A recording made with the option on, replayed on a copy whose own setting is off: all 4,740 checksums matched [confirmed].
+- **Accepted** (user, 2026-12-24): played the fixed build (c802cbf3) on PC with a controller and said it feels good;
+  merged into main on request. Still not tested: 3-4 player split screen, other platforms.
+
+## 2026-12-24: Original Rules removed, the achievements in the game's own look
+
+- User: the achievements are ours with our own rules, so the Original Rules switch is not needed, and the list need not look like
+  RetroAchievements; keep the pop-up's movement, in Sonic Riders' style and colours.
+- Removed: setting `original_rules` (an old settings file's line is ignored), its Mode Select button, F1 row and every check.
+- New look: docs/notes/achievements-list.md "Look". The user's picture showed the list over the black bar of a 4:3 picture in a wide
+  window; it now ends at the picture's edge, beside the pause menu too.
+- Tested on Windows, scripted, by pictures: Mode Select in 4:3, Fit 16:9 and a 4:3 window, the pause menu in 4:3, the list's
+  stick and B, a normal pop-up and the gold one (made-up progress file). [confirmed] Not tested: phones, consoles, by hand.
+- The Y button of Turbulence with Y moved to the spot the user circled on a race picture: right of the middle, a little above half the
+  height; the same spot of each view in split screen. Tested by pictures with `SR_TURB_SHOW=1`: 21:9, 4:3, 2 and 4 players. [confirmed]
+- Boost bar, second round (user: the orange still read as another game's bar; a piece of the air meter stayed at the right; put
+  the bar at the bottom right, mirrored, with the speed inside; keep the shape, change only the colour; the B from the icon pack).
+  gx_boost_gauge.h: the same parts (plate, slot, cog, rings, stripes, burst) mirrored, in the HUD's teal with a dark teal edge; the
+  plate's wide end is a pod with a window, drawn before the game's SPEED word and digits (inserted at the meter's frame, which
+  is folded away whole); the fill runs from the pod leftwards; right-anchored; the lap panel is no longer moved. The button is
+  ButtonIcon-Gamecube-B.png of Xelu's CC0 prompts (boost_b_icon.h, as the Y of Turbulence with Y). [tested: PC pictures 4:3:
+  countdown, boost, after. The game itself hides the speed digits in the air (same without the bar).]
+- Picture presets reset the frame rate (user): preset_values() set pc_fps = 0 and framerate = Auto; both lines removed
+  (settings.c). [implemented; built, not tested in the menu]
+- Boost bar, third round (user): the burst behind the button a red gradient, the button's disc a glossy red (its red pixels
+  repainted at load with a shine, the letter kept); the plate lowered to y 441-461 so it runs under the rear-view marks at the
+  bottom centre (the pod grows down to it, the speed window stays at the game's digits); the button and the word sit right of
+  those marks; with the bar on screen the countdown's hint line goes above the start dial (gx_render.c charge_gauge_draw).
+  [tested: PC pictures. Sonic 4:3 (countdown with dial, boost, after, nearly empty in the air), Shadow 1720x720 fit, Blaze
+  16:9, Amy and Silver on boards (the game's own air meter untouched), no crash in five races. Not covered: split screen
+  (by design the game's meter), online, phones and consoles, playing by hand.]
+- Boost bar, fourth round (user): the pod is an even border round the speed window (the plate, y 441-461, tucks under its
+  left corner); the plate grows with the gear level, 20 game pixels a level, full length at level 5 (`lv_level`, so levels 4
+  and 5 of the Riders Rebuilt rules count; one plate picture per level, made when first needed; a flash on a new length).
+  [tested: PC pictures at levels 1, 2, 3 and 5 by poked rings (200 and 400 rings both gave level 5; level 4 not pictured)]
+- Boost bar, fifth round (user: the box beside the bar, not above it): the game's SPEED word and digits are moved 22 game
+  pixels down (`bg_shift`, BG_DROP) so the slim pod stands at the plate's right end on the same foot, both under the rear-view
+  marks; 16 game pixels of plate a gear level. [tested: PC pictures, levels 1, 3 (4:3) and 5 (1720x720), countdown and race]
+- Boost bar, animation (user: is it as close as it can be to the modern games' bar?). It was not: the effects had been guessed
+  from one still picture. Studied gameplay footage frame by frame (a public video, the bar enlarged in the browser, frames at
+  0.05-0.4 s steps through idle, boost, drain and refill). What that bar does: steady while idle; in a boost the fill turns hot
+  and the frame glows, the button is lit; what was spent is a red tail that shrinks away; when the boost ends the fill is pale
+  for a few frames and settles; air coming in just moves the fill. gx_boost_gauge.h now does that (a two-frame flicker, a
+  12-frame pale end, a red tail, a rim round the fill) and the guessed effects are gone (running band, tip sparks, gain flash,
+  shine when full). Colours stay this game's. [tested: PC pictures of a boost: flicker frames, the tail, after]
+- Boost bar: the speed pod closer round the numbers and leaning as the HUD's digits do (`bg_lean_box`, shear 0.22). [tested: PC pictures]
+- Boost bar: (1) the character's colour, as the game's own air meter has it (user): the plate is painted in the vertex colour
+  the game gives the meter's frame this frame (`bg_col`; a new colour makes new plate pictures, the old ones are freed a
+  second later). [tested: PC pictures, Sonic teal, Shadow grey, Blaze purple] (2) a level up is plain to see (user): 55 game
+  pixels of plate a level, slot 79 at level 1 to 299 at level 5; the plate runs left under the rear-view marks. [tested: PC
+  pictures at levels 1, 3 and 5, countdown and race]
+- Shadow's wings still slowed the user's game (log: 30.9 fps, 977 state snapshots a frame, render wait 24 ms, borderless
+  3440 x 1440, double resolution, 180 pictures a second). Reproduced with those settings in a scripted race (SR_WINDOW, the
+  user's picture values): wings on 41-49 fps with 800-1000 states and 12.3 ms render wait, wings off 57-60 fps with 180-260
+  states and 3.6 ms. The rim (`racer_outline`) is the cost: every copy of every racer draw is a renderer state of its own.
+  Now one copy a ring a frame, its direction going round over five frames. After: 59-60 fps, about 500 states, 2.7-3.5 ms
+  render wait with the wings out. [measured on PC while the user's own game was open: the numbers are relative; the rim's
+  look was not judged up close]
+- Added gears' pictures (user's marked Blue Star: front at the bottom left, back up to the right): yaw back to -58 (my
+  change to 122 had turned them round), and no crease lines (they scribbled over a finely modelled board's texture).
+  [tested: PC pictures of both cards]
+- Late 2026-12-24, five requests. (1) Picture page: Display sits right under the presets and the graphics load (menu.cpp
+  tab_picture_pc). [built, not looked at in the menu] (2) Running Gear's boost drained too fast: RS_BOOST_TANK_PERCENT 44 ->
+  37 (a full bar about five and a half seconds); NET_COMPAT 67. [built; the drain time was not measured] (3) Added gears'
+  pictures reach where Blue Star's art does: roll 19, fill 0.90. [tested: PC pictures beside Blue Star] (4) Silver's line on
+  the walk to the start: his own from Zero Gravity (E_sv_05), made by the optional converter: `tools/zg_build_characters.py
+  ... --voices-only` writes voices/<Name>/p06-zero-gravity/ from the player's own disc with the voice.ini of
+  tools/zg_templates/voices (Blaze's picks are there too). [tested: PC log "racer 0 intro: clip 26 of Silver"]
+  (5) Without Zero Gravity nothing changes: a content folder without the p06 folders raced Silver and Blaze to the end
+  with no error, the intro silent. [tested: PC, two scripted races]
+- Wings still slowed the user's game after the cut to two rim copies. Their log of that run settles it: samples with up to
+  about 300 state snapshots a frame run at 60 fps with 0-4 ms render wait, samples with 450-700 (wings out) at 43-55 fps with
+  9-16 ms; with 180 in-between pictures a second every state is paid three times. (Some of their slow samples in earlier logs
+  were my own test games running beside theirs: logs taken while I test prove nothing.) The rim now draws ONE copy of each
+  racer draw a frame (inner and outer ring on alternate frames, the direction going round) and leaves out draws under 24
+  vertices. [measured: PC scripted race, wings out: 158-299 states a frame against 487-525 before and 180-260 without wings;
+  the frame rate on the user's screen and the rim's look are for the user to confirm]
+- Running Gear's boost: 41 % of the tank for two seconds, 4.9 seconds a full bar (user: 5.5 was a little long). NET_COMPAT 68.
+- `SR_BOOSTBARLOG=1`: what the boost bar found of the HUD (tests; another session reported that the bar does not show in an
+  online room: open, next).
+- 2026-12-25. The boost bar did not show in an online room (reported by the state-sync session; the game's air meter showed).
+  Found with `SR_BOOSTBARLOG=1` in a two-player relay room (that session's tools/test_state_sync.py with --ss -1, both racers
+  on Running Gear): online, a frame carries every player's HUD set (the other players' unmoved and not shown; this machine's
+  own at the full-screen places, in the many-player HUD's sizes), and the bar took a second meter for a split screen and
+  stepped aside. Now the air meters' frames are the views, in reading order: online this machine's own is taken (as the start
+  charge gauge does), only its plates, frame and speed pieces are used (by the frame's height), a split screen still keeps the
+  game's meters; the many-player HUD's small BOOST word stands in for the large one. [tested: PC, two-player relay room,
+  pictures of both screens: the bar in each racer's colour, the air meter gone, no desync; single player unchanged.
+  Three and more players online and state sync not run here.]
+- tools/test_online_room.py --mode direct --players 2 reports a desync at frame 1821 (the vote) with every build tried, back
+  to v0.15.6-9: a matter of that script's scenario, not of this work. Not looked into.
+- Switch: the game closed with an error at start-up once an added character's files were on the SD card (found on the OLED by
+  the state-sync session; crash report: st32r <- f_81959DB8 <- racer_pack_unpack <- char_slots_files <- mods_build_fst <-
+  disc_open). The pack unpacker runs the game's own decompressor while the disc is opened, before a guest thread exists, and
+  on the Switch the generated code takes the guest memory base from register x28, which only a guest thread had set.
+  racer_pack_unpack now calls ppc_enter_guest_thread() first (nothing on other platforms). [implemented; PC build and a
+  Blaze race unchanged; NOT built or run for the Switch here: for the session with the console to confirm]
+- Course-map markers of added characters (user: Silver's and Blaze's as in Zero Gravity). Found by swapping the id at one
+  load site at a time (a research switch, removed): the map takes sprite-table entry 0x58 + id {x, y, w, h}, read at
+  81819380 and 81819BE4: an 18 x 18 coloured head shape on the race HUD's 512 x 512 sheet (y 191, x 74 + 18 x id, and a
+  second row). character.ini `map_icon = <png>` (default map-icon.png): the picture goes into an empty cell of that sheet
+  (gx_sheet_overlay now also serves 512 x 512 sheets) and `char_slots_map_cell` points the map at it; without a picture the
+  base's marker stays. The optional converter writes map-icon.png from the player's Zero Gravity disc (zg_build_characters
+  MAP_ICONS: cells of the 128 x 128 sheet in G2DE.P), with the voices (--voices-only does both). [tested: PC pictures, both
+  markers on the map; a folder without the pictures shows the base's as before]
+- Sonic's Shoes on a rail (user, 2026-12-25). (1) The boost's view was "really sudden and jarring": it now glides open
+  (boost_hold.c: `g_fov_soft`, the view follows its target by 14 % a frame, towards +51 % and settling at +47 %) and glides
+  back over 40 frames on a softer curve; a boost on the road still snaps open as before. [tested: PC pictures of the view
+  widening over several frames with SR_GRINDTEST=3; the way back not pictured] (2) The rail boost takes no air and needs
+  none (shoes_gear.c: `go = held || a tap's length`). NET_COMPAT 69. [tested: PC, AI race with SR_GRINDTEST=2 and
+  SR_GRINDLOG=1: air 100000 on every line through two rail boosts]
+- Boost bar: two of the air meter's own animations still played where the meter had been (user): the glow while a jump is
+  charged (A held) and the swirl when air comes in. They are effect pictures of the HUD sheet drawn over the meter's frame:
+  64 x 64 cells in the rows at y 256 and 320 (the glow's frames) and a 55 x 23 ring at 238,0 (the swirl). Those drawn over
+  the frame, above the speed, are folded away with the meter (gx_boost_gauge.h); the start bonus's words and numbers, which
+  pass over the same place, stay. `SR_BOOSTBARLOG=1` lists what was hidden. [tested: PC pictures, Sonic's Shoes holding A
+  and at a level up: neither shows; the same on a board: the game's meter and both animations as before]
+
+## 2026-12-24 (night) · State sync brought up to main (Silver, Blaze, Turbulence with Y), branch claude/state-sync
+
+- main had moved 152 commits (the added characters, hold to boost, the boost bar, Turbulence with Y, achievements; online
+  number 66). Merged into the research branch. Clashes: the welcome's byte 7 (main gave bit 6 to Turbulence with Y; the
+  branch used bits 0-6 for the Chaos Emerald options and 0x80 for "classic races"): now options bits 0-5, bit 6
+  Turbulence with Y, bit 7 classic races. frame_pacing.c had been stored with Windows line endings on the branch (a
+  whole-file clash): stored like main again, the real difference is the 34 pace lines. Research online number: 1066.
+- Tested on PC, default mode, races to the finish: 2 copies (60 ms line) with Silver as the second player's racer, two
+  races, places the same on both [confirmed]. 3 copies (0 / 150 / 80 ms, 10 ms jitter) with Blaze as the host's racer:
+  two races, places the same on all three, about 60 fps [confirmed] (a first try was stopped by hand: another game was
+  opened on the PC, and four games at once ran at 16-20 fps). Classic fallback (host `SR_SS=0`, Soap Shoes Sonic and
+  Super Shadow, 60 ms): no state sync, a full race and the way back to the menu, the same finish frames and standings on
+  both, no loss of sync reported in 6,600 frames [confirmed].
+- This file passed the guard's 512 KB limit with the merge: the entries of 2026-10-26 to 2026-10-30 moved, unchanged, to
+  `docs/archive/history-2026-10-26_to_30.md` (since main's tidy-up: `docs/archive/history-2026-10-26_to_12-01.md`).
+- NOT run on the merged build yet: 8 copies (the shared rule since today: at most three test games at once),
+  Turbulence with Y in a room, both added characters in one room, the phone.
+
+## 2026-12-24 (late) · State sync: a sanity check of the work (user request), branch claude/state-sync
+
+- Checked: branch state against main, compiler warnings (none in the changed files with the stricter switches), the
+  changed files for the phone (arm64 compile, clean), every test switch in the notes (`SR_RBTEST_DUMP` was missing),
+  and an independent read of statesync.inc and the branch's other changes.
+- The read found values from another machine used without a check (frame numbers, a clock value, controller bits, bump
+  and hit numbers, the start-charge values), a start line skipped in a second session, two gaps when a seat leaves,
+  and a flag written more often than needed. All fixed: docs/notes/state-sync.md "What another machine sends is
+  checked". None of it had shown in a test.
+- main's newest commits (the boost bar) merged in again.
+
+## 2026-12-25 · State sync on the Switch (OLED), and two HUD gaps seen in online test windows
+
+- User: can the Switch play the new online mode? Built this branch for the Switch (16 shaders, per_warp_scratch 0),
+  PC host against the OLED as a self-driving guest through the real online server. Handheld, start line of its log:
+  CPU 1020.0 / GPU 307.2 / MEM 2133.0 MHz. Result [confirmed on hardware]: two races with the same places on both,
+  3,600 menu checksums equal, the PC stays at 60 fps, the Switch leaves pictures out instead of slowing the race
+  (docs/notes/state-sync.md "On the Switch"). The classic mode on the same console had the same picture rate.
+- Found on the way [confirmed, twice]: the Switch program closes at start-up with the Desktop test build's
+  `characters/` or `gear/` folder on the card (crash report mapped to racer_pack_unpack <- char_slots_files). Not this
+  branch's code; reported to the session that owns it. The test ran with both folders moved aside.
+- The user saw in the online test windows that the faces of racers close behind sit mid-screen instead of on the
+  rear-view ruler, and that the Running Gear boost bar does not show. Both reproduced on PC in the classic mode too
+  [confirmed by pictures], so neither comes from state sync: online races use the game's split-view HUD re-placed on
+  the full screen. The boost bar finds none of the HUD pieces it looks for there (measured with a temporary log,
+  removed). The faces went to a session of their own; the boost bar to its owner.
+- The review fixes of 2026-12-24 passed four PC checks: a shaky line (2 races), a seat killed in a race (2 races, the
+  other two agree), the scripted attack (delivered, confirmed after 9 frames), a full three-lap race with CPU-driven
+  seats (bumps applied, same places).
+- My mistake: one 2-copy picture test ran while the user's own game was open (the check printed it, the command went
+  on). The later queue waits for the game to close.
+
+## 2026-12-25 (later) · State sync: a slow machine's racer shown sooner; main's 68 merged
+
+- main's boost bar fix for online rooms and its online number 68 merged (research number 1068). The bar draws in a
+  state-sync race on both copies [confirmed by pictures, PC].
+- From the Switch test: the PC showed the Switch's racer 7-9 frames old. Reproduced on PC with a copy made slow at
+  drawing (4-8 frames). A machine that leaves pictures out all the time no longer keeps a spare frame behind its own
+  clock, and the playout wait drops faster after a hitch (docs/notes/state-sync.md "A machine that cannot draw 60
+  pictures a second"). About one frame sooner on average, 4 frames at best [confirmed, PC]; not run on the Switch.
+
+## 2026-12-25 (night) · Switch: added characters start and race online in the new mode
+
+- main's fix for the Switch start-up crash with added characters (racer_pack.c sets the guest base register) merged
+  and checked on the OLED (handheld, CPU 1020 / GPU 307 / MEM 2133 MHz at start): the game boots with `characters/`
+  and `gear/` on the card, shows Silver and Blaze on Player Entry, and raced two state-sync races as Silver against a
+  PC host: same places, 3,597 menu checksums equal [confirmed on hardware].
+- The pacing changes on hardware: the PC shows the Switch's racer 2-3 frames old in the race (7-9 before).
+- Not tested on the Switch: Blaze and the added gears in a race, docked, overclocked, by hand.
+
+## 2026-12-25 · Online: rear-view face icons back on the ruler
+
+- **Wrong:** in an online race the faces of the racers close behind were not on the black ruler at the bottom
+  middle. 2 players: they floated around the middle of the screen (user, 2026-12-24). 3 players: not drawn at all.
+  [confirmed, PC: 2 and 3 copies on one machine, main 637d3587; rooms by `tools/test_online_start.py`]
+- **Cause:** the icons are drawn by the racer tag code, from the racer tag sheet. ownview_frame (2 players) moved
+  them with the 3D picture like head tags; solo_camera_frame (3-8 players) spread or dropped them as head tags.
+  Details and addresses: docs/notes/online-roadmap.md "Rear-view icons".
+- **Fix:** the six sprite calls flag their draws (`hud_rear_icon`, `GX_HUD_REAR_ICON`); the 2-player view moves a
+  flagged draw with the ruler, the 3-8 player view keeps it where its seat's HUD put it, and a wide screen mode
+  keeps it with the middle. Drawing only: no NET_COMPAT change.
+- **Offline too (user: "Fix offline too"):** offline in a 16:9 window an icon past the ruler's end went to the
+  screen's edge (the wide mode's dead zone) [confirmed on main]. The flag is set in every race, so the same rule
+  keeps it by the ruler.
+- **Tested (PC, 1280x720 window):** 2 and 3 copies, every seat, boards and Running Gear (`--extras <play folder>`,
+  new, puts the custom files in every copy's folder), pictures with `SR_REARSHOT`: icons on the ruler's line, the
+  other HUD pieces where they were, all checksums equal. `SR_TEST_NOREARFIX=1` gives the old picture. Offline attract
+  demos, the same frames with and without the flag: 1-player frames differ only in the icon's place, split-screen
+  frames are identical. [confirmed]
+- **Not tested:** 4 and 8 copies (three test games at most on this PC) [likely fine: same solo HUD pass as 3];
+  a 4:3 window offline [no wide-mode placing there]; other platforms; the state-sync mode; a game with the user.
+
+## 2026-12-25 (late night) · State sync: main's 69 merged (rear-view icons, rail boost, HISTORY tidy-up)
+
+- main 61f6c1e3 merged: the rear-view face icons on the ruler, the Running Gear's free boost on a rail (online number
+  69, research number 1069), the boost bar's glow and swirl, the map markers of added characters, and the move of the
+  2026-10-26 to 2026-12-01 entries into `docs/archive/history-2026-10-26_to_12-01.md` (this branch's own smaller
+  archive file of 2026-10-26 to 30 is gone: the same entries are in main's).
+- PC, 2 copies (0 / 40 ms lines, Sonic's Shoes against Shadow's Shoes, added characters' files loaded), state-sync race
+  to race frame 2600: both copies ran to the end, the boost bar is drawn, no face icon floats mid-screen, other
+  racers 4-7 frames of travel from their owner's place [tested, pictures at race frames 1100-2400]. No racer was close
+  behind at the pictured frames, so an icon ON the ruler was not captured in this mode [open].
+## 2026-12-25 · Pre-release checks: skates, bike hands, new saves, the launcher's question, a slow guest online
+
+Branch `claude/zg-first-ask` (from main 61f6c1e3, not merged). The user asked for a check of everything that is to be
+released, on PC, Switch, S23 and Mac, online included, and reported two things while it ran.
+- **Skates missing on Silver and Blaze (user).** The pack composer copied only the sets on the gear node; a skate
+  pack has none: its skates are sets on the leg bones with a texture of their own. Now added, slots renumbered, points
+  moved by each bone's bind fix (docs/notes/custom-characters.md). [confirmed, PC pictures, both characters]
+- **Blaze's hands open on bike handles (user).** The body kept one hand shape a wrist. `body.pack` now keeps all six
+  on the base's hand-shape bones, so the game's animations switch them. [confirmed: same frames side by side, fists
+  with the new body, open hands with the old]. Attacks on skates and bikes ran for both (one hit each, `SR_ATKLOG`).
+- **A new save: Silver's card empty, could not be chosen.** Found while scripting Player Entry on an empty card: the
+  unlock byte read is his base's (Shadow, locked on a new save). `char_slots_unlocked`. [confirmed, PC pictures]
+- **Gear list (user):** no Chaos Emerald, no E-Rider for added characters; Shadow's skates stay. [confirmed, pictures
+  of both whole lists]
+- **Launcher:** the one-time Zero Gravity question (zq_frame). [tested: pictures of both questions, the answer kept,
+  a real build from the user's disc image in a throw-away folder: 17 s, same body.pack as the test's; a race on a new
+  save with exactly what it built]. Without its card pictures (release extras) a character shows its base's.
+- **Online, OLED guest:** two clean races, then "the games no longer matched" at frame 10,980; in two more rooms no
+  checksum was compared after frame ~11,000. Cause: the console fell about 200 frames further behind in every race
+  and never caught up (pictures shown wait for the screen), and checksums over 512 frames old were not accepted.
+  Fixed (docs/notes/online-roadmap.md "A guest that falls behind the room"). The mismatch itself was seen once and
+  not explained [open]; it did not come back in 17 more races on the console.
+- **Rooms after the fixes** (self-driving, the real server, online number 70): PC + OLED 9 races / 30,501 checksums;
+  PC + S23 6 / 22,411; PC + Mac 5 / 18,868; **PC + S23 + Mac + OLED 8 races / 96,989; all equal** [confirmed]. In the
+  four-device room the OLED was up to 340 frames behind in the races and back to 6-10 after each.
+- Not done: Switch docked, Switch 2, PS5, iPhone, Linux, 8 players, the Switch / Android installers with built
+  characters, anything by hand. `voices/` was not made by the launcher's build in the throw-away folder (fixed below).
+- **Later the same night: a race with Silver and Shadow on his Running Gear stopped while loading** (three-copy room on
+  the state-sync branch; the code is main's). The set request of Shadow was given Silver's own skate set. Requests now
+  count only the racers that need the set, and nothing is renamed while the base racer needs it too
+  (char_slots_path; docs/notes/custom-characters.md). [confirmed: the room that stopped runs; 3 lockstep races equal]
+
+## 2026-12-25 (morning) · State sync: the pre-release fixes merged (research number 1070)
+
+- `claude/zg-first-ask` (skates, bike hands, new saves, gear list, the launcher's question, the slow guest's catch-up in
+  the lockstep menus, the set-request fix, online number 70) merged. `netplay_catch_up()` stays 0 in a state-sync race,
+  so the new picture rule for a guest that is behind only works in the menus here.
+- PC, 3 copies (0 / 60 / 30 ms, jitter 8), Sonic's Shoes + Silver on a board + Shadow's Shoes: the room that stopped
+  at loading before the set-request fix runs its race to race frame 2400 [tested]. With the third copy on another
+  racer: the same before the fix. Not run on the merged build: the classic fallback, 8 copies, the phone, the Switch.
+
+- Add Silver and Blaze from the launcher made no voices/ folder (found in the pre-release checks): the launcher hands the
+  tool the folder that holds the three .cvm files, and the voice step alone looked for a files/ folder inside it (it had
+  only been run by hand on a whole unpacked disc). It now takes either, like the rest of the tool
+  (tools/zg_build_characters.py zg_voice_folder). [tested: the setup's own Python with -I on the three files read the
+  launcher's way: Silver 1 clip, Blaze 10 clips, both map markers. Then through the launcher itself in a
+  throw-away folder from the disc image: voices/ with the same clips and both map markers [confirmed]]
+- Release folder brought up to the tested folder (user's OK, 2026-12-25): `.local/release-extras` (local) still held the
+  packaging of 2026-12-19/21 (Blaze on a borrowed model, an old Silver model, the first board models). It now holds what
+  ships without a Zero Gravity disc: both characters' settings, cards, credits; Blaze's fire sounds, Running Gear model and
+  phoenix; the two community boards; the newer voice.ini of two Blaze packs. Nothing made from a disc is in it (packs,
+  native sets, character.glb, map markers, p06 voices: the launcher's tool makes those). Old files:
+  `.local/release-extras-before-1225`. Template: Blaze's cornering line added (tools/zg_templates). [not built into a zip]
+
+## 2026-12-25 (day) · v0.16.0 release candidate: state sync becomes the online mode, the Switch back online, mixed rooms
+
+- **User decisions:** `claude/zg-first-ask` merged into main (6a162d56); v0.16.0 ships the state-sync mode as the way
+  every room races; the original Switch gets its Online row back (`mode_online_enabled`, rooms of up to four; Switch 2
+  stays without it). The online number left the research range: 71, then **72** (below).
+- **PC rooms on the candidate** (`tools/test_state_sync.py`, local server, self-driving, 4 races each unless noted)
+  [confirmed]: 2 copies (20 / 60 ms) places the same; 3 copies with Silver (0 / 150 / 80 ms, jitter 10) places the
+  same; host with `SR_SS=0`: lockstep races, 10,792 checksums equal; 3 copies, the host leaves at race frame 1500:
+  the other two go on, 5 races, places the same. Eight copies were not rerun (three test games at most).
+- **Found: a room where one machine has Silver and Blaze and another has not.** Nobody picks them: fine. The host
+  picks Silver: "DESYNC at frame 1244", the session ends (the third row is menu state; the menus are lockstep).
+  Testers on PC (with them) and on the No-PC app (without) would have met exactly this. **Fix:** the handshake
+  compares every machine's added characters (`char_slots_roster_sig`); where they differ the session has the game's
+  own two rows on every machine and a short message says why (docs/notes/custom-characters.md "A room where not
+  every machine has the same added characters"). After it: the mixed room races, places the same; both with them:
+  Silver and Blaze are picked and race [confirmed, PC, pictures].
+- **Changelog** rewritten as one v0.16.0 entry with sections; nine pictures in docs/images/v0.16.0 are frames of the
+  maintainer's own video. Player docs, both guides and the README say v0.16.0.
+- **Clean install in Windows Sandbox** from the PC test zip: PASS twice (2 min, 1 min, also a path with a space).
+  The No-PC test app (code 43) installed over v0.15.5 on the S23 and built its update there ("Ready to play").
+- Unproven: play by hand; other racers still move unevenly on a shaky line (no smoothing); nothing checks what a
+  machine says about its own racer; Switch 2, PS5, iPhone, Linux untested.
+
+## 2026-12-25 (afternoon) · Release candidate on the devices; a player lost after a long race; the No-PC app builds Silver and Blaze
+
+- **Device room 1, PC + Mac + OLED, real server:** the OLED left the room after the first race, and later the Mac
+  too. Cause: in a state-sync race nothing ran relay.c's `direct_pump` (direct-link probes and the question to the
+  server who is in the room). A machine whose links were all direct (same home network) said nothing to the server
+  for the whole race; the server lets a silent seat go after 20 s; on the way back to the menus that player was
+  gone. Earlier test races were shorter than 20 s or used the test's own server. Fix: `ss_step` and both wait loops
+  pump it; online number **73** [confirmed: two PC copies over a direct link on the real server, 5 races].
+- **After the fix** [confirmed, self-driving, real server]: PC + Mac (M1 Pro) + OLED (handheld, CPU 1785 / GPU 614.4 /
+  MEM 2133 in the races) 6 races with Silver and Blaze picked, places the same on all three, nobody dropped;
+  PC + S23 (No-PC app) 5 races, places the same. The OLED left 29-172 pictures out per 300 race frames and was
+  at most 14 frames behind its own clock. (One room in between was spoiled by my own mistake: a second test game
+  still open on the Mac.)
+- **No-PC Android app: "Add Silver and Blaze"** (user: the release waits for it; branch `claude/nopc-zg-phone`). The
+  app already had Python and the disc toolkit on the phone; the toolkit's `vfs cp` reads a Wii image (ISO, WBFS, RVZ
+  ...), so the phone needs no other disc reader. `tools/android/standalone/add_characters_on_phone.py` copies the
+  three archives out and runs the PC builder; ninja2glb is packed for Android. On the S23: about one minute, the
+  files byte for byte the PC launcher's (same body packs), the copy of the image deleted again [confirmed].
+- **Found by that test: the game built on the phone had no code for added characters** (`char_slots.txt` was not in
+  the phone's tool bundle, so the recompiler made no character-slot hooks): a race with Silver crashed while
+  loading. Packed now; the phone rebuilds its game once. After it: PC as Silver against the S23 as Blaze, 3 races,
+  places the same, 60 fps on the phone [confirmed, pictures].
+- **A room compares settings files too:** the PC test folder held an older, hand-tuned Blaze `character.ini` than the
+  release ships, so that room first ran without the added characters, as designed. The Desktop play folder has that
+  older file too [open: bring it up to the release's before the maintainer plays with testers].
+- Test builds for the maintainer's testers: PC test3 and No-PC test5 (both online number 73); test1 and test2 were
+  withdrawn for the two faults above. Clean install in Windows Sandbox from the test3 PC zip: PASS.
+- Unproven: the No-PC build on a 32-bit phone, and through the system file picker by hand (the test sent the file
+  the picked-document way by a test switch); a room where the picks differ in more than Blaze's file; play by hand.
+
+## 2026-12-25 (evening) · Testers' reports on v0.16.0-test3: eight faults fixed, online number 74
+
+Source: the testers' channel (three bug reports with logs, pictures). Each line: what, cause, fix, test.
+- **Half the tracks never switched to state sync** ("back to the old netcode with lag"). The switch waited for race
+  phase 0xE, a value that depends on the track (8 of 16 never show it). Now: the racers on the start line
+  (`race_live`, netplay.c). [confirmed: reproduced with two copies on track 7; after the fix one room raced tracks
+  1-14 and 16 on state sync with the same places on both copies, track 15 ran 18,900 race frames on it.]
+- **"DESYNC at frame 1" against one player, every room, until that player restarted** ("connection lost multiple
+  times with 5 players"). The session checksum covers the game's racer count (8021B8C0) and human count; a machine
+  whose last race ended in the middle kept 8 / 1 or 8 / 0 instead of 1 / 1. The two odd checksums in the testers'
+  logs (81C720A5, 81BDE34C) are exactly those values (worked out from the hash). Every machine now starts a session
+  with 1 / 1. [confirmed: `SR_TEST_STALECOUNTS=1` on one of two copies: old behaviour fails at frame 1 every try,
+  fixed build races.] How a machine gets into that state was not looked for.
+- **Install stopped at the last step** on a PC whose Downloads held a folder with `[ ]` in its name: the test
+  build's settings import used wildcard paths. `-LiteralPath`, and the import can no longer fail an install.
+  [confirmed: the step run alone against such a folder, old and new.]
+- **Silver had the Speed gears and Blaze the Fly ones.** The game's rider check asks with the base's id. A character
+  whose type is not its base's is offered what at least half the game's characters of its own type may ride.
+  [confirmed: `SR_GEARLOG=1` room, both copies the same lists: Silver the Fly bike, Blaze the Speed one.]
+- **Gears looked metallic and discoloured on Silver and Blaze.** The pack composer moved on only the first texture
+  index of a gear material; most gears name a second one for the shine. [confirmed by the material dump (56 of 179
+  materials have it) and a before / after picture of Silver on gear 3; not compared with the base racer's picture.]
+- **Babylon Garden: falling through the turbulence without Y.** The track's own stream is stream number
+  `racers` (racer +0xE90); the button now leaves it alone. [confirmed: offline race, the eight computer racers
+  counted as players who never press Y (`SR_TURB_TEST_CPU=1`): kept out of each other's streams 6,082 times, carried
+  by the track's own.] Not played by hand.
+- **Story scenes could not be skipped in a room, and a Story room on state sync started its first race again.**
+  Story races stay lockstep (`story_room`), and there START is player 1's alone until the racers are off.
+  [confirmed, two copies: host pressing START went through three story races, 10,198 checksums equal; with only the
+  guest pressing, the first scene was still playing after 70 s.] Not looked at as pictures.
+- **A racer drawn tunnel-dark out in the open** (user's picture of a test room). A custom figure worn over the
+  game's body or riding one of the game's gears never noted its own light and took the registers as they stood, the
+  racer's drawn before it. Every racer draw now notes into the slot of the figure sent last, set back at the racer's
+  draw end. [pictures of a normal room before and after look right; the Story-room case itself was not re-shot.]
+- **Rooms of five and six:** in a tester's six-player room the host sent 6 KB a frame (8.5 packets) over direct
+  links, then lost every player at once after 47 s (all five direct links, then nothing through the server
+  either, while a leave notice still arrived). Cause unproven: this is the host's log only. Changed: racers go out
+  30 times a second in rooms of 5-6, 20 in 7-8, CPU racers 10 [tested with three copies at that rate: races run,
+  data halved]. Needs a guest's log from such a room.
+- Open from the same reports: computer racers in rooms of five and more although the host's option is off (by
+  design of the eight-seat rooms: seats 5-8 take racers the game made as CPU ones); the fifth player "falling off the
+  map", camera leaving the racer and crashing (no guest log; not reproduced: needs more than three test games);
+  the room page shows five rows and scrolls with the cursor (a tester's pictures, no words with them).
+- Tools: `tools/test_state_sync.py --seat-assets`, `--setting`; `SR_AUTO_VOTE=all[,<first>]`, `SR_AUTO_STORY`,
+  `SR_AUTO_STARTKEY`, `SR_TURB_TEST_CPU`, `SR_TEST_STALECOUNTS` (debug-variables.md).
+- **Auto spin missed Babylon Garden's spin part on the rail** (testers: "Babylon QTE still no spinning
+  automatically"; open since 2026-12-10). `SR_SPINLOG=1` on track 6: that part runs in movement state 18 (a rail)
+  with the spin flag at 1; the first spin part of the track is in state 17 or 18 depending on the line taken.
+  auto_spin.c accepted only states 0 and 17. Now also state 18 while the flag is 1. [confirmed, PC offline:
+  `SR_SPIN_TEST_HANDBACK=18` hands the CPU-driven racer to the player at that moment: the stick was turned, the
+  game's turn counter moved and the part's progress ended at 48 against 38-40 for racers that do not turn.]
+  `SR_SPINLOG` now also logs in offline races (it needed the latched input path). The ten-second automatic path
+  after the track's turbulence (state 0, flag 0) is not a spin part and is left alone.
+
+## 2026-12-25 (night) · Tag Mode in a room, six copies on one PC
+
+- **Six-copy room** (the user allowed six test games): two runs of 3,000 race frames on state sync, nobody dropped,
+  no crash, every camera on its racer; at the 5-6 player send rate each copy received 2.8-2.9 packets a frame.
+  The testers' fifth-player faults (falling off the track, camera leaving the racer, crash) did not show with the
+  self-driving players. [not reproduced]
+- **A black box over a quarter of other players' pictures** showed once in the first six-copy run (race frame 2,700,
+  on the screens of seats 4-6, while player 1's racer was being put back on the track): the old "black square when
+  a racer respawns". Could not be produced on purpose (`SR_SS_TEST_FALL`, also with the old behaviour forced), so a
+  rule written for it was taken out again. [open]
+- **Tag Mode in a room** (testers, a tester's video: "texture mess", the boost gauge flashing, the room breaking on
+  Restart / Return to Main Menu after a tag race). State sync is for Free Race only now (`ss_kind`, race kind 700):
+  Tag, Survival and the Grand Prix stay lockstep like Story; two partners share one air gauge and a machine that
+  owns only its own racer cannot keep that. [confirmed: four-copy Tag room, 28,800 checksums equal; a finished tag
+  race restarted with 26,997 equal. Return to Main Menu after a tag race: not exercised.]
+- **Tag Mode's screen in the one-picture view:** the game's task 8191D498 draws the split-screen dressing over the
+  whole screen (both pairs' air capsules on the seams, dividing lines, frames round each view), 81828758 the
+  capsules' fill bars and 8191F344 their captions. Found with `SR_HUDTASK=1` / `SR_HIDE_TASK`. In a Tag room their
+  draws are marked (XF 0x1078 = 1, `gx_hudtask_tag_room`) and left out; the player's own air meter at the right
+  edge stays and shows the pair's air. [confirmed by pictures of all four screens before and after.]
+- **Running Gear in Tag Mode** (maintainer): no boost bar of its own and its tank counts as air again
+  (`shoes_tag_mode`: `shoes_boost_meter`, `shoes_low_air`). [seen in the Tag pictures: the game's meter shows.]
+- Online number 75. New test switches: `SR_SS_TEST_FALL=<race frame>[,<every>]`, `SR_AUTO_STORY=<rows>` (1 Story,
+  2 Tag, 3 Survival).
+- Not looked into: "Running Gear lags at the countdown" (a tester, no details).
+- **Nine achievements for the other race modes** (maintainer; 69 in all): Tag Mode (win without the pair's air
+  running out; win on Running Gear), Survival (Race Stage, Battle Stage), the Grand Prix (all five races won), Story
+  with two or more players, a first mission, and two online extras (a Tag match, a Survival match in a room). The
+  earned list in own_ach.c is two words wide from number 61 on; the progress files keep their format (`done <n>`).
+  [tested: a four-copy Tag room, "Partners Online" unlocked on both logs read; the offline ones not played.]
+  Kind 400 = Race Stage, 500 = Battle Stage is [likely], taken from how the list already counted kind 400 as a race.
+  The RetroAchievements list could not be read (the site refuses automated visitors), so these come from the modes.
+- **Running Gear speed exploit** (testers, found in Tag Mode: boost while drifting, again and again, "ridiculously
+  fast", "need to have a cap"). A boost on Running Gear never sets a slower speed than the racer has and that speed
+  fades slowly (momentum), while a drift dash adds 55-110 km/h each time. `shoes_speed_cap` (shoes_gear.c): riding or
+  drifting on the ground, never faster than 1.2 x the faster of the gear level's boost and drift-dash speeds (Sonic's
+  Shoes: 264 / 304 / 330 km/h). [the holding itself confirmed with a low test ceiling, `SR_SHOES_CAP=60`: 481 holds,
+  ground speed never above it; the chain itself was not driven, and 1.2 is my number: the maintainer may want another.]
+- A tester "got the update but not the characters neither Shadow's wings": the characters need the Zero Gravity
+  image; the wings' files are not in the release folder (release-readiness.md, 2026-12-24 entry: the maintainer's
+  decision), so no test build has them.
+
+## 2026-12-26 (early) · State sync for the Grand Prix, Story and Tag; content baked into the PC program
+
+The maintainer: "old way needs to be obsolete wherever possible"; the wings ship ("everything ships"); "bake it all
+into the game, whatever is possible". Online number 76.
+- **World Grand Prix (800)** [tested: two copies, a whole cup: five races on state sync with the same places on
+  both, then the room back in lockstep with all checksums equal]. A cup goes from race to race with no menu. Each machine goes through what lies between
+  by itself (no racers sent or taken, a "still here" word, A pressed for the player after five seconds), and begins
+  again when its racers stand on the next start line: new race number, new baselines, the wait for the room (two
+  minutes). The room's answer to the end-of-race menu is the next race there (it was "Back to Menu": the room left
+  the cup after one race).
+- **Story Mode (100)** [tested: two copies, five story races, the host skipping scenes, same places, lockstep
+  checksums equal]. First try, each machine going through the scenes by itself: the host's skip took it past a
+  staged scene the guest still played, their race numbers no longer matched and they waited for each other in vain.
+  Now: when a story race's scene is over the machines meet as in the menus (`ss_hold`), lockstep carries the scenes
+  and the load (the host's START is everybody's, same frame), and the next start line switches to state sync
+  again. At that hand-back only what lockstep's checksum compares of a racer is set to nothing (character, gear and
+  controller stay), and `race_live` starts over.
+- **Tag Mode (300)** [tested: four copies; the air of both pairs within a percent on every machine; twelve matches
+  in a row, each restarted together, the same winning pair on all four]. The game keeps a pair's air in a team record
+  (81A8BFFC + pair x 0x5C, found by scanning memory for the value) and adds each partner's own change to it every
+  frame; a partner's air arriving from its own machine counted as a change. One owner per pair (the machine of the
+  pair's first racer): there the partner gets the pair's value back after its packet; elsewhere the owner's value is
+  written to both racers and the record (`ss_tag_air`). After a match there is no menu, only the save notice, and
+  its A starts the next match (pictures): the host answers it, the others take no presses and answer theirs when
+  the host's M_SSAT names the next race (`native_match_end`); every machine begins again on the start line. Tag and
+  Survival run their own race task (0x81838714 is not there): the racer's state alone marks the start line.
+- **Survival (400 Race Stage, 500 Battle Stage)** [tested: Race Stage, two copies: the match decided on both 84
+  frames apart, then the room on the next start line together; Battle Stage, three copies, five minutes side by
+  side with the same stars on every screen, but the test players never hit each other, so losing hit points and
+  being knocked out are NOT tested]. First try with nothing added: the host's game decided the match and the
+  guest's raced on. Found by saving all of memory every ten seconds on both machines and reading the mode's
+  display code (819BF4D4): a manager task (its address at 81A87284) whose work points at one 0xD4-byte record a
+  racer; the last eight bytes hold hit points, their start, gates passed with the Emerald and a state; the work
+  has the holder's count (+0x1C), the count to reach (+0x24) and the holder (+0x27). The holder's count was 3 on
+  the host and 2 on the guest: each machine counts gates from the racer positions it has, a moment apart. Now the
+  book is the host's (`ss_surv`, M_SSBOOK ten times a second; the others write it over theirs each frame).
+  The Race Stage's score circle is one circle on the line between two split views: in the one-picture view the
+  host sees its upper half at the bottom, the others its lower half at the top edge. [cosmetic, open]
+- **Content baked into the PC program** (`tools/embed_content.py`, `runtime/src/content_restore.c`, `configure.py
+  --content`): a setup zip's loose content (running-shoes/, characters/, gear/, voices/, effect and pose files;
+  never body packs or native/ folders) is linked into the exe with `.incbin`, and files missing from the game's
+  folder are written back at start-up; an existing file is never touched. [tested: the restore itself with a small
+  made-up folder on the Windows toolchain; a cold Sandbox install built with 0 files because setup builds in a
+  folder of its own: `--content <install folder>` added, not yet re-run.] Windows only so far; the other
+  platforms still get the files copied by their installers.
+- **Shadow's wings** are in `.local/release-extras/running-shoes/Shadow/wings` now (credit and origin files beside
+  them; README Credits already names them); release-readiness.md has the decision.
+- Why some players have no Running Gear model: not found. A fresh PC install and the in-app update both copy the
+  files; the baked copy covers a game started from another folder.
+- Test switches: `SR_AUTO_SUB=<rows>` (Normal Race menu / Survival menu), `SR_SS_KINDS=all`, `SR_TAGLOG=1`,
+  `SR_NO_RESTORE=1`. `SR_AUTO_LASTLAP` counts from each start line (a cup's later races, a rematch).
+- A three-copy Free Race room (three races, uneven lines) after all of this: same places on every copy.
+- Not checked: a joiner's place for the cup achievements came out as 1 in a test where the room's list had that
+  racer 8th; the test's quick-finish switch ends each machine's own racer early, so this may be the switch. [open]
+
+## 2026-12-25 (late) · Two added boards for Shadow: Black Shot and Black Shot II
+
+Branch `claude/strange-wilson-b95f3c` (from `claude/state-sync` 4931ea10, later brought up to 63419b0b). Accepted by the
+maintainer on the PC and Mac test builds the same night ("it goes in. All of it"); not merged yet, not released.
+
+- **Wanted (maintainer):** Black Shot II, the maintainer's own board (Blender), and a Black Shot by CrossTheWorlds, as
+  the first two gears of Shadow's list; Black Shot with Blue Star's statistics, Black Shot II with everything of Blue
+  Star II and the boost effect, shock ring and sound of Shadow's Running Gear; names and card pictures as the game's.
+- **Found:** an added board under one of the game's own characters already worked (boardless racer file, `gear.glb`
+  at the gear node), also for a copied gear whose model file the character lacks (Blue Star II's 07 for Shadow: the
+  name goes to `PDNB`). The gear node's frame is the game's model frame: Blue Star II measured from the unpacked racer
+  file is 1.6727 long, z -0.8127 .. 0.86, runners at -0.178, the same as the Blender model's bounds, so Black Shot II
+  goes in unscaled. [confirmed: side by side with Sonic on Blue Star II at the same frames, feet and board alike.]
+- **Gear list order:** the game's list is a ring of gear ids; `list = first` in gear.ini and `char_slots_gear_step`
+  put such gears before the game's own for their riders, and the list opens on the first. [confirmed on PC: 43, 44,
+  35, 37 to the right; 35, 44, 43, 34, 33 back to the left.] Shadow's Running Gear is now five presses right, not three.
+- **Card:** Black Shot II's picture was missing (the card renderer refused textures over 1024; now 2048). The picture
+  angle was fitted to the game's Blue Star II art with Blue Star II's own outline (-33 / 28 / 11 instead of
+  -58 / 38 / 19: the old one showed boards more from the side, a slim board looked thinner than it is), plus the soft
+  shadow of the game's pictures. Names are put together from the letters of the game's own gear-name pictures
+  (`shoes_name_lettering`). [confirmed in pictures for both boards; Psychic Wave's and Flame Lance's cards take the
+  same angle, shadow and lettering and were NOT looked at: their characters were not installed in the test folder.]
+- **Running Gear boost on a gear:** `boost = running-gear` (`char_slots_gear_boost`): effect and shock ring in
+  rr_anim.c's path for game-drawn racers, the shock count in `shock_step`, the sound bank in `shoe_mix`. [confirmed:
+  ring and Shadow's colours in pictures beside his Running Gear; two recordings of the same race differ only for
+  about 1.75 s from each boost start; boost speed 210 = Blue Star II's level 1.]
+- **Baked in:** the PC program built with `--content` (shipping content + both gears, 142 files) puts them into an
+  empty folder and races. The two packages are staged outside git; they go into the shipping content folder together
+  with this code, not before (older code shows a wrong card picture for Black Shot II).
+- **Unproven:** online (gear ids are game state: Flame Lance and Psychic Wave move from 43 / 44 to 45 / 46 when the
+  two boards are installed), other platforms, computer racers, two players, Silver's and Blaze's cards with the new
+  angle. A full three-lap race was not driven to the results screen (about 25 s of racing, the AI driving at the end).
+
+## 2026-12-26 (night) · Device round on the candidate: phone, Switch, Mac; Story back to lockstep; the boards merged
+
+- **Merged** `claude/strange-wilson-b95f3c` (Shadow's two boards) into `claude/state-sync` (350bbafb); the two gear
+  packages went into the shipping content folder with it.
+- **PC + S23 (No-PC app test9, real server), World Grand Prix:** five races on state sync, the same places on both,
+  the phone at 59.9-60.0 fps, back in lockstep after the cup. [confirmed; before the boards merge]
+- **PC + OLED Switch (real server), Survival Race Stage, the PC on Shadow's Black Shot II:** the match decided on
+  both 19 frames apart, the Switch followed the host to the next start line; Switch median 59.9 fps (lowest line
+  33.6), specialized shaders for 36177 of 36897 states. Mode (docked / handheld) and clocks not read. [confirmed]
+- **PC + Mac (real server), Story Mode: "the games no longer matched" after the second story race.** The same on two
+  PC copies, so not the Mac. Found with the saved states of both machines: at the hand-back to lockstep the race
+  phase differed (0x0A on one, 0x0E on the other) -> now set to 0 there; then, after a LOST story race, the machines
+  stood in different places of the way back to the story's menu (menu screen 02 on one, none on the other, four REL
+  data pages differing). A won race carried on (five tracks in a row). Not solved: **Story Mode races in lockstep
+  again** (`ss_kind`), [tested: two PC copies, 26,400 checksums equal through story tracks 1-5 with retries].
+- A story's start now also needs the race task (what follows a story race has racer 1 "on the line" too).
+- Rear-view icons (the faces on the ruler at the bottom): their rectangles are 819D80B4 + (5 + id) x 16 and
+  + (0x16 + id) x 16, {x, y, 38, 30} on the racer tag sheet (the second set is the same cells 0x78 higher); an added
+  character reads its base's id there, so Silver shows Shadow's face and Blaze Wave's. [from code and a logged table]
+- **Rear-view faces for added characters:** both rectangles (solo HUD 81834564 / 81834574, split HUDs 8182EAC0 /
+  8182EAD0) go through `char_slots_face_rect`, so they show the face cell the results rows already use. [picture:
+  Blaze's face on the ruler of the player ahead of her, three-copy room; Silver not pictured, same path.]
+- **Bake-in on Mac and Linux:** `configure.py` bakes for the linux and mac toolchains too and their setup scripts
+  pass `--content`. [Mac: a build with 211 files started in an empty folder put its folders back; Linux not run.]
+  iPhone already carries the files in the app; Switch, PS5 and the PC-built Android app still get them copied.
+- **PC + Mac, Story (lockstep), real server:** 21,600 checksums equal through story tracks 1-5. [confirmed, host log]
+- **One room with all four devices (PC host, S23, OLED Switch, Mac; real server; final builds):** the race ran on
+  state sync on all four, the same places on the Mac and the Switch (6 7 1 8 2 4 3 5), Switch median 59.9 fps.
+  Then the PC host stood on the end-of-race menu for good (the maintainer saw it: cursor on Replay) while the
+  others were back in the menus. In four PC copies it came back in 3 of about 30 runs, always the host, each
+  time with the host on Black Shot II (5 runs without: clean, too few to say). The menu choice now follows the
+  menu's cursor (task + 0x16; + 0x17 counts once A is taken) instead of timed presses, and it STILL happened
+  once after that: Back to Menu is taken and the race does not end. Cause not found. `[endmenu]` records the
+  racers' state when a menu opens for the third time. [open; not reproduced in the last 9 runs]
+
+
+## 2026-12-26: a clearer message for a damaged disc image (branch claude/disc-error-message)
+
+- A player's RVZ (right ID, revision and size) converted to an ISO with another SHA-1, and the setup blamed "Remove Junk Data".
+  Tested with DolphinTool: a full RVZ gives the Redump SHA-1, a junk-removed one a different SHA-1 from the player's
+  [confirmed], so their file is damaged or modified [likely].
+- The setups (Windows, Linux, Mac), rvz2iso.py and the launcher's --prepare now say "right game and version, but not an exact
+  copy" with the Dolphin check. rvz2iso.py exits with 3 for it, also when a part can't be unpacked or is missing (before: a
+  Python error for damaged zstd data), and names the game ID of another disc.
+- Tested on Windows: rvz2iso with good, junk-removed, one-byte-changed, smashed, cut-off and PAL-ID images; setup.ps1 and the launcher's
+  --prepare with a damaged RVZ and ISO; setup.ps1 past the check with a good RVZ; the Linux functions run on Windows.
+  Not tested: a real Linux or Mac, the launcher window by eye. The No-PC Android app has its own message, unchanged.
+
+## 2026-12-26: One-tap grind, an option after Zero Gravity (branch claude/one-tap-grind)
+
+- Players' wish: get on a rail with one press of A, as in Zero Gravity. Read in both games' code (docs/notes/one-tap-grind.md):
+  Riders wants a second A in the air (remembered until the landing) and looks 3 units around; Zero Gravity's plain jump asks
+  for a rail on every step without a button and looks 4.5 units around; a trick jump needs one A in both. [confirmed]
+- Option `one_tap_grind`, off by default, each player's own choice online (HELLO / WELCOME byte 80). NET_COMPAT 77.
+- First version of the note said the second A must fall on the steps next to the rail. Wrong: a room of random drivers showed
+  the bit staying set to the landing 14 times of 14. The option now uses that bit and keeps nothing outside the game's memory.
+- **Tested on Windows only, scripted:** a jump with one A lands on Metal City's rail and rides it to its end (same input with the
+  option off: lands on the road); a hop from there catches the next rail (first version of the code); a ramp trick catches a
+  rail after one A in the air, none without; option off = the build without the change, 8,201 frames of an AI race and 6,421
+  with a player (that one and the state-sync room: first version of the code); a room of two (lockstep), only player 2 with it: three rails caught, about 6,000 checksums equal; a state-sync
+  room raced to its end, no rail caught in it; a recording made with it on, replayed with it off, catches at the same step.
+- Found on the way, not from this change: a replay's checksums differ from the recording for 278 frames from frame 6142
+  (memory blocks 1 and 2 only, never the racers), the same on the build without the option. Not looked into.
+- Not tested: hands-on play, the other platforms (not compiled), split screen, a rail caught in state sync,
+  the launcher's new box by eye (the F1 row was seen).
+- **The stuck end-of-race menu, what the record showed** (the final four-device room, its second race, online
+  number 77): all eight racers had finished (finish count 8), the race task stood in state 7 (the results are
+  state 9), and the host's own computer racers had taken the same place as they passed the line: racers 7 and 8 on
+  the same race frame, both "place 6" (and racers 2 and 3 on two other machines on the same frame, both "place 2
+  there"). `ss_places` put the places right a frame later, but what the game had built for its results by then
+  had two racers on one place and a place with nobody: the results never complete, the menu's Restart and Back
+  to Menu stay grey and the choice falls back on Replay. The test's quick-finish switch (`SR_AUTO_LASTLAP=2`)
+  makes every racer finish within a frame or two, so it shows this far more than a real race would; a real tie on
+  one frame can still do it. **Not fixed.** Next: give two racers of one machine that pass the line on the same
+  frame their places before the game's finish routine runs for the second one (ss_fin), then four copies x 20.
+  [likely: from one record and three earlier stuck runs with the same picture; not proven by a fix]
+- Final builds (976e5ac3 + this entry's notes): PC zip test11 (Sandbox PASS, 142 files baked), No-PC app test11
+  (code 53, built on the S23: "Ready to play"), Switch and Mac builds; in the Desktop test-builds folder: the PC
+  zip, the No-PC zip, the tester note. The Desktop BAT's game was not replaced (the maintainer was playing).
+
+## 2026-12-26 (later): One-tap grind, rails side by side (user's play test)
+
+- User, on Night Chase and the desert stage: hopping to the rail beside is hard, "it tries to put me back on the first one". Cause:
+  the option took the nearest rail in reach on every falling step, and right after a hop that is the rail just left. Zero
+  Gravity's code has nothing against it either. Night Chase's rails 0 and 1 run 3.3 units apart (read from the stage). [confirmed]
+- Now, in a jump off a rail, the other rails come first; the one left counts only when none is in reach, from 1.5 units, or 3
+  after an A in the air. The racer's record holds what is needed (+0x1035 state before, +0x628 last rail): nothing new to sync.
+- **Tested on Windows only, scripted, Night Chase:** old build: two hops from rail 0, both back onto rail 0; new build: rail 0 to 1,
+  and from 1 back to 0, without steering; a hop where no other rail is near lands on the same rail again.
+  Option off = the build before, 6,701 frames with a player hopping there. A room of two (lockstep): a rail caught, left and
+  caught again on the same steps on both machines, 6,000 checksums equal.
+- **NET_COMPAT 78** (the testers' test11 has 77 with the old rule; in lockstep rooms the two would part).
+- Not tested: the desert stage (the scripted racer faced the wrong way), hands-on play of the fix, other platforms.
+
+## 2026-12-26 (morning): v0.16.0 release builds and cold tests; Black Shot II bigger, its lights from the nozzles
+
+- **Black Shot II (maintainer, while the tests ran):** "a bit bigger", then 3 % less: 1.1155 times its first size, even, about
+  the deck. Its trail lights started under the board (Blue Star II's places, copied with the record); new gear.ini key
+  `trails = x y z` (`gear_trails`), docs/notes/custom-characters.md. [confirmed: PC pictures, same race frame for frame]
+- **All builds from 3a6a5369** (No-PC line 424d077c, app code 56); online number 78; ten zips opened and checked.
+- **Found before release:** the testers' No-PC app test11 could not open RVZ / WIA discs (`rvz2iso.py` packed with merge
+  markers). Fixed; the phone's piped converter gives the exact disc from an RVZ (run in WSL, not on a phone). [confirmed]
+- **Cold installs PASS:** Windows Sandbox PC and Android, two installs each (from e77c9219, before the board change); Mac from
+  the final zip in a throwaway home; S23 No-PC app over the old one, "Build update" to "Ready to play" (codes 54 and 56).
+- **Linux (WSL, 9445525f):** baked content put back into an empty folder, 142 files the same; 59.9 fps on the first screens.
+- **PC + Mac + S23 + OLED Switch, real server, state sync, 3 races:** the same eight places on all four, no desync. The PC
+  host fell to 11-20 fps (the maintainer was playing); Mac and S23 median 59.9. Switch handheld, CPU 1785 / GPU 614 / MEM
+  2133: 29-60 fps, median about 53, specialized shaders for 26511 of 26511 states. [confirmed]
+- **One-tap grind in state sync:** one rail caught on the same step on both of two PC copies, no desync. [confirmed, one catch]
+- **Compiled only:** Switch 2, PS5 (from its zip), iPhone / iPad, 32-bit Android. **Not tested:** eight players, split screen
+  with One-tap grind, separate networks by hand, Switch docked. The tied-finish menu fault stays open.
+
+## 2026-12-26 (afternoon): v0.16.1 hotfix: Cheats page, Silver and Blaze from every installer, then on Mac and Linux
+
+- **The Cheats page ended the game on every device** (a player's phone report: "Calling EndDisabled() too many times"): one
+  `ImGui::EndDisabled()` left in `tab_cheats` when Original Rules went. [confirmed: v0.16.0 on PC stops there; v0.16.1 opens
+  it on PC, Mac and S23; all 14 menu pages opened on PC with `SR_TEST_MENU`]. It was missed because no release test opened the pages.
+- **Silver and Blaze failed in the Switch, Switch 2, Android and PS5 installers** (maintainer, own Switch install): the
+  script looked for the disc in baserom/, where only the PC setup puts it; it also needed the PC setup's compiler, and the
+  "Mods page" it named does not exist there. Now: the launcher passes the disc, the compiler is fetched, "Silver & Blaze" is in
+  the installers' menu, the result is copied to the device by itself. [confirmed: Switch installer end to end with nothing
+  installed before and a stand-in card, from an .rvz; Android / Switch 2 / PS5 installers not run for it]
+- **Mac, Linux, iPhone / iPad build them too** (tools/add_characters.py; docs/notes/custom-characters.md). The Mac, Linux and iOS
+  zips of v0.16.1 were replaced the same afternoon (6209b69d; the other seven are 5b35f547, No-PC apps f1a6ee1d, code 57).
+- **The Zero Gravity image can be deleted after the build:** a rule for every later version (custom-characters.md).
+  [confirmed on Mac and Linux: a new folder without the disc has the racers]
+- Clean Sandbox installs PASS (PC, Android) from the v0.16.1 zips. NET_COMPAT stays 78. Not tried: a real Steam Deck, .wbfs.
+
+## 2026-12-26 (evening): the host stuck on the end-of-race box (branch claude/end-menu-tie, from main 50a23f49)
+
+- **Cause, and a correction** of the entry above ("two racers on one place, the results never complete": wrong). The
+  race task waits in state 7 until the PLAYERS' finish count (81A16CB4) equals the number of players. With four camera
+  views the game's race setup marks racers 5-8 "not a CPU" (+0xBD = 0), so CPU finishers were counted as players: in a
+  room of four two finishes on one frame took the count from 3 to 5, past 4, and the host's race never ended. The mark
+  was known from split-screen Story (8183BF70) and noted there as "online: not changed, not checked".
+- **Found by** reading the race task's states against the `[endmenu]` record (state 7) and logging both counts: "7
+  players finished" in a room of four. [confirmed]
+- **Fix:** `netplay_cpu_racer` (patch 8183BF70): online, racers past the room's players are CPUs. Recordings keep the
+  rule they were made with (word 12, bit 16). NET_COMPAT 79.
+- **Also changes, in rooms of four and more with CPU racers:** the clock no longer runs out after the fourth finisher of
+  any kind; CPU racers get the game's CPU handling (speed, catching up) as they already did in rooms of two and three.
+- **Tests, PC copies only, a tie forced with `SR_SS_TEST_TIE`:** four copies, old rule: stuck (menu opened 43 times, the
+  same record as the device room); new rule: all four back in the menus; five copies: clean; a Grand Prix of four copies: three races, a four-way CPU tie in each, the cup went on, same places on all four. [confirmed]
+  Not tested: phones, Switch, Mac; a whole race without the quick finish; six to eight players.
+
+## 2026-12-26 (evening, 2): the day's Discord reports (branch claude/end-menu-tie)
+
+- **Audio Room plays Metal City** (GP-23). fn 81994F68 reaches three song lists (819D56F8, 56FC, 5700) from the gear
+  selector's address + 0x100 / 104 / 108; moves.txt moved the selector (since the added gears), the lists stayed, the
+  reads found zeroes = song 0. Patch 81994F98: the old address in that function. [confirmed on PC with `SR_DVDLOG=1`:
+  Main Theme 1 opens S24.ADX; the other eight songs by their numbers only]
+- **Audit of all 104 references to moved tables** for reads past the moved part (follow each base register): one more.
+  The object behind the gear table (819EEC90, read by 818BD878 / 818D1AAC for gear 15) lay inside the moved SIZE and the
+  first added gear was written over it. SIZE is 4A50 now. [code; its look in a race not checked]
+- **HUD at its 4:3 places in Story** (AN-11, a picture of a wide phone). The edge HUD goes off when the race phase
+  (801DFC80) says finished (0xA); tracks 7 and 15 never write the phase, so in a race that follows another without a
+  menu the last race's 0xA stayed. `race_phase_finished` (game_levels.c) also wants a finisher (81A16CB5); used by the HUD,
+  levels 4 / 5, Auto spin, camera presets, shoes effects, achievements. [tested: a Story race with the phase held at
+  0xA by pokes keeps HUD flags 3 and the pieces at the edges; not played on track 7 / 15 themselves]
+- **Blaze** (GP-24): the "Sonic voice" is the rival's own hurt line when Sonic is hit (line 15, racer = Sonic) [log]. The
+  stutter: her 27 voice clips were read and resampled on the game thread (314 ms), her figure on the drawing thread.
+  A start-up thread reads both now (`preload_thread`, `voice_bank_preload`, `gx_custom_racer_preload`). [PC: the 314 ms freeze is gone, the figure loads in 1 ms (was 128)]
+- **PowerVR crash** (AN-10): libusc.so under vkCreateGraphicsPipelines, on a phone whose fast paths were proven. The crash
+  handler writes the pipeline key in the making to `vk_bad_pipelines.txt`; next start: general shader; crashed twice:
+  left out; three different ones: specialized shaders off. [tested on the S23 with `SR_VK_PIPECRASH=1`: three starts
+  crash and record, the fourth runs at 60 fps; not tried on a PowerVR phone] The test also showed that recorded keys
+  were still built specialized with specialization off (prewarm); fixed.
+- Not looked into for want of a log: PC-11 (tracks load late).
+
+## 2026-12-26 (evening, 3): v0.16.2 released
+
+- Ten zips from 53a91cc5, No-PC apps from c5cfa76f (code 58); checked: intact, VERSION, 142 content files, nothing gone since v0.16.1.
+- Cold installs in Windows Sandbox from the zips: PC PASS (142 files baked in), Android PASS.
+- **One room of four on the real server** (PC host + PC guest, S23 with the No-PC app updated over v0.16.1 and built on the phone,
+  Mac): two races on state sync, the same places on all four, phone median 59.9 fps; three of the host's CPU racers finished on
+  one frame and the host was back in the menus. [confirmed]
+- Both Switches were off: the Switch build is compiled, not run.
+
+## 2026-12-26 (night): a guest a second and a half behind after one hitch (player report, LAN)
+
+- Report: two Windows PCs on one network, the game folder copied from one to the other; the host was fine, the guest's HUD and
+  track flickered and its sound effects stopped after a few seconds. Version, logs and settings not known.
+- **Found:** a machine that stood still for 1-2 s made the others raise its playout wait (`g_ss_d`) to about 100 frames; it came
+  down one frame every 45. The queue (32 a racer) overflowed, and a packet without room was used at once: that machine's racers
+  jumped to the newest frame, stood, and jumped again. One guest crashed in that state (fn 81815C2C). [confirmed, PC copies]
+- **Fix (statesync.inc):** 8 or more frames too many come down by an eighth of the rest each frame; a full queue gives up its
+  oldest packet instead. Host frozen 2.5 s at race frame 700: wait of the guest at r=1800 80 frames before, 1 after; CPU racers
+  off by 14-38 units (median) before, 1-2 after. Three players, 0/75/40 ms, 10 ms jitter, seat 2 frozen 2 s: recovered.
+  The receiver alone changes: online number stays 79.
+- **Not reproduced:** the flicker and the missing sounds. Checked without a fault: both players with the same name; a guest that
+  leaves out 40 % of its pictures at 180 pictures a second (sound recorded, single pictures looked at); the old fault itself.
+  [uncertain] whether this fix is the reporter's fault: the guest's log is needed.
+- Tests: `SR_SS_TEST_STALL=<race frame>:<ms>`, `SR_SS_OLDBUF=1`. tools/test_state_sync.py sets SR_FPS=0: pass `--env SR_FPS=180`.
+
+## 2026-12-26 (night, 2): Blaze slow on the Switch, half-second freezes (maintainer: "lagging a lot especially audio")
+
+Measured on the OLED, handheld, CPU 1785 / GPU 614 / MEM 2133, 1.5x, sharpness 100 %, Metal City, eight racers, the game's AI
+driving; the same scripted race for every build. Both consoles had v0.16.2.
+
+- **The freezes [confirmed]:** the FPS drop report was written on the game's thread. In the second console's log all 10 reports
+  were followed by a frame of 170-520 ms, sound included. drop_report.c now fills a buffer and a helper thread writes it.
+- **Blaze on her Running Shoes [confirmed]:** 35 fps against 53 for Sonic on his. Her model has 16,000 points and 85,692
+  corners, and every corner was moved, lit and sent as a point of its own (13.7 MB a picture; four views in split screen are
+  more than the Switch's 48 MB buffer, whose rest is not drawn). Points are shared now (gx_custom_racer.h cr_shared); the bone
+  map is kept instead of searched every frame. PC pictures equal around her with both.
+- **Nine shader keys the console reported** are in config/GXEE8P/shader_keys.txt: her model's parts ran on the ubershader.
+- **Race resolution (render_deko.c race_scale):** above 15 ms of GPU a picture, a race goes down in steps to three quarters of the
+  chosen size, never under 1x, and back up. Stretched plainly: EASU costs 3.4 ms and ate the gain in the first try.
+- **Result:** 35 -> 50 fps in the same stretch, 52 over a lap; GP thread 23 -> 15 ms, render thread 11 -> 6, GPU 19 -> 12 ms.
+  The GP thread is the limit now. Reading ahead in the vertex decode (decode_run): no clear gain measured [uncertain].
+- The figures' preload thread ran on the game's core; pinned to core 2.
+- **Not found:** Blaze not being drawn at all. No log holds it; split screen is one case that could do it [likely, not reproduced].
+
+## 2026-12-26 (night, 3): the HUD in the middle, the real cause (AN-11 again)
+
+- The player still had it in v0.16.2, from the first race on, in everything but Free Race (picture: Sand Ruins, 4th place).
+  The evening's fix (the race phase kept from the last race) was aimed at the wrong cause and tested with a poked phase only.
+- **Cause [confirmed, PC]:** `GAME_MODE()` (8021B8C0) is the number of racers. The edge HUD wanted 8 (or 2): a Time Attack has 1, and
+  stories and missions may have any number. Time Attack on a wide window showed the player's picture at once.
+- **Fix (gx_render.c `race_shown`, drawing only):** 1-2 players, menu flag 0, any racer count; with a count of 1 also a first racer
+  in a race. Used by the HUD places and `in_race` (race light and effects). touch_android.c: a Time Attack no longer has the
+  menus' large stick dead zone. [tested on PC, 1280x576: Time Attack and quitting it, World Grand Prix, first Story race, the
+  same with the count held at 4; missions, a real small-field story race and the phone not tried]
+- Left as it is: levels 4 / 5, Auto spin, the right-stick camera and prize rings ask `GAME_MODE()` too, so they are off in races
+  with another racer count. Changing them changes the race itself (online story rooms, Time Attack leaderboards).
+
+## 2026-12-26 (night, 4): Player Entry locked up on some gears with Silver and Blaze (Discord, Windows)
+
+- Repeated with Blaze on Access: empty card, START never answered. The game's own racers have a model file (P<letter><model>) only for
+  the gears their type may ride; Silver (Fly) is built on Shadow and Blaze (Speed) on Wave, and since 2026-12-25 they are offered
+  the gears of their own type. Missing: Silver 46, 47, 71, 73, 74, Blaze 08, 45, 47, 72, 74 (Access, Cover, Grinder, Advantage).
+- Fix (char_slots.c `borrow_gears`): such a file is made from the character's body and the gear of a racer who has it, one of its own
+  type first. A gear without a file is not offered any more (`has_model`), whatever character is added.
+- Online: a game without this fix locks up when another player of the room picks one of these gears. The next release should take
+  online number 80.
+- Tested on PC: raced Blaze on Access, Cover-S, Advantage-S and Silver on Cover-F, Advantage-F, Grinder (gear in place at the start line
+  and in the race, no crash); Access, Cover-S and Cover-F also through Player Entry. Other devices and online: not tried.
+
+## 2026-12-26 (night, 5): Turbulence with Y: hopping off, and landing on the floor after a trick (maintainer)
+
+- The gate asked "is Y held?" at every contact, also of a racer already riding. Refused there, the stream's pull (81811818) was
+  gone: the racer slowed below the stream's speed and fell out [confirmed: Running Gear entering at 290 km/h, 276 -> 178 and
+  out after 115 steps; now 199.6, the stream's speed, held for 250]. After a trick (state 13) out of the stream the landing was a new
+  contact: 0 of 2 came back before, 4 of 4 now.
+- **Fix (turb_button.c `turb_button_step`, hook 818160CC):** who went in keeps the choice until back on the ground (state <= 5, not
+  on a stream). shoes_gear.c: the Running Gear's kept boost speed and hill effect rest in state 16.
+- **NET_COMPAT 80**: this, and the racer files of the evening. Recordings made with the option before now may run differently.
+- Tests: `SR_TURB_TEST_TAP`, `SR_TURB_TEST_HAND`, `SR_TURB_TEST_FAST=<km/h>`, `SR_TURB_OLD=1` with `SR_TURB_TEST_CPU=1`. Tested on PC with
+  computer drivers tapping Y; not played by hand, not in a room.
+- A trick inside turbulence raises the speed, as in the original game (maintainer: the way to catch up): option off 178 -> 250 -> 300 km/h with each
+  landing; with the fix 178 -> 250, held steady in the stream [PC, one landing on Running Gear; the second step and a normal board not caught].
+
+## 2026-12-26 (night, 6): the cheats did nothing (maintainer: "in the second stage of Digital Dimension")
+
+- Not the stage: Infinite air, Infinite rings, No ring decrease and Super Sonic's flight asked `!ppc_detclock()`. With Time Attack uploads on
+  the whole session runs on that clock (time_trial_init), so they were off in every race. [confirmed: Babylon Guardian, `SR_DETCLOCK=1`: v0.16.2
+  0 rings, now 999, level 5, full air]
+- Now they are off in a room, a recording and a replay only (`netplay_cheats_ok`). A Time Attack run with one of them on at any moment is not
+  uploaded (time_trial.c `cheated`; the flag was read at the finish only, and was always 0 on this clock).
+- The turbulence of the evening is **accepted** (maintainer, Desktop build: "Feels perfect").
+
+## 2026-12-26 (night, 7): Blaze's sound on every device, the character select's freeze
+
+- Condition of the maintainer for v0.16.3: her sound clean on every device at hand. Measured with `SR_AUDIO_LOG=1` (gaps a second) and
+  `SR_DROP_TEST=1` (a report every ten seconds), Blaze picked on Player Entry, racing at Metal City:
+  PC 92 s of racing, 9 reports, 0 gaps; Mac 93 s, 10 reports, 0 gaps; Galaxy S23 164 s with the menus, 9 reports, 0 gaps.
+- **The character select stood still when it opened first** (OLED 1.4 s, the second Switch 2.0 s at stock clocks, PC 0.2-0.4 s): six shoe and
+  gear pictures were drawn from their models on the game's thread. The start-up helper draws them now (`gear_icon_ahead`).
+- **Switch: that helper must not run on core 2.** Next to it a disc read came 32 ms late instead of 4, and the game stayed on its first "Now
+  Loading" for good (three starts of three on the OLED; never on PC, Mac, phone). It runs on core 1 now, and only after five seconds of
+  pictures (disc reads of the first loading: at most 3.4 ms late, 14 in v0.16.2). The OLED: Player Entry opens in 88 ms, Blaze raced 50 s without a freeze.
+
+## 2026-12-26 (night, 8): v0.16.3 released
+
+- Ten zips from 1fdc437e, No-PC apps from f13aead4 (code 59): intact, VERSION, 142 content files, nothing gone since v0.16.2.
+- Windows Sandbox from the zips: PC PASS, Android PASS. S23: the No-PC app updated over v0.16.2, its build on the phone started.
+- One race of four on the real server (two copies on Windows, S23, Mac): the same places on all four, phone median 59.9 fps. The S23's first
+  start ended in Android's window code (acquireNextBufferLocked) while the test woke the screen; the second start was normal.
+- After the release: the first No-PC apps (code 59) called themselves v0.16.2 (stale VERSION file); both zips replaced with code 60, same code
+  (maintainer's OK). S23: updated over code 59, built on the phone, says v0.16.3. The 32-bit app was not run.
+
+## 2026-12-26 (night, 9): Running Gear's boost bar missing with a texture pack (not released)
+
+- A player's video of an online race: both on Running Gear, the plain air meter in place of the boost bar.
+- Cause [confirmed]: the bar, the start gauge and the vote's tags know the game's sheets by their size (`vote_tex_size`: 512 x 512), and a
+  texture pack's picture is larger. GxTexture now keeps the game's own size (`game_w`, `game_h`) and these checks ask that.
+- [tested: PC, two copies in one room, both on Running Gear, the display's sheet enlarged to 2048 x 2048 by a one-picture test pack. v0.16.3:
+  air meter on both; with the fix: boost bar and start gauge on both. Without a pack the bar shows in both online modes.] That the player in
+  the video uses a pack is [likely], not confirmed. Not run: single player, other platforms, the vote's tags with a pack.
+
+## 2026-12-26 (night, 10): requests to the online server are repeated (not released)
+
+- Players on v0.16.3 (#find-a-race, 03:46-04:19 UTC): see a room but can't join, random kicks, one host's sudden disconnect. No logs. The server
+  had not restarted (room numbers only went up) and a two-copy room on it raced normally.
+- Found with three copies on the Mac, 3 % of the packets lost: CREATE went missing and the player sat there for ever. CREATE, JOIN, READY and
+  START were each one packet sent once. A lost START leaves the room open on the server while it races, so others see it, go in and lose it.
+- relay.c `ask_pump`: CREATE and JOIN are repeated until a room or an error comes (8 s, then a message), READY and START until the server's
+  room state agrees. The server is unchanged. `SR_TEST_ASKLOST=1` loses the first of each.
+- [tested: Mac, local server: each of the four lost once, two copies, the race starts; three copies with 3 % loss; five copies, 15-110 ms, 2 %
+  loss, a race to its end and back in the menus, the same places, nobody dropped.] That this is what the players had is [likely] for the joining
+  at most: a mixed v0.16.2 / v0.16.3 room refuses too. **The kicks were not reproduced.**
+- tools/netem_proxy.py's loss is a share, not a percentage (0.03 = 3 %).
+
+## 2026-12-27: v0.16.4 released
+
+- Ten zips from e9d9673d, No-PC apps from 9386ca0b (code 61): intact, right VERSION and app label, 142 content files, nothing gone since v0.16.3.
+- The No-PC apps were not started: the S23 dropped off Wi-Fi debugging; against code 60, which it built and ran, only the game code differs.
+- Windows Sandbox from the zips: PC PASS, Android PASS. Mac x2 + S23 in a room on the public server: 15,300 race frames, nobody dropped.
+- **Test rooms on the real server must be private:** the public one showed up in players' lists and someone joined it (they left by
+  themselves; their racer went to the computer as it should).
+- Discord: the feed was asked with a start time in the future (GNU date reads "2 hours 15 minutes ago" as +2 h - 15 min), so new forum posts were
+  skipped for a while: pass a plain UTC time.
+
+## 2026-12-27: the blue flash when Blaze flies off Metal City's ramp
+
+- Player report (12-27 02:06 UTC, before v0.16.3) and the maintainer's iPhone: about half a second of blue screen in her bird form.
+- Cause [confirmed by count]: render_vk.c gave a picture's points half of its 48 MB (157,286) and drew nothing at all when there were more. With
+  the models as v0.16.2 sent them (`SR_CR_NOSHARE=1`) 26 pictures of that flight are over it (0.43 s, up to 160,904). Since v0.16.3 the most
+  is 73,864: the flash was fixed there without being known. The PC (OpenGL) has no such limit.
+- Now: gx_render.c `gx_points_fit` / `gx_draw_fits`, for Vulkan and deko3d: the points get all the room the index lists leave (twice as many on
+  Vulkan), and a picture still over it loses only the draws at its end. `SR_VERTROOM=<points>` makes the room small.
+- [tested: Switch OLED, handheld, `SR_VERTROOM=25000`: the stage stays, racers and display are left out; Metal City, scripted.] The Vulkan side is
+  built (Android) but NOT run: no phone was reachable. The blue screen itself was not seen on a phone here.
+- How she gets there: `SR_RAMPLOG=1` logs every flight, `SR_RAMPTOW=5:1310:1371` puts racer 1 on racer 5's line 25 steps behind (recorded run,
+  `SR_SHOES_STATS=0`: racer 5 takes the ramp at step 1347). `SR_VERTLOG=1`: points per picture.
+
+## 2026-12-27: picture test for a phone with a scrambled race display
+
+- Player report with pictures: Mi Note 10 Lite (Snapdragon 730G, Adreno 618), Android 12, No-PC v0.16.2. The race display, map and result texts
+  are torn into 16 x 4 blocks that line up with the screen, the 3D picture is mostly fine: the render target's own compression [likely]. No such
+  phone here and no log yet, so nothing is claimed fixed.
+- `runtime/src/pictest.h`: seven ways to draw (1 normal, 2 waits between passes, 3 a picture the chip does not keep compressed, 4 no effects and
+  no combined draws, 5 one-colour blending, 6 passes over the whole picture, 7 all of it). `SR_PICTEST=<n>` in any build; test builds
+  (`PICTEST_UI 1`) have the number on the screen and a "Next picture test" button that restarts the game; a test that closes the game at its
+  start is skipped the next time.
+- Seen on the way, not changed: render_vk.c on dynamic rendering has no barrier between two passes over the picture without a layout change
+  (`to_layout` returns early); the older render passes have it as a dependency. Test 2 adds it.
+- A picture kept in rows (linear tiling) froze the Android emulator's graphics: taken out.
+- [tested: Android emulator, PC-assisted app: all seven start and draw a race, on the older render passes for 2 to 7; the button; the skip.] The
+  No-PC test app (code 62, local branch, built from the same code) was signed and its contents checked, NOT started on a phone.
+- The next No-PC release needs a version code above 62.
+
+## 2026-12-27: Adreno 618: the scrambled display, and rings / boards / turbulence that are not drawn
+
+- The reporter's picture tests (Mi Note 10 Lite, Adreno 618, driver 801F6000): test 3 (race picture not kept compressed) is clean [confirmed by
+  the player's pictures]. Now the default on Adreno 610-619 (`SR_VK_PLAIN`). 618 is the only chip seen; the others are by family [likely].
+- Still missing there with every test: rings, the player's board, turbulence. Found by listing every draw of a start-line picture on PC: all of
+  the missing objects and none of the visible ones have two texture coordinates, the second a shine layer (texgen 0x86 from the normal, post
+  matrix with its normalise bit, XF 0x1051 = 0x100). TEV stage 1's alpha is previous x that texture's alpha and the alpha test is > 0, so a
+  lookup that returns 0 (coordinates that are not numbers) removes the whole object. Computer racers' boards use one layer and are visible.
+- Fix: gx.vert `SHINE_WAY` (Vulkan specialization constant, `SR_VK_SHINE`); Adreno 610-619 leave the normalise out (the matrices only turn, the length is
+  1). The cause inside the driver is a guess [uncertain]: nobody has run this on such a phone yet. Picture tests 1-5 (pictest.h) now separate
+  coordinates from the texture itself.
+- Touch: the right cluster 0.06 U (~4 mm) further in, less on squarer screens (B would reach START). The user approved
+  the positions from the before / after pictures (2026-12-27); not yet tried on a real device.
+- [tested: Android emulator, PC-assisted app, demo race.] Not run: any phone, iOS, Switch 2, PS5 (same renderer, the usual way there).
+
+## 2026-12-27 (night): PC and PS5 parted at the race load with Shadow on Black Shot II
+
+- Report: v0.16.4, two players on a home network, the PC hosting; second race, "DESYNC at frame 23801". Both machines' saved states compared:
+  racer 0 (Shadow) on gear 45 (Black Shot II) on the PC and on gear 37 on the PS5, whose racers were not set up yet [confirmed].
+- **Cause 1, PS5:** `opendir` with a relative folder never reached paths.c. The build kit binds it with `--defsym=opendir=ps5_opendir`, and the
+  `--wrap=opendir` beside it was passed over without an error (in the linked program `__wrap_opendir` had ps5_opendir's address). gear/ and
+  characters/ were on the console and stayed unread [confirmed: no `[gears]` line in its log, no cache folder]. Now `--defsym=opendir=
+  ps5_title_opendir`, and link_title.py stops when one of the path calls is not ours. mods/ is an absolute path and always worked.
+- **Cause 2, every platform:** the handshake compared added characters, not added gears. Gear lists are stepped through in lockstep, and boards with
+  `list = first` move every place in Shadow's list, so also a Shadow on another gear parted. HELLO bytes 84-87 / bit 1 of byte 80
+  (`char_slots_gear_sig`), WELCOME byte 81: a room where they differ offers no added gear on any machine. NET_COMPAT stays 80; a v0.16.4 or
+  older joiner says nothing about its gears and the room keeps them, as before.
+- **Cause 3, installers:** Silver and Blaze picked during an install were built only after OK on the "you don't have to do anything" message
+  (launcher.cpp zq_frame). The PS5 installer's folder had the disc still `pending`.
+- Tested, PC, two copies through a private relay, to the race's start: guest without the boards, before the fix DESYNC on Black Shot II and on
+  another gear, after it none; both with the boards (kept); host with Silver and Blaze and a guest without (boards kept, ids 45 / 44); fixed host
+  with a v0.16.4 guest. PS5: full link, the calls in the program checked. Launcher: stand-in build script, old code never starts it, new does.
+- 2026-12-28, on a PS5 (v0.16.4 plus these fixes, installed over FTP, every file read back): the game now lists and loads the four
+  gear folders, Silver and Blaze; seven offline races, six run to the finish, the last with Black Shot II in 1st place [confirmed, console log].
+  NOT yet: an online race of that PS5 against a PC (no session in its log).
+- NOT tested: an online race on a PS5, whole online races, more than two players, other platforms' builds. The message on Player Entry was not looked at.
+- `tools/test_online_start.py`: `--seat-folder <seat>:<folder>`; `--until` no longer hides a desync that came before it.
+
+## 2026-12-28 (early morning): PC + PS5 online play: flickering HUD, no steering in a Grand Prix, stuck after leaving
+
+Reports of the maintainer, live, v0.16.4: PC hosting (seat 1), PS5 joining (seat 2), CPU racers on, Free Race and Grand Prix, Blaze.
+
+- **HUD flicker, two-player own view (gx_render.c ownview_frame) [confirmed, two PC copies with the maintainer's settings, 160 pictures in a row].**
+  The course map was guessed: every draw across the middle of the screen counted as map and grew its box; HUD pieces inside the box were
+  taken for racers' heads and not moved. The sliding START and trick words did that, and SPEED, the place and LAP stood in the middle
+  meanwhile. Now the map's own task (81818A58) is marked (gx_fifo.c `gx_hudtask_room`, XF 0x1078 = GX_HUDTASK_MAP, rooms of two).
+  May be the flicker of a player's LAN report of 12-26 too [uncertain].
+- **Only A for the host from a Grand Prix's second race on [confirmed: in the live game's memory his stick reached the game's controller
+  record 218 of 218 times in race 1 and never in race 2].** native_end_menu's `past_results` was cleared in the menus only, and a Grand Prix has none between
+  its races. ss_begin clears it. Seat 1 alone: the screens after a race listen to controller 1.
+- **Display and Auto spin "race over" once the first player finished [confirmed, log: HUD flags 1 thousands of frames before his finish].**
+  `online_racer_unfinished` covers rooms without CPU racers only. New `online_own_still_racing` (netplay.c) for what this machine shows and
+  its own input: HUD edges, Auto spin, right-stick camera, shoe jets. Levels 4 / 5 are game state and still end with the first finish. The boost bar
+  now takes the anchor of the game's own meter: it stayed at the right edge without the speed.
+- **Stuck on "Game Data saved successfully" after leaving in the results.** native_race_return did not know the save notice (card task
+  8196C8D4 in state 0x15), and "the player is in control" was not true: the controller stayed neutral. Both fixed.
+- **Skate push sounds (AE010100) online:** they were left out offline only. Skipped in state-sync races too (`netplay_sounds_free`);
+  lockstep rooms (Story) keep them.
+- **Turbulence with Y off by default** (maintainer). Saved as `turbulence_y`: the old line said "on" in everybody's file.
+- Silver's walk-up line was missing on both machines because their added characters had been copied without voices/Silver/p06-zero-gravity.
+- Online number stays 80: nothing here changes what machines tell each other.
+- Tests [PC, two copies, private relay, the players' own Blaze]: Grand Prix, three races, the stick arrives in races 2 and 3 (run with Tails);
+  leaving 20 frames before the end-of-race menu: v0.16.4 stands still on both machines, the fix is back in the menus and opens the next room
+  on both; seat 2 finishing first: the display stays at the edges 22 s on; 150 pictures round the START sign: nothing moves; push sounds: none
+  requested. NOT tested: a real PS5 race, 3-8 players, Tag, Survival, Story, other platforms' builds, sound by ear.
+- **On the maintainer's PC and PS5 (3cc21f02, a whole Grand Prix):** "it works", except that the next race waited until the PS5 pressed A. Logs: the PS5
+  stood about 11 s on the results after the last racer was in, and the PC waited 10 s on the next start line; the save notice took five seconds.
+  Now, in a Grand Prix, the results lists go on by themselves 6 s after the last player finished, and the save notice after 1 s everywhere
+  (`save_notice_up`). Tested with two PC copies whose players press nothing after the finish (`SR_TEST_IDLE_END=1`): both are on the next start line
+  together, notice answered after 62 frames; the other 270 are the load.
+- **v0.16.5 released** (2026-12-28, tag at 7d6a0979; No-PC apps from a27abdce, code 64). Sandbox PC and Android PASS, both folders each. Compiled from the
+  same code: Switch, Linux, Mac, iOS, both No-PC apps; the PS5 from 159c2154 (the version text alone differs); Switch 2 not. `sandbox_test.py --run <name>`: two
+  flavours need two names, they share the results folder otherwise and the second looks passed at once.

@@ -10,6 +10,21 @@ VARY(6) in vec3 v_tex4;
  VARY(7) in vec3 v_tex5;
  VARY(8) in vec3 v_tex6;
  VARY(9) in vec3 v_tex7;
+#ifdef PERPIXEL_LIGHT
+/* PC per-pixel lighting (setting char_light): the XF colour channels evaluated per pixel for lit 3D draws
+   (characters, boards, objects) from the interpolated position and normal, instead of per vertex */
+in vec3 v_pv; in vec3 v_n; in vec4 v_vc0; in vec4 v_vc1;
+uniform int u_perpixel;
+uniform sampler2D u_city;
+uniform vec4 u_local_light;  /* inverse viewport size, intensity, reserved */
+vec4 g_col0, g_col1;
+#define COL0 g_col0
+#define COL1 g_col1
+//@gx_light
+#else
+#define COL0 v_col0
+#define COL1 v_col1
+#endif
 
 SAMPLER(0) uniform sampler2D u_tex0;
 SAMPLER(1) uniform sampler2D u_tex1;
@@ -20,7 +35,11 @@ SAMPLER(5) uniform sampler2D u_tex5;
 SAMPLER(6) uniform sampler2D u_tex6;
 SAMPLER(7) uniform sampler2D u_tex7;
 layout(location = 0) out vec4 o_color;            // color, and the alpha the EFB stores
+#ifdef GX_SINGLE_SOURCE
+vec4 o_blend;  // no dualSrcBlend feature: dead private output, removed by the SPIR-V compiler
+#else
 layout(location = 0, index = 1) out vec4 o_blend;  // .a: the TEV alpha the blend factors use
+#endif
 vec3 coord(uint i) {
   return i == 0u ? v_tex0 : i == 1u ? v_tex1 : i == 2u ? v_tex2 : i == 3u ? v_tex3 :
          i == 4u ? v_tex4 : i == 5u ? v_tex5 : i == 6u ? v_tex6 : v_tex7;
@@ -152,7 +171,7 @@ void tev_stage(int s, inout vec4 r0, inout vec4 r1, inout vec4 r2, inout vec4 r3
       tex = swizzle(sample_map(map, uv), bits(aenv, 2, 2));
     }
     uint ch = bits(order, 7, 3);
-    vec4 ras = ch == 0u ? v_col0 : ch == 1u ? v_col1 : vec4(0.0);
+    vec4 ras = ch == 0u ? COL0 : ch == 1u ? COL1 : vec4(0.0);
     ras = swizzle(clamp(ras, 0.0, 1.0), bits(aenv, 0, 2));
     uint ksel = CBP(0xF6 + s / 2);
     vec3 kc = kcolor(bits(ksel, (s & 1) != 0 ? 14 : 4, 5));
@@ -211,6 +230,18 @@ void tev_stage(int s, inout vec4 r0, inout vec4 r1, inout vec4 r2, inout vec4 r3
     if (adst == 0u) r0.a = ares; else if (adst == 1u) r1.a = ares; else if (adst == 2u) r2.a = ares; else r3.a = ares;
 }
 void main() {
+#ifdef PERPIXEL_LIGHT
+  g_col0 = v_col0; g_col1 = v_col1;
+  if (u_perpixel != 0 && XR(0x26) == 0u) {
+    vec3 n = dot(v_n, v_n) > 0.0 ? normalize(v_n) : v_n;
+    uint nchan = bits(XR(0x09), 0, 2);
+    if (nchan >= 1u && (bits(XR(0x0E), 1, 1) | bits(XR(0x10), 1, 1)) != 0u) g_col0 = channel(0, v_vc0, v_pv, n);
+    /* racers (XR 0x76) keep the second channel from the vertices: it holds the game's shine, and worked out per pixel
+       it drew a thin bright streak down Sonic's quills, the glossy plastic look (user picture, 2026-12-22; with
+       Classic lighting the same shine is broad and soft) */
+    if (nchan >= 2u && XR(0x76) == 0u && (bits(XR(0x0F), 1, 1) | bits(XR(0x11), 1, 1)) != 0u) g_col1 = channel(1, v_vc1, v_pv, n);
+  }
+#endif
   vec4 r0 = tev_reg(0), r1 = tev_reg(1), r2 = tev_reg(2), r3 = tev_reg(3);
 #if GX_INDIRECT
   /* indirect texturing: the indirect stages' lookups, and the running coordinate for "add prev" */
@@ -246,6 +277,51 @@ void main() {
      (perspective: A / (B_mag - (z >> B_shift)); orthographic: A * z), minus C, through the selected
      curve, then a blend toward the fog colour. Read with BP(): a run-time branch in every variant.
      The range adjustment (BP 0xE8-0xED, wider fog towards the screen sides) is not done. */
+#ifdef PERPIXEL_LIGHT
+  /* PC "Modern" character lighting (char_light 2): on lit 3D draws (colour channel 0 lit), a soft shine from the
+     farthest light (the sun) and a light rim along the silhouette, added to the finished colour (before fog) */
+  if (u_perpixel == 2 && XR(0x26) == 0u && XR(0x76) != 0u && dot(v_n, v_n) > 0.0) {
+    vec3 n = normalize(v_n), vv = normalize(-v_pv);
+    if (dot(n, vv) < -0.2) n = -n;
+    uint cc = XR(0x0E);
+    uint mask = bits(cc, 2, 4) | (bits(cc, 11, 4) << 4);
+    vec3 L = vec3(0.0, 1.0, 0.0), lc = vec3(1.0);
+    float best = 0.0;
+    for (int i = 0; i < 8; i++) {
+      if ((mask & (1u << uint(i))) == 0u) continue;
+      int b = 0x600 + i * 16;
+      vec3 lp = vec3(XM(b + 10), XM(b + 11), XM(b + 12));
+      float l2 = dot(lp, lp);
+      if (l2 > best) { best = l2; L = lp; lc = rgba8(XMU(b + 3)).rgb; }
+    }
+    L = best > 0.0 ? normalize(L) : L;
+    /* kept subtle (user, 2026-12-14: skin and fur looked plastic and too reflective): a narrow shine only on the
+       sunlit side, a thin light-coloured edge, and a soft fill so camera-facing sides away from the sun are not
+       left nearly black */
+    float ndl = max(dot(n, L), 0.0), facing = clamp(dot(n, vv), 0.0, 1.0);
+    /* halved again (user, 2026-12-22: racers too glossy with the picture settings on; measured on the racers alone,
+       frozen frames: Modern made them 9 to 19 % brighter than the game's own lighting, 26 % at the start line) */
+    /* no added shine at all (user, 2026-12-22, a second time: Sonic still glossy): the game's own highlight is enough */
+    float spec = 0.0;
+    float rim = pow(1.0 - facing, 3.0) * (0.02 + 0.03 * ndl);
+    float lum = dot(o.rgb, vec3(0.299, 0.587, 0.114));
+    /* stronger and over a wider range of tones (user, 2026-12-18: with the sun ahead the racer's back, the side the
+       player looks at all race, went too dark and looked unnatural) */
+    float fill = facing * (1.0 - ndl) * (1.0 - smoothstep(0.10, 0.62, lum));
+    o.rgb = o.rgb * (1.0 + 0.20 * fill) + 0.01 * fill * lc;
+    o.rgb += spec * lc + rim * lc;
+    if (u_local_light.z > 0.0) {
+      // The previous glow pyramid is a cheap approximation of nearby emissive surfaces.
+      vec2 uv = gl_FragCoord.xy * u_local_light.xy;
+      vec3 left = textureLod(u_city, uv + vec2(-0.10, -0.07), 0.0).rgb;
+      vec3 right = textureLod(u_city, uv + vec2(0.10, -0.07), 0.0).rgb;
+      vec3 incident = mix(left, right, n.x * 0.5 + 0.5);
+      float fresnel = pow(1.0 - clamp(dot(n, vv), 0.0, 1.0), 2.0);
+      /* nearby screen light tints the racer mostly at grazing angles; capped low so fur and skin stay matte */
+      o.rgb += u_local_light.z * min(incident * (0.25 + 0.55 * fresnel), vec3(0.04));
+    }
+  }
+#endif
   uint f3 = BP(0xF1), fsel = bits(f3, 21, 3);
   if (fsel != 0u && DEBUG_TEV != 9) {  /* 9: fog off (debugging) */
     float fa = gx_float(BP(0xEE)), fc = gx_float(f3);
@@ -265,11 +341,24 @@ void main() {
     if (DEBUG_TEV == 11) o.rgb = vec3(clamp((gl_FragCoord.z - 0.9) * 10.0, 0.0, 1.0), float(bits(BP(0xEF), 0, 24)) / 8388608.0, fa * 5000.0);
     if (DEBUG_TEV == 10) o.rgb = vec3(fog, gl_FragCoord.z > 0.999 ? 1.0 : 0.0, ze > 1.0 ? 1.0 : 0.0);  /* debugging: fog amount */
   }
+  /* a track's colour lift in races (gx_render.h GX_XR_GRADE, set for Metal City): 3D draws only, after the fog */
+  uint grade = XR(0x73);
+  if (grade != 0u && XR(0x26) == 0u) {
+    float sat = float(bits(grade, 24, 8)) / 100.0, con = float(bits(grade, 16, 8)) / 100.0;
+    float bright = float(bits(grade, 8, 8)) / 100.0, warm = float(bits(grade, 0, 8)) / 100.0;
+    float luma = dot(o.rgb, vec3(0.299, 0.587, 0.114));
+    vec3 c = mix(vec3(luma), o.rgb, sat);
+    c = (c - 0.5) * con + 0.5;
+    c *= bright * vec3(1.0 + warm, 1.0, 1.0 - warm);
+    o.rgb = clamp(c, 0.0, 1.0);
+  }
   /* blending uses the TEV alpha (second source); the "destination alpha" register only sets the
      alpha the EFB stores. (The backends read DSTALPHA as 1 when the EFB format has no alpha.) */
   o_blend = vec4(0.0, 0.0, 0.0, o.a);
   uint cm1 = BP(0x42);
+#if !defined(GX_SINGLE_SOURCE) || defined(GX_ALPHA_PASS)
   if (bits(CBP(0x42), 8, 1) != 0u) o.a = float(bits(cm1, 0, 8)) / 255.0;
+#endif
   if (DEBUG_TEV == 8 && bits(XR(0x0F), 1, 1) != 0u) { o = vec4(clamp(v_col1.rgb, 0.0, 1.0), 1.0); o_blend = vec4(1.0); }  /* debugging: lit colour 1, where it is lit */
   if (DEBUG_TEV == 1) { o = vec4(clamp(v_col0.rgb, 0.0, 1.0), 1.0); o_blend = vec4(1.0); }  /* debugging: lit colour 0 */
   if (DEBUG_SHOW_ALPHA != 0) { o = vec4(vec3(clamp(r0.a, 0.0, 1.0)), 1.0); o_blend = vec4(1.0); }  /* the TEV alpha as gray */

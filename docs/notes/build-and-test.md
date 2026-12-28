@@ -25,8 +25,35 @@ build.ninja holds one target at a time: configure, then ninja. From Git Bash use
 - Find a game variable: dumps at known steps (`SR_RAMDUMPAT`), keep words equal within each group and different
   between groups (e.g. menus vs races). Det-route steps (`SR_PERFTEST=1 SR_DETCLOCK=1 SR_FRAMERATE=0`): intro ~1500,
   title ~2900, 1P demo race 3304-7183 (e.g. 5300), title 8000, 2P demo race from 9013 (e.g. 10500).
+- **Test races: the game's AI drives player 1 (user rule, 2026-12-13, every session and agent).** After the race
+  starts set racer 1's CPU flag (GAME_PLAYERS 0x81A0D740 + 0xBC):
+  `SR_POKEAT=...,5470:81A0D7FC:01,5600:81A0D7FC:01,5900:81A0D7FC:01`. The racer then gets around the whole track. Use it
+  in both runs of an on/off comparison. **Online tests are the exception: player 1 always stays human-driven (scripted
+  inputs), never the AI** (user rule, 2026-12-13).
+- **Room starts in a loop (2026-12-23):** `python tools/test_online_start.py --exe build/host-mingw/sonicriders.exe --iso <image.iso>
+  --relay-exe build/riders-relay.exe --out build/online-start --players 4 --runs 25` starts a room of self-driving
+  copies again and again and keeps only the starts that did not get going (logs, and native stacks with `--lldb
+  <llvm-mingw>/bin/lldb.exe`). `--seat-env 2:SR_FRAMERATE=2 --env SR_TEST_NOPACEFIX=1` is the room-start freeze on
+  demand; `--after 300 --until "race phase A" --env SR_AUTO_LASTLAP=2` follows a room through its race. `--extras <play folder>` copies its `running-shoes/` and loose custom files into every copy's folder (Running Gear races); `--keep-good --env SR_REARSHOT=6` keeps the pictures of a good run.
+- **Chaos Emerald tests (2026-12-22):** on the generated online save (`SR_ONLINE_SAVE=1 SR_ONLINE_RULES=1`) the
+  Chaos Emerald is 17 stick presses right on Sonic's gear list and 19 on Shadow's (Shadow = DOWN, RIGHT, RIGHT from
+  Sonic); the racer's gear byte (+0xBB) follows the list while it is browsed. A racer with the CPU flag never pays
+  rings on the Chaos Emerald (its rings sit at 100), so ring-cost tests drive player 1 by script, not by the AI.
+  `python tools/test_emerald_boost.py` runs the offline cases (about 20 min); `--online` runs rooms of two
+  self-driving copies (`SR_AUTO_ONLINE`, `SR_AUTO_PICK=0,17` Super Sonic / `10,19` Super Shadow, `SR_AUTO_DRIVE=1`)
+  over a private relay (`go build -o ../../build/riders-relay.exe .` in server/relay), host and guest with
+  different settings of their own. `tools/test_online_room.py` cannot do this on main today: its lan / relay modes
+  use `SR_LOBBY_TEST`, which only the removed overlay lobby read, and its direct mode loses sync at frame 1821
+  (the vote sounds, known since 2026-12-18). Unit test without the game: `clang -std=c11 -Iruntime/src -Iruntime/include -Ibuild/gen
+  tests/test_game_levels.c runtime/src/boost_hold.c -o build/tests/test_game_levels.exe`.
 - PC menu route from an empty card (`SR_CARD=<new file>`): START at 300/600/900/1200, A every 250 from 1500 to 6500
   → Player Entry; then START + A at 6800/7100/... → Free Race at Metal City (mode 8 from step ~6825).
+- Full race to the results screen and back (2026-11-11, bloom check): the menu route above, START 6800, A at
+  7100/7400/7700/8000, then `8300:SY=100` and every 120 fields `SX=-60/+60` with an A tap until 26000 (3 laps of
+  Metal City, finish ~27800); A every 400 from 26500 to 28100 through the results; the results menu (Restart /
+  Replay / Back to Menu) is up at ~28600: DOWN 28700, DOWN 28850, A 29000 -> Normal Race / Track Select /
+  Player Entry by ~30600. A at 28900 instead picks Restart. ~545 steps; ~10 min minimized; not deterministic
+  without SR_DETCLOCK (take shots every 100-200 frames).
 
 ## Switch: build, install and test
 
@@ -46,7 +73,7 @@ Older manual steps (the setup tool and `configure.py --target switch --devkitpro
   - created at runtime: `saves/card_a.raw` (memory card) and `sonicriders.log`
 - Launch from the Homebrew Menu **in title mode** (hold R while starting any installed game). The guest memory window prefers `svcMapProcessCodeMemory`; without it, it falls back to `svcMapMemory`, and the log's `[mem]` line says which was used. Applet mode is untested and has much less memory.
 - Controls: A B X Y = A B X Y, + = START, ZL/ZR = L/R, R = Z, sticks = main/C, D-pad. HOME exits. Hold − (Minus) for the settings menu.
-- The log's `[perf]` lines give fps every 120 frames, plus a ms/frame breakdown. `[deko3d]` lines give render-thread and GPU ms/frame. `shot_<frame>.bmp` files (frames 300 … 7200) are self-captures. `env.txt` sets debug variables.
+- The log's `[perf]` lines give fps every 120 frames, plus a ms/frame breakdown. `[deko3d]` lines give render-thread and GPU ms/frame. `shot_<frame>.png` files (frames 300 … 7200) are self-captures. `env.txt` sets debug variables.
 
 ## Host (Windows): build and run
 
@@ -72,6 +99,29 @@ After a fresh clone, run `git config core.hooksPath tools/git-hooks` (the game-d
 - Setup: `SonicRidersSetup.sh` -> `tools/setup_linux.py` (6 steps; tools in `~/.local/share/SonicRidersSetup/tools`,
   pinned in `setup/toolchain.json` "linux": dtk, ninja, zig 0.17.1, SDL2 headers; per `uname -m`). Release:
   `make_release.py --flavor linux` (`.sh` mode 0755 in the zip).
+- Zig fallback (#30): the setup writes `zig-cc` / `zig-c++` wrappers with
+  `-target <arch>-linux-gnu.<installed-glibc-version>` (version from `os.confstr("CS_GNU_LIBC_VERSION")`). This
+  explicitly selects Zig's bundled libc headers/startup files; the executable still loads system glibc, SDL2
+  and OpenGL. Native Zig can fail with `LibCStdLibHeaderNotFound` on a partial toolchain. Do not remove the
+  compiler check or switch to musl. Both compile and link must use the wrappers.
+  Select the compiler before SDL headers: explicit-target Zig always uses the pinned downloaded SDL headers,
+  because Debian/Ubuntu's installed SDL_config.h redirects into multiarch include paths Zig does not search.
+  System compilers keep installed headers when available and download them only when missing. Runtime SDL2/GL
+  linking stays on the system libraries; no development packages or system changes are needed for Zig.
+- Before selecting a system compiler pair, setup compiles a C statement with the same `musttail` attribute as
+  the generated code. A pair that can link C++ but fails the C probe is skipped. Auto mode then uses Zig (#49).
+- Setup regressions: `python3 -m unittest discover -s tools -p test_setup_linux.py`. Optional real Debian/Ubuntu
+  multiarch regression: set `SR_TEST_ZIG` to the pinned Zig executable and `SR_TEST_SDL_HEADERS` to its downloaded
+  SDL headers folder before running the suite. It checks that the affected system headers fail with explicit
+  target Zig and the headers actually selected by setup compile successfully. For a stripped-system
+  build test use unprivileged bubblewrap with a read-only root, hidden `/usr/include`, unavailable development
+  tools and **`--dev /dev`**; otherwise compiler discovery can fail differently and mask #30. A fresh full
+  setup/build passed this test on x86_64 Ubuntu 24.04 / glibc 2.39 (cached tools, new build/cache/home).
+  The full offscreen demo route also completed both samples (1,800 steps each), wrote results and exited normally.
+  SteamOS/Deck hardware, audio, controllers and visual correctness remain unverified.
+- Background WSL runs: `SR_MINIMIZED=1` alone can still show a WSLg window. For tests while the PC is in use,
+  require `SDL_VIDEODRIVER=offscreen`, `SDL_AUDIODRIVER=dummy`, `SR_NOAUDIO=1` and unset `DISPLAY` /
+  `WAYLAND_DISPLAY`; if offscreen initialization fails, stop without falling back to a desktop display.
 - WSL test loop on this PC (Ubuntu 24.04; clang 18, libsdl2-dev, gdb, bubblewrap, unzip installed): mirror the
   tree into `~/sr` with rsync (not /mnt/c: slow, and it would share build.ninja), plus baserom and build/gen.
   Drive WSL from Git Bash with `MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -- bash -c ...`; PowerShell 5.1 mangles
@@ -84,7 +134,23 @@ After a fresh clone, run `git config core.hooksPath tools/git-hooks` (the game-d
 
 ## Setup tool, releases, PC icon
 
-**Setup tool and releases (2026-10-22):** `SonicRidersSetup.bat` → `setup/setup.ps1` builds everything from the user's disc image with a SHA-256-pinned toolchain (`setup/toolchain.json`; downloads through Windows' `curl.exe`, since devkitPro's server refuses .NET's web client even with the pacman user agent). PC builds from it use llvm-mingw (`configure.py --toolchain mingw`, output `build/host-mingw/`). `tools/make_release.py --version X` zips the files tracked at HEAD (guard-checked) plus a `VERSION` file; the port logs `[build] <version or git describe>` first (`build/<target>/gen/version.c`, written by configure.py). Hardware performance so far is with an overclock (CPU 1785 / GPU 1152 / MEM 2133); stock clocks run poorly.
+**RVZ / WIA input (2026-11-15, v0.8.4):** `tools/rvz2iso.py IN OUT [--sha1] [--zstd-dir]` turns Dolphin's
+compressed images back into the 1:1 ISO (GameCube only; reference: Dolphin docs/WiaAndRvz.md). The setups call it
+when the picked file starts with `RVZ`/`WIA`; the ISO goes to `<folder>/baserom/`. zstd: Windows uses the
+toolchain's zstandard wheel, Mac/Linux a pinned wheel from toolchain.json ("mac"/"linux"."zstandard") fetched
+only for an RVZ. Test images: `DolphinTool convert -f rvz -c zstd -b 131072 -l 5` (also none/lzma2/bzip2, `-f wia`);
+`sandbox_test.py --iso <file.rvz>` runs the cold test from an RVZ.
+
+**Tagging a release (2026-11-16):** push the tag yourself first (`git tag vX <commit>; git push origin vX`), then
+`gh release create vX --verify-tag ...`. Without an existing tag gh tags the remote default branch (v0.8.5 got the
+wrong commit that way and the tag had to be force-moved by the user).
+
+**Stale VERSION file (2026-12-26):** an untracked `VERSION` in a worktree's root wins over the git tag (tools/write_version.py). Before
+a release build look at it in every worktree that builds something, the No-PC one too: v0.16.3's first No-PC apps had the new code but
+called themselves v0.16.2, so they would have offered the update for ever. Check the label inside the APK's `standalone-tools.zip` /
+`runtime.o`, and start the app once.
+
+**Setup tool and releases (2026-10-22):** `SonicRidersSetup.bat` → `setup/setup.ps1` builds everything from the user's disc image with a SHA-256-pinned toolchain (`setup/toolchain.json`; downloads through Windows' `curl.exe`, since devkitPro's server refuses .NET's web client even with the pacman user agent). PC builds from it use llvm-mingw (`configure.py --toolchain mingw`, output `build/host-mingw/`). `tools/make_release.py --version X` zips the files tracked at HEAD (guard-checked) plus a `VERSION` file; the port logs `[build] <version or git describe>` first (`build/<target>/gen/version.c`, written by `tools/write_version.py` at configure time and again before every ninja build). Hardware performance so far is with an overclock (CPU 1785 / GPU 1152 / MEM 2133); stock clocks run poorly.
 
 **Clean-install release test in Windows Sandbox (2026-11-04)** [confirmed: PC and Android pass, cold]. Run it for PC
 and Android before every release, from the zips users download (not from the repo):
@@ -105,6 +171,8 @@ and Android before every release, from the zips users download (not from the rep
    The sandbox closes itself (`--keep-open` to look inside). Watch `progress.txt` with Monitor.
 - `--launch` starts it minimized without focus (the user can keep using the PC); the VM's priority cannot be
   lowered without admin. On this PC a cold PC run takes ~1.5 min per install, Android ~3 min (fast network).
+- While a sandbox runs, `build/release` is mapped into it: make_release cannot rename a new zip there (WinError 32);
+  use `--out build/release2` and move the zips after the sandbox closes.
 - `--cache <downloads folder>` seeds the tools' downloads read-only: fix-and-rerun loops only; the release check
   runs cold.
 - Found on its first day (all on `main`, 2026-11-04): dtk.exe needs VCRUNTIME140.dll (copied from the embeddable
@@ -112,7 +180,7 @@ and Android before every release, from the zips users download (not from the rep
   (VERSION "v0.4.0 (commit)" split `--version-name`); a reset connection in the 1 GB NDK download ended the setup
   (now 5 tries with resume); `adb devices` left an adb server running (Start-Process -Wait hung on it).
 
-**PC program icon (2026-10-23):** [confirmed] `tools/make_icon.py` reads the memory card save icon (32x32 CI8, 8x4 tiles; RGB5A3 palette) from the verified `_Main.rel` at 0x1F7660 (palette at 0x1F7420; found by matching the icon in a real save in `saves/card_a.raw`), writes `build/icon.ico` (PNG entries 16/32/64/128/256: 2x2 average for 16, nearest 2x/4x/8x above) and `configure.py` compiles it in with llvm-mingw's windres when the file exists. SDL2 takes the window/taskbar icon from the program's first icon resource. The setup makes it after step 4 for the PC target (failure only warns). The disc banner (`opening.bnr`, 96x32 logo only) was too wide to read as a square icon.
+**PC program icon (2026-10-23; since 2026-11-11 no longer used: every default icon is `setup/icon.png`, the PC .ico is made by configure.py `default_pc_icon`):** [confirmed] `tools/make_icon.py` reads the memory card save icon (32x32 CI8, 8x4 tiles; RGB5A3 palette) from the verified `_Main.rel` at 0x1F7660 (palette at 0x1F7420; found by matching the icon in a real save in `saves/card_a.raw`), writes `build/icon.ico` (PNG entries 16/32/64/128/256: 2x2 average for 16, nearest 2x/4x/8x above) and `configure.py` compiles it in with llvm-mingw's windres when the file exists. SDL2 takes the window/taskbar icon from the program's first icon resource. The setup makes it after step 4 for the PC target (failure only warns). The disc banner (`opening.bnr`, 96x32 logo only) was too wide to read as a square icon.
 
 ## GitHub and pushing
 

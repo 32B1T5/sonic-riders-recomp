@@ -96,6 +96,17 @@ def branch_target(addr, w):
     return None
 
 
+
+def write_if_changed(path, text):
+    """Write only a changed file: an unchanged funcs.h kept its date, else every code file (all include it) and the
+    runtime are compiled again on each update (10-30 minutes on a Steam Deck)."""
+    if os.path.exists(path):
+        with open(path) as f:
+            if f.read() == text:
+                return
+    with open(path, "w") as f:
+        f.write(text)
+
 class Image:
     """All guest code: the DOL's text sections and the linked REL's executable section."""
 
@@ -139,7 +150,9 @@ class GcRecompiler:
         self.config_dir = config_dir
         self.dol = Dol(os.path.join(baserom, "main.dol"))
         self.rel = Rel(os.path.join(baserom, "_Main.rel"))
-        rel_img, self.rel_addrs, self.rel_bss, self.rel_relocs = self.rel.link(REL_BASE)
+        self.moves = self._load_moves(os.path.join(config_dir, "moves.txt"))
+        rel_img, self.rel_addrs, self.rel_bss, self.rel_relocs = self.rel.link(REL_BASE, retarget=self._retarget)
+        self._check_moves()
         self.rel_img = rel_img
         self.img = Image(self.dol, rel_img, self.rel_addrs, self.rel)
 
@@ -178,8 +191,137 @@ class GcRecompiler:
                 if where not in ("before", "after"):
                     raise SystemExit("%s:%d: expected before/after" % (pf, ln))
                 self.patches[int(addr, 16)][where == "after"] += " " + stmt
+        self.imm_override = self._load_imm(os.path.join(config_dir, "imm.txt"))
+        self.char_id_offsets, self.char_id_real = self._load_char_slots(os.path.join(config_dir, "char_slots.txt"))
         self._fixpoint()
         self._assign_jump_tables()
+
+    # --- character slots (char_slots.txt): byte loads of a racer's character id go through char_id_seen() ---
+    # "offset XX": the id byte's offset in the racer (every lbz with that displacement, except from the stack);
+    # "real ADDRESS": a load that sees an added character's own id (all others see its base character's id).
+    def _load_char_slots(self, path):
+        offs, real = set(), set()
+        if not os.path.exists(path):
+            return offs, real
+        for ln, line in enumerate(open(path), 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            kind, value = line.split()[:2]
+            if kind == "offset":
+                offs.add(int(value, 16))
+            elif kind == "real":
+                addr = int(value, 16)
+                w = self.img.word(addr) if self.img.in_text(addr) else 0
+                if w >> 26 != 34 or (w & 0xFFFF) not in offs:
+                    raise SystemExit("%s:%d: %08X is not a byte load of a character id" % (path, ln, addr))
+                real.add(addr)
+            else:
+                raise SystemExit("%s:%d: expected offset or real" % (path, ln))
+        print("char_slots.txt: id offsets %s, %d loads see added ids" % (
+            ",".join("%X" % o for o in sorted(offs)), len(real)), file=sys.stderr)
+        return offs, real
+
+    # --- immediate overrides (imm.txt): ADDRESS OLD NEW (hex) replaces an instruction's 16-bit immediate ---
+    def _load_imm(self, path):
+        out = {}
+        if not os.path.exists(path):
+            return out
+        for ln, line in enumerate(open(path), 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            addr, old, new = (int(x, 16) for x in line.split())
+            if not self.img.in_text(addr):
+                raise SystemExit("%s:%d: %08X is not code" % (path, ln, addr))
+            if self.img.word(addr) & 0xFFFF != old:
+                raise SystemExit("%s:%d: %08X immediate is %04X, expected %04X" % (
+                    path, ln, addr, self.img.word(addr) & 0xFFFF, old))
+            out[addr] = new & 0xFFFF
+        print("imm.txt: %d immediates overridden" % len(out), file=sys.stderr)
+        return out
+
+    # --- data moves (moves.txt): a REL data object placed elsewhere, every relocation retargeted ---
+    def _load_moves(self, path):
+        """`FROM SIZE TO CAPACITY NAME` (hex): the object at FROM (SIZE bytes) lives at TO instead, with room
+        for CAPACITY bytes. The runtime copies the linked bytes over (loader.c) and may append records (gear
+        tables). Lets a game table grow without patching every lis/addi pair by hand."""
+        moves = []
+        if os.path.exists(path):
+            for ln, line in enumerate(open(path), 1):
+                line = line.split("#")[0].strip()
+                if not line:
+                    continue
+                f, size, to, cap, name = line.split()[:5]
+                f, size, to, cap = (int(x, 16) for x in (f, size, to, cap))
+                if cap < size:
+                    raise SystemExit("%s:%d: capacity below size" % (path, ln))
+                moves.append((f, size, to, cap, name))
+        return moves
+
+    def _retarget(self, t):
+        for f, size, to, _, _ in self.moves:
+            if f <= t < f + size:
+                return t - f + to
+        return t
+
+    def _check_moves(self):
+        """Every moved object must start above the REL bss, and no instruction may combine a moved high half
+        with an unmoved low half (or the reverse): a shared `lis` would point the other access at the wrong
+        place. A backward scan from each low-half relocation finds the `lis` that set its base register."""
+        if not self.moves:
+            return
+        end = self.rel_bss + self.rel.bss_size
+        for f, size, to, cap, name in self.moves:
+            if to < end or to + cap > 0x81C00000:
+                raise SystemExit("moves.txt: %s at %08X+%X must lie between %08X and 81C00000" % (name, to, cap, end))
+        addrs, _, _ = self.rel.layout(REL_BASE)
+        hi_at = {}
+        lo = []
+        counts = collections.Counter()
+        for mod, sec, off, t, tsec, add in self.rel.relocations():
+            if mod != self.rel.id:
+                continue
+            where, target = addrs[sec] + off, (addrs[tsec] + add) & 0xFFFFFFFF
+            moved = self._retarget(target) != target
+            if moved:
+                counts[t] += 1
+            if t in (5, 6):
+                hi_at[where & ~3] = moved
+            elif t in (3, 4):
+                lo.append((where & ~3, moved, target))
+            for fm, size, _, _, name in self.moves:
+                if target == fm + size:
+                    print("moves.txt: note: relocation at %08X points just past %s (left in place)" % (where, name))
+        writers = {14, 15, 32, 33, 34, 35, 40, 41, 42, 43, 24, 25, 21, 23, 7, 28, 29}
+        img = self.rel.raw
+        bad = 0
+        for where, moved, target in lo:
+            p = where - REL_BASE
+            if p < 0 or p + 4 > len(img):
+                continue
+            insn = struct.unpack_from(">I", img, p)[0]
+            ra = (insn >> 16) & 31
+            for back in range(1, 65):
+                q = p - 4 * back
+                if q < 0:
+                    break
+                w = struct.unpack_from(">I", img, q)[0]
+                op, rd = w >> 26, (w >> 21) & 31
+                if op == 18 or op == 19 and ((w >> 1) & 0x3FF) in (16, 528):  # b / blr / bctr: block start
+                    break
+                if rd != ra or not (op in writers or op == 31):
+                    continue
+                hm = hi_at.get(REL_BASE + q)
+                if hm is not None and hm != moved:
+                    print("moves.txt: %08X low half (%s, target %08X) uses the lis at %08X (%s)" % (
+                        where, "moved" if moved else "not moved", target, REL_BASE + q, "moved" if hm else "not moved"))
+                    bad += 1
+                break
+        if bad:
+            raise SystemExit("moves.txt: %d shared high halves; pick another object or split the access" % bad)
+        print("moves: %s" % ", ".join("%s %08X->%08X" % (m[4], m[0], m[2]) for m in self.moves),
+              "| relocations retargeted by type:", dict(counts))
 
     # REL section names in dtk's symbols.txt -> REL section index
     REL_SECTIONS = {"text": 1, "rodata": 2, "data": 3, "bss": 4}
@@ -615,10 +757,13 @@ class GcRecompiler:
         if self.patch_decls:
             lines.append("\n/* runtime state used by code patches (config/GXEE8P/patches.txt) */")
             lines += self.patch_decls
+        if self.char_id_offsets:
+            lines.append("\n/* character slots (config/GXEE8P/char_slots.txt, runtime/src/char_slots.c) */")
+            lines.append("uint32_t char_id_seen(uint32_t id, uint32_t ea, uint32_t site);")
         lines.append("\n/* native replacements (config/GXEE8P/hle.txt) */")
         for a, name in sorted(self.hooks.items()):
             lines.append("void f_%08X_orig(Cpu* __restrict c);\nvoid hle_%s(Cpu* c);" % (a, name))
-        open(os.path.join(outdir, "funcs.h"), "w").write("\n".join(lines) + "\n")
+        write_if_changed(os.path.join(outdir, "funcs.h"), "\n".join(lines) + "\n")
 
         t = ['#include "funcs.h"\n#include "recomp_table.h"\n']
         t.append("const RecompEntry g_recomp_funcs[] = {")
@@ -630,10 +775,12 @@ class GcRecompiler:
         t.append("const uint32_t g_recomp_entry_point = 0x%08Xu;" % self.dol.entry)
         t.append("const uint32_t g_rel_base = 0x%08Xu, g_rel_bss = 0x%08Xu, g_rel_bss_size = 0x%08Xu;" % (
             REL_BASE, self.rel_bss, self.rel.bss_size))
+        t.append("const RecompMove g_data_moves[] = {%s{0u, 0u, 0u, 0u}};\nconst unsigned g_data_move_count = %d;" % (
+            "".join("{0x%08Xu, 0x%08Xu, 0x%08Xu, 0x%08Xu}, " % m[:4] for m in self.moves), len(self.moves)))
         t.append("const uint32_t g_rel_prolog = 0x%08Xu;" % (self.rel_addrs[self.rel.prolog_section] + self.rel.prolog))
         t.append("const RecompRange g_code_ranges[] = {%s};\nconst unsigned g_code_range_count = %d;" % (
             ", ".join("{0x%08Xu, 0x%08Xu}" % (lo, hi) for lo, hi, _ in self.img.regions), len(self.img.regions)))
-        open(os.path.join(outdir, "table.c"), "w").write("\n".join(t) + "\n")
+        write_if_changed(os.path.join(outdir, "table.c"), "\n".join(t) + "\n")
 
     def write_report(self, outdir, nfiles):
         with open(os.path.join(outdir, "report.txt"), "w") as f:
