@@ -195,7 +195,7 @@ plugins), `SR_PERFTEST=1`, probe without renderer. Run-to-run spread is ~5-10%.
   (they printed a 64-bit counter with `%u`, which garbled the line on 32-bit ARM: fixed).
 - Race frames after (r2): GP thread busy 51-65 ms per drawn frame (was 123-145), audio mixing 6 ms/frame (was
   42), Auto pacing ~25 steps/s with ~10.6 drawn frames/s. Throughput is now limited by both threads.
-- **-O3** for generated code: +6.5% code, 3-5% faster [uncertain: inside the run-to-run spread]; option
+- **-O3** for generated code: +6.5% code, 2 % slower in a race [confirmed 2026-12-29, over the same race]; option
   `configure.py --gen-opt 3`, default stays -O2. **`-mcpu=cortex-a9`**: byte-identical code to the current
   `-march=armv7-a -mtune=cortex-a9` (dropped).
 - **Memory base in a register does not pay on 32-bit ARM** (static count on one generated file): plain global

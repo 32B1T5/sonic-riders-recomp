@@ -70,7 +70,7 @@ Order agreed with the user (2026-12-28): icons (done), videos (good enough for n
 
 1. Speed: 13-14 % short on average, more in the heavy stretches. Rank functions with the exact profile only (`RECOMP_PROFEXACT=1`). The GX FIFO stores
    (~9 % of a drawn step) were tried twice without a gain (vita-history.md). The profile is flat now, so
-   next come things that help all code (compiler options); packing the hot code gives ~1 % and waits for the end. Compare versions with `SR_DETCLOCK=1`, without `SR_DET_SKIP` (freezes). Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
+   only things that help all code are left: compiler options do not (-O2 Thumb is the best); packing the hot code gives ~1 % and waits for the end. Compare versions with `SR_DETCLOCK=1`, without `SR_DET_SKIP` (freezes). Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
 2. Sound.
 3. Later, if needed, the videos: the heavy scenes of the opening (21.6 of 24), the menu previews, and the story and tutorial movies (full size, 30 pictures a second; not measured). The game's core is
    still full: bit stream reading 21 %, colours 8 %.

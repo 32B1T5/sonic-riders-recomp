@@ -255,3 +255,5 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Hot code packed together** (ld's `--section-ordering-file`, functions in the order of their runs in a race: 99 % of them on 145 pages of 4 KB instead of 225): 22.76 / 25.13 ms against 23.03 / 25.36 for the same
   code linked as usual, one run each; that one is within 0.04 ms of the build before it, so where the code lies hardly moves the numbers by chance [confirmed]. About 1 %. Not in the build: the list
   changes with every function made native, so it belongs at the end of the speed work.
+- **Compiler options for the game's code**, same race, one run each, against 23.03 / 25.36 ms for the usual -O2 Thumb: -O3 23.60 / 25.90, ARM instead of Thumb 24.37 / 26.86, -Os 24.26 / 26.90 (10.2 MB of code
+  instead of 12.4) [confirmed]. -O2 Thumb stays; neither bigger nor smaller code is better as such.
