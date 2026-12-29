@@ -24,6 +24,7 @@ static int audio_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
     rt_thread_raise_priority();
+    rt_thread_raise_priority();  /* above the video helper (movie.c) */
     static int16_t out[2][GRAIN][2];  /* the port still plays one while the next is filled */
     int playing = 0, rc;
     for (unsigned k = 0;; k ^= 1) {
@@ -62,7 +63,8 @@ void platform_audio_push(const int16_t* lr, unsigned frames) {
 }
 
 void vita_audio_report(void) {  /* platform_vita.c, every 10 s */
+    extern _Atomic uint32_t g_ai_lost[2];  /* dsp.c */
     if (g_port < 0) return;
-    rt_log("[audio] %u frames queued; ever: ran dry %u times, %u blocks dropped", atomic_load(&g_written) - atomic_load(&g_played),
-           atomic_load(&g_dry), atomic_load(&g_dropped));
+    rt_log("[audio] %u frames queued; ever: ran dry %u times, %u blocks dropped, not made: %u the clock was late, %u the game was",
+           atomic_load(&g_written) - atomic_load(&g_played), atomic_load(&g_dry), atomic_load(&g_dropped), atomic_load(&g_ai_lost[0]), atomic_load(&g_ai_lost[1]));
 }

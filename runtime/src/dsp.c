@@ -248,9 +248,17 @@ int ai_det_try_raise(void) {  /* 1: one was raised or is being handled (the retr
     return 1;
 }
 
+#ifdef VITA_PORT
+_Atomic uint32_t g_ai_lost[2];  /* audio interrupts that found the last one still waiting: this thread ran late, or the game did */
+#endif
 static int ai_thread(void* arg) {
     (void)arg;
     rt_thread_pin(2);
+#ifdef VITA_PORT
+    /* above the video helper on this core (movie.c): held up by it, two interrupts came at once and the game made one block of sound */
+    rt_thread_raise_priority();
+    rt_thread_raise_priority();
+#endif
     uint64_t next = rt_ticks();
     for (;;) {
         if (!atomic_load(&g_ai_dma_on)) {
@@ -277,6 +285,9 @@ static int ai_thread(void* arg) {
             if (ppc_detclock()) continue;
         }
         mtx_lock(&g_lock);
+#ifdef VITA_PORT
+        if (g_csr & CSR_AIDINT) atomic_fetch_add(&g_ai_lost[(int64_t)(rt_ticks() - next) < 40500000 / 1000], 1);  /* 1 ms */
+#endif
         g_csr |= CSR_AIDINT;
         int irq = (g_csr & CSR_AIDMSK) != 0;
         mtx_unlock(&g_lock);

@@ -292,3 +292,12 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   (over 10 million calls) and on the Vita (its NEON code, 13 reported functions of the player); demo route as before, RAM now differs from the reference in 2 steps, 35 before [confirmed].
 - **Gain on the Vita: ~4.5 %** (500 MHz, one run each): story's opening 24.1 -> 25.1 of 30 on average, tutorial 24.1 -> 25.1, title's opening 21.5-22.8 -> 22.4-23.7 of 24 [likely; close to the spread]. Much
   less than their 18 % in the profile, which was older and charges time to the last function entered. Take a new exact profile before the next step.
+- **A new exact profile (500 MHz):** coefficients 21-23 % of the game's thread, colours 9 %, 800B5FCC 7-8 % (works out where a macroblock's prediction is and calls the block copies), copies ~8 %, 800B5D50 4-7 %, 800ACAAC 2-4 %.
+- **The prediction on the other two cores:** 800B5FCC native (`movie_motion`, with the eight copies inside it) only notes the place in the earlier picture, which is complete by then; the core that transforms and
+  writes the macroblock reads it (`motion_read`). Skipped macroblocks go the same way now. If the game's own code has to write one, the predictions are put where it looks for them (`mb_give_back`).
+- **Checks:** `SR_MOVIECHECK=1` 0 bytes differ in 4.6 million predictions. New `SR_MOVIEHASH=1` logs a hash of each decoded picture: normal run against check run (the game's own result) on the PC, the title's
+  1,293 pictures in a row and the story and tutorial routes equal; the Vita's first 2,283 pictures all among the PC's (its later 822 were not reached on the PC) [confirmed]. Demo route as before.
+- **On the Vita (500 MHz, one run each):** story's opening 24.7-26.3 -> 28.3-30 of 30, tutorial 24-26.6 -> 27.8-29.1 of 30, title 22.4-23.7 -> 23.5-24 of 24 [confirmed]. The game's core now waits 125-145 ms/s for the helpers.
+- **Open: the sound runs dry more often in the videos**, 128 times in the tutorial run (41 before), about once a second while one plays. Not the mixer (0 blocks started late, longest wait
+  0.6 ms): the game is asked for fewer blocks, 192-193 a second instead of 200 (198 before) [confirmed]. The audio clock's thread (dsp.c `ai_thread`, core 2) ran below the helper there; late, it raises two
+  interrupts at once and the game answers one [likely]. Its priority and the sound output's are above the helper's now, and the `[audio]` line counts lost interrupts by cause: implemented, not yet run on the Vita.

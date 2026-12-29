@@ -93,7 +93,7 @@ static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
 #endif
 
 /* --- SR_MOVIECHECK=1: what the native code wrote, against what the game's code writes after it --- */
-#define NCHK 16
+#define NCHK 9
 #include "hle_check.h"
 static uint32_t g_calls[NCHK];
 static void mb_give_back(void);
@@ -357,12 +357,43 @@ static void idct_block(const uint8_t* in, int all, uint8_t* out) {  /* all 0: on
         for (int k = 0; k < 8; k++) st_be16(out + 16 * k, PACK16(TRUNC(half_away(o[0][k])), TRUNC(half_away(o[1][k]))));
     }
 }
+/* --- a macroblock's prediction out of an earlier picture: Cb and Cr 8x8, Y 16x16 (four blocks of 8x8, one after the other);
+ * as it is, or half a pixel to the right (half 1), down (2) or both (3). The game's thread only notes where it is: that picture
+ * is complete and stays, so the core that writes the macroblock reads it. --- */
+typedef struct { uint32_t to; const uint8_t* from[3]; uint32_t w[3], below[3]; int half[3]; } Motion;  /* Cb, Cr, Y; below: from a pixel to the one under it */
+static Motion g_motion[2];
+static inline void px8(uint8_t* o, const uint8_t* a, const uint8_t* b, int half) {
+#ifdef __ARM_NEON
+    uint8x8_t v = vld1_u8(a);
+    if (half == 1) v = vrhadd_u8(v, vld1_u8(a + 1));
+    if (half == 2) v = vrhadd_u8(v, vld1_u8(b));
+    if (half == 3) v = vrshrn_n_u16(vaddq_u16(vaddl_u8(v, vld1_u8(a + 1)), vaddl_u8(vld1_u8(b), vld1_u8(b + 1))), 2);
+    vst1_u8(o, v);
+#else
+    for (int i = 0; i < 8; i++)
+        o[i] = (uint8_t)(half == 0 ? a[i] : half == 1 ? (a[i] + a[i + 1] + 1) >> 1 : half == 2 ? (a[i] + b[i] + 1) >> 1 : (a[i] + a[i + 1] + b[i] + b[i + 1] + 2) >> 2);
+#endif
+}
+static void motion_read(const Motion* m, uint8_t* o) {
+    for (int p = 0; p < 3; p++) {
+        const uint32_t n = p < 2 ? 8 : 16, w = m->w[p], below = m->below[p];
+        const uint8_t* a = m->from[p];
+#define ROWS(half) for (uint32_t y = 0; y < n; y++, a += w) for (uint32_t x = 0; x < n; x += 8) \
+            px8(o + 64 * p + (y >> 3) * 128 + x * 8 + (y & 7) * 8, a + x, a + x + below, half)
+        switch (m->half[p]) { case 0: ROWS(0); break; case 1: ROWS(1); break; case 2: ROWS(2); break; default: ROWS(3); }
+#undef ROWS
+    }
+}
+static const Motion* motion_to(uint32_t to) { return g_motion[0].to == to ? &g_motion[0] : g_motion[1].to == to ? &g_motion[1] : NULL; }
+
 /* --- macroblocks waiting for a free core: the transform and the write into the picture. The game's thread only copies what
  * the next macroblock overwrites. All are written when the player's picture function returns (movie_picture). --- */
 #define BATCH 32
 typedef struct {
     F4 coef[6][16];
     uint8_t pred[384], all[6];
+    Motion motion[2];
+    int motions;     /* 0: pred has the prediction */
     int8_t from[6];  /* by the writer's order: which transformed block; -1: the prediction alone */
     uint32_t used, add, dst[6], step[6], out[6];  /* out: where the game keeps the transformed blocks */
 } Mb;
@@ -373,11 +404,15 @@ static int g_open;  /* g_mb[g_side][g_fill] has its coefficients */
 static void put_block(uint8_t* d, uint32_t step, const uint8_t* res, const uint8_t* p) {
     for (int y = 0; y < 8; y++, d += step, res += 16) st_u8(d, p ? ADDS16(ld_u8(p + 8 * y), ld_be16(res)) : ld_be16(res));
 }
+static void mean(uint8_t* o, const uint8_t* p, const uint8_t* q) { for (int i = 0; i < 384; i += 8) st_u8(o + i, ld_mean(p + i, q + i)); }
 static void mb_item(uint32_t i) {
     const Mb* m = &g_batch[i];
     F4 res[8];
+    uint8_t one[384], two[384];
+    if (m->motions) motion_read(&m->motion[0], one);
+    if (m->motions == 2) motion_read(&m->motion[1], two), mean(one, one, two);
     for (int b = 0; b < 6; b++) {
-        const uint8_t* p = m->pred + 64 * b;
+        const uint8_t* p = (m->motions ? one : m->pred) + 64 * b;
         int f = m->from[b];
         if (f >= 0) {
             idct_block((const uint8_t*)m->coef[f], m->all[f], (uint8_t*)res);
@@ -393,15 +428,18 @@ static void mb_send(void) {
     job_start(mb_item, g_fill, 1);
     g_side ^= 1, g_fill = 0;
 }
-/* the game's own code writes this one: the transformed blocks to where it looks for them */
+/* this one is written at once: the transformed blocks and the predictions to where the game looks for them */
 static void mb_give_back(void) {
     const Mb* m = &g_mb[g_side][g_fill];
     for (int b = 0; g_open && b < 6; b++)
         if (m->used << b >> 31) idct_block((const uint8_t*)m->coef[b], m->all[b], ppc_ptr(m->out[b]));
     g_open = 0;
+    for (int i = 0; i < 2; i++) if (g_motion[i].to) motion_read(&g_motion[i], ppc_ptr(g_motion[i].to));
 }
-static int mb_write(Cpu* c, uint32_t used, uint32_t res, const uint8_t* p, const uint8_t* q) {  /* 0: nothing is waiting */
-    if (!g_open) return 0;
+static int mb_write(Cpu* c, uint32_t used, uint32_t res, uint32_t p, uint32_t q) {  /* p, q: predictions or 0. 0: not done */
+    const Motion *mp = motion_to(p), *mq = motion_to(q);
+    if (!p || !mp || (q && !mq)) mp = NULL;
+    if (used >> 26 ? !g_open : !mp) { mb_give_back(); return 0; }
     Mb* m = &g_mb[g_side][g_fill];
     for (int b = 0; b < 6; b++) {
         m->from[b] = -1;
@@ -411,10 +449,14 @@ static int mb_write(Cpu* c, uint32_t used, uint32_t res, const uint8_t* p, const
         if (m->from[b] < 0) { mb_give_back(); return 0; }
     }
     g_open = 0;
-    m->add = p != NULL;
+    m->add = p != 0;
+    m->motions = !mp ? 0 : q ? 2 : 1;
     for (int b = 0; b < 6; b++) m->dst[b] = ld32(c->r[4] + 4 + 8 * b), m->step[b] = ld32(c->r[4] + 8 + 8 * b);
-    if (q) for (int i = 0; i < 384; i += 8) st_u8(m->pred + i, ld_mean(p + i, q + i));
-    else if (p) memcpy(m->pred, p, 384);
+    if (mp) {
+        m->motion[0] = *mp;
+        if (q) m->motion[1] = *mq;
+    } else if (q) mean(m->pred, ppc_ptr(p), ppc_ptr(q));
+    else if (p) memcpy(m->pred, ppc_ptr(p), 384);
     if (++g_fill == BATCH) mb_send();
     return 1;
 }
@@ -486,42 +528,10 @@ void hle_movie_mb(Cpu* c) {
     mb_end(c, s, coded, lr);
 }
 
-/* --- a macroblock's prediction out of an earlier picture: r3 + 24 where to, + 32 the picture's line length, + 36 the source, + 40 the line below it.
- * 16x16 for Y (four blocks of 8x8, one after the other), 8x8 for Cb and Cr; as it is, or half a pixel to the right, down, or both --- */
-static inline void px8(uint8_t* o, const uint8_t* a, const uint8_t* b, int half) {
-#ifdef __ARM_NEON
-    uint8x8_t v = vld1_u8(a);
-    if (half == 1) v = vrhadd_u8(v, vld1_u8(a + 1));
-    if (half == 2) v = vrhadd_u8(v, vld1_u8(b));
-    if (half == 3) v = vrshrn_n_u16(vaddq_u16(vaddl_u8(v, vld1_u8(a + 1)), vaddl_u8(vld1_u8(b), vld1_u8(b + 1))), 2);
-    vst1_u8(o, v);
-#else
-    for (int i = 0; i < 8; i++)
-        o[i] = (uint8_t)(half == 0 ? a[i] : half == 1 ? (a[i] + a[i + 1] + 1) >> 1 : half == 2 ? (a[i] + b[i] + 1) >> 1 : (a[i] + a[i + 1] + b[i] + b[i + 1] + 2) >> 2);
-#endif
-}
-static inline void fetch(Cpu* c, uint32_t n, int half) {
-    const uint32_t s = c->r[3], to = ld32(s + 24), w = ld32(s + 32);
-    const uint8_t *a = ppc_ptr(ld32(s + 36)), *b = half & 2 ? ppc_ptr(ld32(s + 40)) : a;
-    uint8_t* o = ppc_ptr(to);
-    for (uint32_t y = 0; y < n; y++, a += w, b += w)
-        for (uint32_t x = 0; x < n; x += 8) px8(o + (y >> 3) * 128 + x * 8 + (y & 7) * 8, a + x, b + x, half);
-    wrote(to, n * n);
-}
-#define FETCH(k, name, addr, n, half) static void name(Cpu* c) { fetch(c, n, half); } HLE(k, name, addr, 1)
-FETCH(8, movie_y, 800B7280, 16, 0)
-FETCH(9, movie_y_h, 800B6950, 16, 1)
-FETCH(10, movie_y_v, 800B6DC0, 16, 2)
-FETCH(11, movie_y_hv, 800B6724, 16, 3)
-FETCH(12, movie_c, 800B1CB4, 8, 0)
-FETCH(13, movie_c_h, 800B1598, 8, 1)
-FETCH(14, movie_c_v, 800B1984, 8, 2)
-FETCH(15, movie_c_hv, 800B1468, 8, 3)
-
 /* --- blocks into the picture: r4 + 4: address and line length of each of the six. The game also clears the cache line it
  * writes to; the blocks beside it are written after that, so it makes no difference to the picture. --- */
 static void movie_put(Cpu* c) {
-    if (mb_write(c, 0xFC000000u, c->r[3], NULL, NULL)) return;
+    if (mb_write(c, 0xFC000000u, c->r[3], 0, 0)) return;
     const uint8_t* s = ppc_ptr(c->r[3]);
     for (uint32_t b = 0, l = c->r[4] + 4; b < 6; b++, l += 8) {
         uint32_t d = ld32(l), step = ld32(l + 4);
@@ -531,9 +541,9 @@ static void movie_put(Cpu* c) {
 HLE(2, movie_put, 800B63AC, c->gqr[3] == 0x00070004u)
 
 static inline void pred(Cpu* c, int two) {
-    uint32_t r3 = c->r[3], used = c->r[5];
-    const uint8_t *res = ppc_ptr(ld32(r3 + 4)), *p = ppc_ptr(ld32(r3 + 8)), *q = two ? ppc_ptr(ld32(r3 + 12)) : p;
-    if (used & 0xFC000000u && mb_write(c, used, ld32(r3 + 4), p, two ? q : NULL)) return;
+    uint32_t r3 = c->r[3], used = c->r[5], pea = ld32(r3 + 8), qea = two ? ld32(r3 + 12) : 0;
+    if (mb_write(c, used, ld32(r3 + 4), pea, qea)) return;
+    const uint8_t *res = ppc_ptr(ld32(r3 + 4)), *p = ppc_ptr(pea), *q = two ? ppc_ptr(qea) : p;
     for (uint32_t b = 0, l = c->r[4] + 4; b < 6; b++, l += 8, used <<= 1, res += 128) {
         uint32_t d = ld32(l), step = ld32(l + 4);
         for (int y = 0; y < 8; y++, d += step, p += 8, q += 8) {
@@ -547,6 +557,33 @@ static void movie_pred(Cpu* c) { pred(c, 0); }
 static void movie_pred2(Cpu* c) { pred(c, 1); }
 HLE(3, movie_pred, 800B5D50, c->gqr[3] == 0x00070004u && c->gqr[4] == 0x00040004u)
 HLE(4, movie_pred2, 800B5958, c->gqr[4] == 0x00040004u && c->gqr[5] == 0x3F073F04u)
+
+/* r3: the player's state, + 0x338 the macroblock's row and column, + 0x19C 1: "both" is the mean of a pixel and the one below its right neighbour;
+ * r4: where the prediction goes; r5: gets the macroblock's place in the C and Y pictures; r6: the earlier picture; r7 + 24: the vector, in half pixels */
+static void movie_motion(Cpu* c) {
+    const uint32_t s = c->r[3], to = c->r[4], at = c->r[5], pic = c->r[6], diagonal = ld32(s + 0x19C), row = ld32(s + 0x338), col = ld32(s + 0x33C);
+    const int32_t x = (int32_t)ld32(c->r[7] + 24), y = (int32_t)ld32(c->r[7] + 28);
+    static int side;
+    Motion* m = &g_motion[g_motion[0].to == to ? 0 : g_motion[1].to == to ? 1 : (side ^= 1)];
+    uint32_t ea = 0;
+    m->to = to;
+    for (int p = 0; p < 3; p++) {
+        const int32_t vx = p < 2 ? x / 2 : x, vy = p < 2 ? y / 2 : y;
+        const uint32_t w = (uint32_t)(int32_t)(int16_t)ld16(pic + (p < 2 ? 12 : 14)), n = p < 2 ? 8 : 16, place = n * col + n * row * w;
+        if (p) st32(at + (p - 1) * 4, place);
+        ea = ld32(pic + 4 * p) + place + (uint32_t)(vx >> 1) + (uint32_t)(vy >> 1) * w;
+        m->from[p] = ppc_ptr(ea), m->w[p] = w, m->below[p] = w + (vx & 1 & diagonal);
+        m->half[p] = (vx & 1) | (vy & 1) << 1;
+        if (diagonal && m->half[p] == 3) m->half[p] = 2;
+    }
+    /* what its last copy (Y) leaves in the player's state */
+    st32(s + 0xE4, to + 128), st32(s + 0xEC, m->w[2]), st32(s + 0xF0, ea), st32(s + 0xF4, ea + m->below[2]);
+    if (!checking()) return;
+    motion_read(m, ppc_ptr(to)), m->to = 0;
+    wrote(to, 384), wrote(at, 8), wrote(s + 0xE4, 4), wrote(s + 0xEC, 12);
+}
+static int motion_other(void) { g_motion[0].to = g_motion[1].to = 0; return 0; }
+HLE(8, movie_motion, 800B5FCC, ld32(c->r[3] + 0x19C) < 2 || motion_other())
 
 /* --- the picture: Y, Cb, Cr -> RGBA8 tiles of 4x4. The player adds floats from five tables; each is a constant times
  * (value - offset). Here in 64ths, eight pixels at a time: a colour can be one step (of 255) off. --- */
@@ -599,6 +636,14 @@ static void movie_rgba(Cpu* c) {
     const Picture p = {ppc_ptr(ld32(s)), ppc_ptr(ld32(s + 4)), ppc_ptr(ld32(s + 8)), ld32(s + 12) >> 2, ld32(s + 16) >> 1 << 1,
                        ld32(d), (ld32(d + 12) >> 2) * 64, ld32(d + 8) >> 2};
     job_finish();
+    static int hash = -1;  /* SR_MOVIEHASH=1: each picture as decoded, to compare two runs (one with SR_MOVIECHECK=1: the game's own) */
+    if (hash < 0) hash = getenv("SR_MOVIEHASH") && atoi(getenv("SR_MOVIEHASH"));
+    if (hash) {
+        uint32_t h = 2166136261u;
+        for (uint32_t i = 0; i < 16 * p.w * p.rows; i++) h = (h ^ p.y[i]) * 16777619u;
+        for (uint32_t i = 0; i < 2 * p.cstep * p.rows; i++) h = (((h ^ p.cb[i]) * 16777619u) ^ p.cr[i]) * 16777619u;
+        rt_log("[moviehash] %08X", h);
+    }
     g_pic = p;
     job_start(rgba_row, p.rows, 0);
     /* an interrupt can bring the thread that decodes, whose next job finishes this one */

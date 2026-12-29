@@ -137,7 +137,7 @@ to 8 KB). "PC" = desktop build only. Details: grep the variable in this file and
 **Determinism and online play** (details in docs/ONLINE.md)
 - `SR_DETCLOCK=1`: deterministic mode. `SR_DETTRACE=1`: log every interrupt/disc command with frame and location.
 - `SR_RAMHASH`, `SR_RAMHASH_BLOCKS=<from>-<to>|none`, `SR_RAMHASH_SUB=<block>`, `SR_RAMHASH_REF=<log>` (+ `SR_RAMHASH_REF_DUMPS`), `SR_RAMHASH_KEY=<addr>` (adds e.g. the scene frame 8021BB64), `SR_RAMDUMPAT`, `SR_RAMDUMPKEY[_AFTER]`.
-- `SR_MOVIECHECK=1` (Vita port): the native movie loops (movie.c) and the game's own code both run; `[moviecheck]` lines count the bytes that differ.
+- `SR_MOVIECHECK=1` (Vita port): the native movie loops (movie.c) and the game's own code both run; `[moviecheck]` lines count the bytes that differ. `SR_MOVIEHASH=1`: a hash of each decoded picture (`[moviehash]`), to compare two runs.
 - `SR_RAMHASH_EVERY=<n>` (Vita port): only every n-th step. `SR_DETSTRICT=1` (`VITA_PORT` builds): no host-clock backstops, needed to compare a slow machine (the Vita) with the PC.
 - `SR_RAMSAMPLE=<file>` (needs `SR_RAMHASH=<steps>`): hex addresses, one per line (up to 4096); logs `[ramsample] step N addr old new` on every change. Use it to keep only the candidates of a RAM-dump diff that never flip (found `GAME_RACE_PHASE`, 2026-11-07).
 - `SR_ONLINE_RULES=1` (the online rules offline: menus by player 1, no pause in races; docs/ONLINE.md "Online rules").
