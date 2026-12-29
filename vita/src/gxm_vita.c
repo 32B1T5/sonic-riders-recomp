@@ -705,6 +705,14 @@ static void present(const GxCmd* c, uint64_t t0) {
     static const float white[4] = {1, 1, 1, 1};
     sceGxmSetRegionClip(g_ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, SCR_W - 1, SCR_H - 1);
     sceGxmSetFrontDepthFunc(g_ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    /* black at both sides, every frame: another program's overlay (PSVshell's counter) stays in the buffers otherwise */
+    static const float black[4] = {0, 0, 0, 1};
+    SceGxmFragmentProgram* plain = rect_program(0x18);
+    if (plain) {
+        sceGxmSetFragmentProgram(g_ctx, plain);
+        rect(0, 0, (SCR_W - w) / 2, SCR_H, SCR_W, SCR_H, uv, black, 0.5f);
+        rect((SCR_W + w) / 2, 0, (SCR_W - w) / 2, SCR_H, SCR_W, SCR_H, uv, black, 0.5f);
+    }
     sceGxmSetFragmentProgram(g_ctx, g_present_fp);
     sceGxmSetFragmentTexture(g_ctx, 0, &g_efb_tex);
     rect((SCR_W - w) / 2, 0, w, SCR_H, SCR_W, SCR_H, uv, white, 0.5f);

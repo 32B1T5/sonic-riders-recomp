@@ -185,3 +185,10 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   5.1 billion bytes of the opening movie and 0.7 billion in the menu run, none differs. Profiler samples of the game threads over the same steps: 7,588 -> 3,872.
 - Demo route: 74 captures as the reference. RAM differs in 31 steps, all during the movie: the transform's work buffer (8022CA80, 288 bytes) and up to 6 words at 801E6F00,
   probably old stack [likely]; none after it. Unproven: the speed on the Vita.
+- **On the Vita:** better and the opening reaches its end, but pictures are skipped and PSVshell's counter jumps between 20 and 70.
+- **Rhythm, simulated on the PC** (delays added in the colour conversion, the inverse transform and the texture unpacking): the movie has 24 pictures a second, so steps with a
+  new picture are heavy and the others nearly free. With 25 ms of unpacking per picture Auto shows bursts (0, 1 or 2 retraces between frames); with 35 ms, 129 pictures of one run are never
+  shown; with 8 ms every frame is on time and pictures last two and three retraces in turn, the best there is. The same cause on the Vita is likely, not measured.
+- **Fix:** the unpacking (a loop per pixel, a hash of all 1.2 MB) has a NEON path and only the sampled hash.
+- **Tried and dropped:** a steady 30 while a movie plays. It holds every fourth picture twice as long, saves none at the heavy loads and slows the game (60 -> 48 steps/s).
+- **Black sides:** `present` drew only the 4:3 picture, so an overlay stayed in the buffers; two black rectangles per frame now. Demo route: 74 captures as the reference.

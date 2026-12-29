@@ -49,13 +49,16 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
 - Mode Select's list, the five modes and saving (a story mission kept after a restart): right on the Vita, reported by the player (2026-12-28).
 
 - **Videos** (`vita/src/runtime/movie.c`, hooks in `vita/hle.txt`): the movie player's inner loops are native. **Tested** on the PC: every byte as the game's code
-  (`SR_MOVIECHECK=1`: opening movie, the previews of Normal Race), half the processor time during the opening movie. **Not run on the Vita.**
+  (`SR_MOVIECHECK=1`: opening movie, the previews of Normal Race), half the processor time during the opening movie. On the Vita (2026-12-28): better, the
+  opening reaches its end, but pictures are still skipped, there and in the menus (player's report, no numbers).
+  Since then (`gx_texture.c`): a movie picture (RGBA8, no power of two) is unpacked with NEON and not hashed whole. **Not run on the Vita**, and the PC does not run the NEON code.
+- **Black sides** (`gxm_vita.c` present): cleared in every frame; PSVshell's counter stayed in the buffers. **Not run on the Vita.** Chosen: plain black, no picture.
 
 ## Next
 
 Order agreed with the user (2026-12-28): icons (done), videos, speed, sound.
 
-1. Videos: put the native loops on the Vita; do the opening video and the previews at the right of the mode menus still stutter?
+1. Videos: put the faster picture unpacking on the Vita (with the log on, for the `[pace]` numbers); do the opening video and the previews at the right of the mode menus still stutter?
 2. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default. With the next measuring round: the
    same program twice, for the spread between runs. Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
 3. Sound.

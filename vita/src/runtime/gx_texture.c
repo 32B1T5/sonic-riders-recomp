@@ -15,6 +15,9 @@
 #include "ddcheck.h"
 #if !defined(__SWITCH__) && !defined(__ANDROID__) && !defined(SR_IOS)
 #include "countdown_atlas.h"
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #endif
 
 static uint8_t g_tmem[0x100000];  /* 1 MiB: TLUTs are loaded into the upper half */
@@ -383,6 +386,22 @@ static void decode(uint8_t* out, const uint8_t* src, int fmt, uint32_t w, uint32
     int bw = k_bw[fmt], bh = k_bh[fmt];
     uint32_t bx_n = (w + bw - 1) / bw, by_n = (h + bh - 1) / bh;
     const uint8_t* s = src;
+#ifdef __ARM_NEON
+    if (fmt == 6 && !((w | h) & 3)) {  /* the movies' pictures, 24 a second */
+        for (uint32_t y = 0; y < h; y += 4)
+            for (uint32_t x = 0; x < w; x += 4, s += 64) {
+                uint8x16x2_t ar = vld2q_u8(s), gb = vld2q_u8(s + 32);
+                uint8x16x2_t rg = vzipq_u8(ar.val[1], gb.val[0]), ba = vzipq_u8(gb.val[1], ar.val[0]);
+                uint8_t* o = out + (y * w + x) * 4;
+                for (int k = 0; k < 2; k++) {
+                    uint16x8x2_t p = vzipq_u16(vreinterpretq_u16_u8(rg.val[k]), vreinterpretq_u16_u8(ba.val[k]));
+                    vst1q_u8(o + (size_t)(2 * k) * w * 4, vreinterpretq_u8_u16(p.val[0]));
+                    vst1q_u8(o + (size_t)(2 * k + 1) * w * 4, vreinterpretq_u8_u16(p.val[1]));
+                }
+            }
+        return;
+    }
+#endif
     for (uint32_t by = 0; by < by_n; by++)
         for (uint32_t bx = 0; bx < bx_n; bx++) {
             if (fmt == 6) {  /* RGBA8: 32 bytes of AR pairs, then 32 bytes of GB pairs */
@@ -669,6 +688,8 @@ int gx_texture_lookup(int map) {
     /* changed? a sampled hash every frame, the full hash every 16th frame (staggered): textures the
      * game rewrites in part are noticed within 16 frames */
     g_gp_part = GPP_TEXHASH;
+    /* a movie's picture (RGBA8, no power of two) is replaced whole: the sampled hash is enough */
+    const int movie = fmt == 6 && ((w & (w - 1)) || (h & (h - 1)));
     /* with change notices (gx_vcache.c) the sampled hash is needed only after one; the full hash every
      * 16th frame stays, so a write nobody reported is still found */
     int known = e->valid && e->key == key;
@@ -686,7 +707,7 @@ int gx_texture_lookup(int map) {
         hsh = real;
     }
     if (known && e->hash == hsh) {
-        if (((g_frame + (uint32_t)(key >> 5)) & 15) || (hash_bytes(src, size) ^ th) == e->full) {
+        if (((g_frame + (uint32_t)(key >> 5)) & 15) || movie || (hash_bytes(src, size) ^ th) == e->full) {
             if (e->pending) {
                 uint32_t pw, ph;
                 unsigned bc7 = 0;
@@ -789,7 +810,7 @@ int gx_texture_lookup(int map) {
     t->gen++;
     e->key = key;
     e->hash = hsh;
-    e->full = hash_bytes(src, size) ^ th;
+    e->full = movie ? 0 : hash_bytes(src, size) ^ th;
     e->id = t->id;
     e->valid = 1;
     e->pal = tlut != NULL;
