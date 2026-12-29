@@ -41,7 +41,8 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
 - **Controls** (`vita/src/input_vita.c`): the PS5 port's layout, L / R = L / R, Z on Select. **Tested** on the Vita (2026-12-28: menus and one whole race, no button reported wrong); no settings menu yet.
 - **Mode Select had no list of modes on the Vita**: its rows are full-format draws (the author's additions move them), which the Vita left out. They are made
   compact at the end of the frame now (`gx_vc_pack`). On the PC the pictures are the same as the shared renderer's, bit for bit [tested]; **not run on the Vita**.
-  With an empty card every mode opens on the PC. The Online page was as invisible as the list; online play was never tried on the Vita.
+  With an empty card every mode opens on the PC. The Online row is hidden on the Vita (user decision, 2026-12-28), as on
+  the Switch 2: online play was never tried there.
 
 ## Next
 

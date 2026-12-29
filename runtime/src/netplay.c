@@ -2580,7 +2580,7 @@ static unsigned online_title(void) {
     return 0;                                                            /* the Online page */
 }
 static int mode_online_enabled(uint32_t work) {
-#if defined(__SWITCH2__)
+#if defined(__SWITCH2__) || defined(VITA_PORT)  /* Vita: the same, never tested there (user decision, 2026-12-28) */
     /* Switch 2: no Online row (user decision, 2026-12-18): online was never tested on its hardware. The original
      * Switch has the row again since v0.16.0 (user, 2026-12-25): with state sync a machine that cannot draw 60
      * pictures a second no longer slows the room (docs/notes/state-sync.md "On the Switch"); it still races in
