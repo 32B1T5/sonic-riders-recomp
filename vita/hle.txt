@@ -4,6 +4,7 @@
 800E0C8C movie_rgba     # YCbCr 4:2:0 -> RGBA8 texture
 800B7934 movie_coefs    # a block's coefficients from the bit stream (P and B macroblocks)
 800BFFFC movie_coefs_i  # the same, I macroblocks
+800AEE00 movie_picture  # the game's own, then waits for the blocks other cores still write
 800A98D8 movie_idct     # the inverse transform of a macroblock's six 8x8 blocks
 800B63AC movie_put      # six blocks: the residue alone
 800B5D50 movie_pred     # prediction (+ residue)

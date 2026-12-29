@@ -1,5 +1,5 @@
-/* The movie player's inner loops (CRI Sofdec, MPEG-1), native: vita/hle.txt. Every byte is what the game's code writes;
- * SR_MOVIECHECK=1 runs both and compares. A quantizer (GQR) set differently than the player does it: the game's code. */
+/* The movie player's inner loops (CRI Sofdec, MPEG-1), native: vita/hle.txt. Every byte is what the game's code writes
+ * (the colours: at most one step off); SR_MOVIECHECK=1 runs both and compares. A quantizer (GQR) set differently than the player does it: the game's code. */
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <threads.h>
@@ -31,17 +31,18 @@ static inline F4 half_away(F4 a) {  /* a + (a >= 0 ? .5 : -.5) */
     /* by the sign bit: the compiler makes four scalar compares of a float vcge, for the sake of denormals */
     return vaddq_f32(a, vbslq_f32(vdupq_n_u32(0x80000000u), a, vdupq_n_f32(.5f)));
 }
-/* eight bytes minus a bias, as floats */
-static inline void ld_floats(const uint8_t* p, int bias, F4* a, F4* b) {
-    int16x8_t v = vsubq_s16(ld_u8(p), vdupq_n_s16(bias));
-    *a = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))), *b = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v)));
-}
-/* one half of a texture tile: 16 pixels of a, b (as whole numbers), clamped and interleaved */
+/* a * k / 32768, rounded; halves of two; sums that stop at the ends */
+static inline S8 mulr(S8 a, int k) { return vqrdmulhq_s16(a, vdupq_n_s16(k)); }
+static inline S8 lo8(S8 a, S8 b) { return vcombine_s16(vget_low_s16(a), vget_low_s16(b)); }
+static inline S8 hi8(S8 a, S8 b) { return vcombine_s16(vget_high_s16(a), vget_high_s16(b)); }
+static inline S8 bias_shl(S8 a, int bias, int n) { return vshlq_s16(vsubq_s16(a, vdupq_n_s16(bias)), vdupq_n_s16(n)); }
+static inline S8 twice(S8 a) { return vzipq_s16(a, a).val[0]; }
+/* one half of a texture tile: 16 pixels of a, b (in 64ths), clamped and interleaved */
 static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
-    uint8x16x2_t v = {{vcombine_u8(vqmovun_s16(a0), vqmovun_s16(a1)), vcombine_u8(vqmovun_s16(b0), vqmovun_s16(b1))}};
+    uint8x16x2_t v = {{vcombine_u8(vqshrun_n_s16(a0, 6), vqshrun_n_s16(a1, 6)), vcombine_u8(vqshrun_n_s16(b0, 6), vqshrun_n_s16(b1, 6))}};
     vst2q_u8(p, v);
 }
-#define ALL255 vdupq_n_s16(255)
+#define ALL255 vdupq_n_s16(255 << 6)
 #else
 #include <emmintrin.h>
 typedef __m128 F4;
@@ -73,21 +74,26 @@ static inline F4 half_away(F4 a) {
     F4 neg = _mm_cmplt_ps(a, _mm_setzero_ps());
     return _mm_add_ps(a, _mm_or_ps(_mm_and_ps(neg, _mm_set1_ps(-.5f)), _mm_andnot_ps(neg, _mm_set1_ps(.5f))));
 }
-static inline void ld_floats(const uint8_t* p, int bias, F4* a, F4* b) {
-    __m128i v = _mm_sub_epi16(ld_u8(p), _mm_set1_epi16((short)bias));
-    *a = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16)), *b = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(v, v), 16));
+static inline S8 mulr(S8 a, int k) {
+    S8 b = _mm_set1_epi16(k), h = _mm_mulhi_epi16(a, b), l = _mm_mullo_epi16(a, b);
+    return _mm_add_epi16(_mm_or_si128(_mm_slli_epi16(h, 1), _mm_srli_epi16(l, 15)), _mm_and_si128(_mm_srli_epi16(l, 14), _mm_set1_epi16(1)));
 }
+static inline S8 lo8(S8 a, S8 b) { return _mm_unpacklo_epi64(a, b); }
+static inline S8 hi8(S8 a, S8 b) { return _mm_unpackhi_epi64(a, b); }
+static inline S8 bias_shl(S8 a, int bias, int n) { return _mm_slli_epi16(_mm_sub_epi16(a, _mm_set1_epi16(bias)), n); }
+static inline S8 twice(S8 a) { return _mm_unpacklo_epi16(a, a); }
 static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
-    __m128i a = _mm_packus_epi16(a0, a1), b = _mm_packus_epi16(b0, b1);
+    __m128i a = _mm_packus_epi16(_mm_srai_epi16(a0, 6), _mm_srai_epi16(a1, 6)), b = _mm_packus_epi16(_mm_srai_epi16(b0, 6), _mm_srai_epi16(b1, 6));
     _mm_storeu_si128((__m128i*)p, _mm_unpacklo_epi8(a, b));
     _mm_storeu_si128((__m128i*)(p + 16), _mm_unpackhi_epi8(a, b));
 }
-#define ALL255 _mm_set1_epi16(255)
+#define ALL255 _mm_set1_epi16(255 << 6)
 #endif
 
 /* --- SR_MOVIECHECK=1: what the native code wrote, against what the game's code writes after it --- */
 #define NCHK 7
-static struct { uint32_t ea, n, at; } g_wr[4096];
+static struct { uint32_t ea, n, at, off; } g_wr[4096];
+static uint32_t g_off;  /* how far a byte may be off: 1 for the colours */
 static uint8_t g_wrb[1 << 21];
 static uint32_t g_nwr, g_wrn;
 static struct { uint32_t ea, n; uint8_t b[64]; } g_undo[4];  /* what the native code reads and changes: put back for the game's */
@@ -101,7 +107,7 @@ static void wrote(uint32_t ea, uint32_t n) {
     if (!checking()) return;
     if (g_nwr == 4096 || g_wrn + n > sizeof g_wrb) { rt_log("[moviecheck] list full"); return; }
     memcpy(g_wrb + g_wrn, ppc_ptr(ea), n);
-    g_wr[g_nwr].ea = ea, g_wr[g_nwr].n = n, g_wr[g_nwr++].at = g_wrn;
+    g_wr[g_nwr].ea = ea, g_wr[g_nwr].n = n, g_wr[g_nwr].off = g_off, g_wr[g_nwr++].at = g_wrn;
     g_wrn += n;
 }
 static void undo(uint32_t ea, uint32_t n) {
@@ -123,7 +129,7 @@ static void run(Cpu* c, void (*native)(Cpu*), void (*orig)(Cpu*), int k, const c
     for (uint32_t i = 0; i < g_nwr; i++) {
         const uint8_t *a = g_wrb + g_wr[i].at, *b = ppc_ptr(g_wr[i].ea);
         for (uint32_t j = 0; j < g_wr[i].n; j++)
-            if (a[j] != b[j] && bad[k]++ < 5) rt_log("[moviecheck] %s: call %llu, %08X is %02X, the game's code writes %02X", name,
+            if ((uint32_t)abs(a[j] - b[j]) > g_wr[i].off && bad[k]++ < 5) rt_log("[moviecheck] %s: call %llu, %08X is %02X, the game's code writes %02X", name,
                                                       (unsigned long long)calls[k], g_wr[i].ea + j, a[j], b[j]);
         bytes[k] += g_wr[i].n;
     }
@@ -131,13 +137,17 @@ static void run(Cpu* c, void (*native)(Cpu*), void (*orig)(Cpu*), int k, const c
                                                       (unsigned long long)bytes[k], (unsigned long long)bad[k]);
 }
 static uint32_t g_calls[NCHK];
+static void mb_give_back(void);
 #define HLE(k, name, addr, cond)                                                                                   \
     void f_##addr##_orig(Cpu* c);                                                                                  \
     void hle_##name(Cpu* c) {                                                                                      \
         g_ppc_cur_fn = 0x##addr##u;  /* for the profiler */                                                        \
         g_calls[k]++;                                                                                              \
         if (cond) run(c, name, f_##addr##_orig, k, #name);                                                         \
-        else f_##addr##_orig(c);                                                                                   \
+        else {                                                                                                     \
+            if (k >= 2 && k <= 4) mb_give_back();  /* the writers */                                               \
+            f_##addr##_orig(c);                                                                                    \
+        }                                                                                                          \
     }
 
 /* --- a block's coefficients from the bit stream (MPEG-1, table B.14), times the quantizer and the transform's scale ---
@@ -159,6 +169,16 @@ static void code_table(void) {
                 g_code[v].neg = v >> (7 - k[i].len) & 1;
             }
     for (unsigned v = 0x80; v < 0xC0; v++) g_code[v].len = 2;  /* the end of the block */
+}
+/* v * scale, both big-endian floats in memory. On the Vita the product must not go through an integer register: a long wait */
+static inline void put_coef(uint8_t* out, int32_t v, const uint8_t* scale) {
+#ifdef __ARM_NEON
+    float32x2_t k = vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_u32(vld1_dup_u32((const uint32_t*)scale))));
+    uint8x8_t r = vrev32_u8(vreinterpret_u8_f32(vmul_f32(vcvt_f32_s32(vdup_n_s32(v)), k)));
+    vst1_lane_u32((uint32_t*)out, vreinterpret_u32_u8(r), 0);
+#else
+    put32(out, f32_as_u32((float)v * u32_as_f32(be32(scale))));
+#endif
 }
 typedef struct { uint32_t cur, next, pos; const uint8_t* p; } Bits;
 static inline uint32_t peek(const Bits* b) { return b->cur | b->next >> 1 >> (31 - b->pos); }
@@ -232,7 +252,7 @@ static inline void coefs(Cpu* c, int intra) {
         i = (int8_t)*zz;
         put32(blk + 0x10, (uint32_t)i);
         int32_t f = (((int32_t)((2 * level + 1) * q * matrix[i]) >> 4) - 1) | 1;
-        put32(out + 4 * i, f32_as_u32((float)(neg ? -f : f) * u32_as_f32(be32(scale + 4 * i))));
+        put_coef(out + 4 * i, neg ? -f : f, scale + 4 * i);
     }
     for (;;) {
         v = peek(&b);
@@ -247,7 +267,7 @@ static inline void coefs(Cpu* c, int intra) {
         }
         i = (int8_t)*zz;
         int32_t f = (((int32_t)((2 * level + !intra) * q * matrix[i]) >> 4) - 1) | 1;
-        put32(out + 4 * i, f32_as_u32((float)(neg ? -f : f) * u32_as_f32(be32(scale + 4 * i))));
+        put_coef(out + 4 * i, neg ? -f : f, scale + 4 * i);
     }
     put32(r, b.cur), put32(r + 4, b.next), put32(r + 8, b.pos), put32(r + 12, be32(r + 12) + (uint32_t)(b.p - (const uint8_t*)ppc_ptr(be32(r + 12))));
     if ((uint32_t)i != be32(blk + 0x10)) i = -i;  /* 0 or more: the first coefficient only */
@@ -260,53 +280,205 @@ static void movie_coefs_i(Cpu* c) { coefs(c, 1); }
 HLE(5, movie_coefs, 800B7934, !ld32(0x800EB2C0u) && !ld32(0x800EB2C4u))
 HLE(6, movie_coefs_i, 800BFFFC, 1)
 
+/* --- work the game's core shares: one job at a time, and every core that has time takes its next item. The game's thread
+ * never stops in the middle of an item, so whichever guest thread runs can finish a job. --- */
+static mtx_t g_lock;
+static cnd_t g_go, g_done;
+static void (*g_item)(uint32_t);
+static int g_short;
+static uint32_t g_items, g_job, g_busy;  /* g_job: jobs so far; g_busy: helpers at work (under g_lock) */
+static _Atomic uint32_t g_next;
+static uint64_t g_waited;  /* ns the game's thread stood still for the helpers */
+static uint32_t g_own;     /* items it did itself */
+static int helper(void* core) {
+    rt_thread_pin((int)(intptr_t)core);
+    int high = 0;
+    mtx_lock(&g_lock);
+    for (uint32_t seen = 0;;) {
+        while (seen == g_job) cnd_wait(&g_go, &g_lock);
+        seen = g_job;
+        g_busy++;
+        mtx_unlock(&g_lock);
+        /* short items go first: paused in the middle of one (for the renderer, the mixer), the game's core would wait */
+        if (g_short != high) high = g_short, high ? rt_thread_raise_priority() : rt_thread_lower_priority();
+        for (uint32_t i; (i = atomic_fetch_add(&g_next, 1)) < g_items;) g_item(i);
+        mtx_lock(&g_lock);
+        if (!--g_busy) cnd_signal(&g_done);
+    }
+    return 0;
+}
+static void job_finish(void) {
+    if (!g_job) return;
+    for (uint32_t i; (i = atomic_fetch_add(&g_next, 1)) < g_items; g_own++) g_item(i);
+    uint64_t t = platform_now_ns();
+    mtx_lock(&g_lock);
+    while (g_busy) cnd_wait(&g_done, &g_lock);
+    mtx_unlock(&g_lock);
+    g_waited += platform_now_ns() - t;
+}
+static void job_start(void (*item)(uint32_t), uint32_t n, int is_short) {  /* after job_finish */
+    if (!g_job) {
+        mtx_init(&g_lock, mtx_plain), cnd_init(&g_go), cnd_init(&g_done);
+        for (intptr_t core = 1; core <= 2; core++) {
+#ifdef __vita__
+            void vita_thread_start_small(int (*fn)(void*), void* arg);
+            vita_thread_start_small(helper, (void*)core);
+#else
+            rt_thread_start(helper, (void*)core);
+#endif
+        }
+    }
+    mtx_lock(&g_lock);
+    while (g_busy) cnd_wait(&g_done, &g_lock);  /* one that woke up late for the last job */
+    g_item = item, g_items = n, g_short = is_short;
+    atomic_store(&g_next, 0);
+    g_job++;
+    cnd_broadcast(&g_go);
+    mtx_unlock(&g_lock);
+}
+
 /* --- the inverse transform (AAN, floating point) --- */
+#ifdef __ARM_NEON
+#define MULK(a, i) vmulq_lane_f32(a, (i) < 2 ? vget_low_f32(k) : vget_high_f32(k), (i) & 1)  /* one register for the four */
+#else
+#define MULK(a, i) MUL(a, k_idct[i])
+#endif
+static const float k_idct[4] = {1.41421354f, .765366852f, 1.08239222f, 2.61312604f};
 static inline void idct8(const F4* x, F4* o) {
-    F4 s26 = ADD(x[2], x[6]), t = SUB(MUL(SUB(x[2], x[6]), 1.41421354f), s26);
+#ifdef __ARM_NEON
+    F4 k = vld1q_f32(k_idct);
+#endif
+    F4 s26 = ADD(x[2], x[6]), t = SUB(MULK(SUB(x[2], x[6]), 0), s26);
     F4 d04 = SUB(x[0], x[4]), s04 = ADD(x[0], x[4]);
     F4 e0 = ADD(s04, s26), e1 = ADD(d04, t), e2 = SUB(d04, t), e3 = SUB(s04, s26);
     F4 d53 = SUB(x[5], x[3]), s53 = ADD(x[5], x[3]), d17 = SUB(x[1], x[7]), s17 = ADD(x[1], x[7]);
-    F4 q0 = ADD(s17, s53), z = MUL(SUB(d53, d17), .765366852f);
-    F4 q1 = SUB(SUB(MUL(d17, 1.08239222f), z), q0);
-    F4 q2 = SUB(MUL(SUB(s17, s53), 1.41421354f), q1);
-    F4 q3 = SUB(SUB(MUL(d53, 2.61312604f), z), q2);
+    F4 q0 = ADD(s17, s53), z = MULK(SUB(d53, d17), 1);
+    F4 q1 = SUB(SUB(MULK(d17, 2), z), q0);
+    F4 q2 = SUB(MULK(SUB(s17, s53), 0), q1);
+    F4 q3 = SUB(SUB(MULK(d53, 3), z), q2);
     o[0] = ADD(e0, q0), o[7] = SUB(e0, q0);
     o[1] = ADD(e1, q1), o[6] = SUB(e1, q1);
     o[2] = ADD(e2, q2), o[5] = SUB(e2, q2);
     o[3] = ADD(e3, q3), o[4] = SUB(e3, q3);
 }
+/* The loops are unrolled for the registers: passed through arrays on the stack the values cost the Vita half as much again. */
+static inline void turn4(const F4* q, F4* o) {
+    F4 a = zip_lo(q[0], q[1]), b = zip_hi(q[0], q[1]), d = zip_lo(q[2], q[3]), e = zip_hi(q[2], q[3]);
+    o[0] = lo_lo(a, d), o[1] = hi_hi(a, d), o[2] = lo_lo(b, e), o[3] = hi_hi(b, e);
+}
+static void idct_block(const uint8_t* in, int all, uint8_t* out) {  /* all 0: only the first coefficient is there */
+    if (!all) {
+        float v = u32_as_f32(be32(in));
+        uint16_t h = __builtin_bswap16((uint16_t)(int32_t)(v < 0 ? v - .5f : v + .5f));
+        for (int i = 0; i < 64; i++) memcpy(out + 2 * i, &h, 2);
+    } else {
+        F4 m[2][8], x[8], t[8], o[2][8];  /* m[g][4h + r]: columns 4h.. of the first pass' rows, turned */
+#pragma GCC unroll 2
+        for (int g = 0; g < 2; g++) {
+            const uint8_t* p = in + 128 * g;
+#pragma GCC unroll 4
+            for (int k = 0; k < 4; k++) {
+                F4 a = ld_be32(p + 16 * k), d = ld_be32(p + 64 + 16 * k);
+                x[2 * k] = lo_lo(a, d), x[2 * k + 1] = hi_hi(a, d);
+            }
+            idct8(x, t);
+            turn4(t, m[g]), turn4(t + 4, m[g] + 4);
+        }
+#pragma GCC unroll 2
+        for (int h = 0; h < 2; h++) {
+            F4 q[8];
+#pragma GCC unroll 4
+            for (int k = 0; k < 4; k++) q[k] = m[0][4 * h + k], q[4 + k] = m[1][4 * h + k];
+            idct8(q, o[h]);
+        }
+#pragma GCC unroll 8
+        for (int k = 0; k < 8; k++) st_be16(out + 16 * k, PACK16(TRUNC(half_away(o[0][k])), TRUNC(half_away(o[1][k]))));
+    }
+}
+/* --- macroblocks waiting for a free core: the transform and the write into the picture. The game's thread only copies what
+ * the next macroblock overwrites. All are written when the player's picture function returns (movie_picture). --- */
+#define BATCH 32
+typedef struct {
+    F4 coef[6][16];
+    uint8_t pred[384], all[6];
+    int8_t from[6];  /* by the writer's order: which transformed block; -1: the prediction alone */
+    uint32_t used, add, dst[6], step[6], out[6];  /* out: where the game keeps the transformed blocks */
+} Mb;
+static Mb g_mb[2][BATCH];
+static const Mb* g_batch;
+static uint32_t g_side, g_fill;
+static int g_open;  /* g_mb[g_side][g_fill] has its coefficients */
+static void put_block(uint8_t* d, uint32_t step, const uint8_t* res, const uint8_t* p) {
+    for (int y = 0; y < 8; y++, d += step, res += 16) st_u8(d, p ? ADDS16(ld_u8(p + 8 * y), ld_be16(res)) : ld_be16(res));
+}
+static void mb_item(uint32_t i) {
+    const Mb* m = &g_batch[i];
+    F4 res[8];
+    for (int b = 0; b < 6; b++) {
+        const uint8_t* p = m->pred + 64 * b;
+        int f = m->from[b];
+        if (f >= 0) {
+            idct_block((const uint8_t*)m->coef[f], m->all[f], (uint8_t*)res);
+            put_block(ppc_ptr(m->dst[b]), m->step[b], (const uint8_t*)res, m->add ? p : NULL);
+        } else
+            for (int y = 0; y < 8; y++) memcpy(ppc_ptr(m->dst[b] + m->step[b] * y), p + 8 * y, 8);
+    }
+}
+static void mb_send(void) {
+    if (!g_fill) return;
+    job_finish();
+    g_batch = g_mb[g_side];
+    job_start(mb_item, g_fill, 1);
+    g_side ^= 1, g_fill = 0;
+}
+/* the game's own code writes this one: the transformed blocks to where it looks for them */
+static void mb_give_back(void) {
+    const Mb* m = &g_mb[g_side][g_fill];
+    for (int b = 0; g_open && b < 6; b++)
+        if (m->used << b >> 31) idct_block((const uint8_t*)m->coef[b], m->all[b], ppc_ptr(m->out[b]));
+    g_open = 0;
+}
+static int mb_write(Cpu* c, uint32_t used, uint32_t res, const uint8_t* p, const uint8_t* q) {  /* 0: nothing is waiting */
+    if (!g_open) return 0;
+    Mb* m = &g_mb[g_side][g_fill];
+    for (int b = 0; b < 6; b++) {
+        m->from[b] = -1;
+        if (!(used << b >> 31)) continue;
+        for (int f = 0; f < 6; f++)
+            if (m->used << f >> 31 && m->out[f] == res + 128 * b) m->from[b] = f;
+        if (m->from[b] < 0) { mb_give_back(); return 0; }
+    }
+    g_open = 0;
+    m->add = p != NULL;
+    for (int b = 0; b < 6; b++) m->dst[b] = ld32(c->r[4] + 4 + 8 * b), m->step[b] = ld32(c->r[4] + 8 + 8 * b);
+    if (q) for (int i = 0; i < 384; i += 8) st_u8(m->pred + i, ld_mean(p + i, q + i));
+    else if (p) memcpy(m->pred, p, 384);
+    if (++g_fill == BATCH) mb_send();
+    return 1;
+}
+void f_800AEE00_orig(Cpu* c);
+void hle_movie_picture(Cpu* c) {
+    f_800AEE00_orig(c);
+    mb_send();
+    job_finish();
+}
+
 /* r3: a byte per block (0: only its first coefficient), r3 + 0x2C the coefficients, + 0x30 the outputs; r4: blocks in use from bit 31 */
 static void movie_idct(Cpu* c) {
     uint32_t r3 = c->r[3], used = c->r[4], coef = ld32(r3 + 0x2C), outs = ld32(r3 + 0x30);
+    Mb* m = checking() ? NULL : &g_mb[g_side][g_fill];
+    if (m) m->used = used, g_open = 1;
     for (uint32_t b = 0; b < 6; b++, used <<= 1, coef += 0x100, outs += 4) {
         if (!(used >> 31)) continue;
         const uint8_t* in = ppc_ptr(coef);
         uint32_t oea = ld32(outs);
-        uint8_t* out = ppc_ptr(oea);
-        if (!ld8(r3 + b)) {
-            float v = u32_as_f32(ld32(coef));
-            uint16_t h = __builtin_bswap16((uint16_t)(int32_t)(v < 0 ? v - .5f : v + .5f));
-            for (int i = 0; i < 64; i++) memcpy(out + 2 * i, &h, 2);
-        } else {
-            F4 m[2][8], x[8], o[2][8];  /* m[g][k]: columns 4g..4g+3 of row k after the first pass */
-            for (int g = 0; g < 2; g++) {
-                const uint8_t* p = in + 128 * g;
-                for (int k = 0; k < 4; k++) {
-                    F4 a = ld_be32(p + 16 * k), d = ld_be32(p + 64 + 16 * k);
-                    x[2 * k] = lo_lo(a, d), x[2 * k + 1] = hi_hi(a, d);
-                }
-                idct8(x, m[g]);
-            }
-            for (int h = 0; h < 2; h++) {
-                for (int g = 0; g < 2; g++) {  /* transpose 4x4 */
-                    const F4* q = m[g] + 4 * h;
-                    F4 a = zip_lo(q[0], q[1]), b2 = zip_hi(q[0], q[1]), d = zip_lo(q[2], q[3]), e = zip_hi(q[2], q[3]);
-                    x[4 * g] = lo_lo(a, d), x[4 * g + 1] = hi_hi(a, d), x[4 * g + 2] = lo_lo(b2, e), x[4 * g + 3] = hi_hi(b2, e);
-                }
-                idct8(x, o[h]);
-            }
-            for (int k = 0; k < 8; k++) st_be16(out + 16 * k, PACK16(TRUNC(half_away(o[0][k])), TRUNC(half_away(o[1][k]))));
+        int all = ld8(r3 + b);
+        if (m) {
+            memcpy(m->coef[b], in, all ? 256 : 4);
+            m->all[b] = all != 0, m->out[b] = oea;
+            continue;
         }
+        idct_block(in, all, ppc_ptr(oea));
         wrote(oea, 128);
     }
 }
@@ -315,6 +487,7 @@ HLE(1, movie_idct, 800A98D8, c->gqr[7] == 0x00070007u)
 /* --- blocks into the picture: r4 + 4: address and line length of each of the six. The game also clears the cache line it
  * writes to; the blocks beside it are written after that, so it makes no difference to the picture. --- */
 static void movie_put(Cpu* c) {
+    if (mb_write(c, 0xFC000000u, c->r[3], NULL, NULL)) return;
     const uint8_t* s = ppc_ptr(c->r[3]);
     for (uint32_t b = 0, l = c->r[4] + 4; b < 6; b++, l += 8) {
         uint32_t d = ld32(l), step = ld32(l + 4);
@@ -326,6 +499,7 @@ HLE(2, movie_put, 800B63AC, c->gqr[3] == 0x00070004u)
 static inline void pred(Cpu* c, int two) {
     uint32_t r3 = c->r[3], used = c->r[5];
     const uint8_t *res = ppc_ptr(ld32(r3 + 4)), *p = ppc_ptr(ld32(r3 + 8)), *q = two ? ppc_ptr(ld32(r3 + 12)) : p;
+    if (used & 0xFC000000u && mb_write(c, used, ld32(r3 + 4), p, two ? q : NULL)) return;
     for (uint32_t b = 0, l = c->r[4] + 4; b < 6; b++, l += 8, used <<= 1, res += 128) {
         uint32_t d = ld32(l), step = ld32(l + 4);
         for (int y = 0; y < 8; y++, d += step, p += 8, q += 8) {
@@ -341,7 +515,8 @@ HLE(3, movie_pred, 800B5D50, c->gqr[3] == 0x00070004u && c->gqr[4] == 0x00040004
 HLE(4, movie_pred2, 800B5958, c->gqr[4] == 0x00040004u && c->gqr[5] == 0x3F073F04u)
 
 /* --- the picture: Y, Cb, Cr -> RGBA8 tiles of 4x4. The player adds floats from five tables; each is a constant times
- * (value - offset), which is computed here with the same rounding. --- */
+ * (value - offset). Here in 64ths, eight pixels at a time: a colour can be one step (of 255) off. --- */
+#define K(x) ((int)((x) * 32768 + .5))
 #define TABLES 0x80217A84u  /* 256 each of Cr -> R, Cr -> G, Cb -> B, Cb -> G; Y */
 static const struct { float k; int bias; uint32_t at; } k_tab[5] = {
     {1.596f, 128, 0}, {-.813f, 128, 0x400}, {2.017f, 128, 0x800}, {-.392f, 128, 0xC00}, {1.164f, 16, 0x101C}};
@@ -357,102 +532,60 @@ static int movie_tables(void) {
     return same;
 }
 typedef struct { const uint8_t *y, *cb, *cr; uint32_t w, cstep, dea, dstep, rows; } Picture;
-/* rows still free of the picture being converted; every core that has time takes the next one */
 static Picture g_pic;
-static _Atomic uint32_t g_row;
-static mtx_t g_lock;
-static cnd_t g_go, g_done;
-static uint32_t g_job, g_busy;  /* pictures so far; helpers at work (under g_lock) */
-static void rgba_row(const Picture* p, uint32_t r) {
+static void rgba_row(uint32_t r) {
+    const Picture* p = &g_pic;
     const uint32_t w = p->w, cstep = p->cstep;
     const uint8_t *y = p->y + 16 * w * r, *cb = p->cb + 2 * cstep * r, *cr = p->cr + 2 * cstep * r;
     uint8_t* o = ppc_ptr(p->dea + p->dstep * r);
     for (uint32_t x = 0; x < w; x += 2, o += 128) {  /* two tiles */
         S8 R[2][2], G[2][2], B[2][2];                 /* [tile][upper or lower half] */
+#pragma GCC unroll 2
         for (int h = 0; h < 2; h++) {                 /* two lines share their colour */
-            F4 u, v, none, l[2][2];                   /* l[line][tile] */
-            ld_floats(cb + 2 * x + cstep * h, 128, &u, &none), ld_floats(cr + 2 * x + cstep * h, 128, &v, &none);
-            for (int i = 0; i < 2; i++) {
-                ld_floats(y + 4 * x + 4 * w * (2 * h + i), 16, &l[i][0], &l[i][1]);
-                l[i][0] = MUL(l[i][0], 1.164f), l[i][1] = MUL(l[i][1], 1.164f);
-            }
-            F4 vr = MUL(v, 1.596f), g = ADD(MUL(v, -.813f), MUL(u, -.392f)), ub = MUL(u, 2.017f);
-            F4 vr2[2] = {zip_lo(vr, vr), zip_hi(vr, vr)}, g2[2] = {zip_lo(g, g), zip_hi(g, g)}, ub2[2] = {zip_lo(ub, ub), zip_hi(ub, ub)};
-            for (int t = 0; t < 2; t++) {
-                R[t][h] = PACK16(TRUNC(ADD(l[0][t], vr2[t])), TRUNC(ADD(l[1][t], vr2[t])));
-                G[t][h] = PACK16(TRUNC(ADD(l[0][t], g2[t])), TRUNC(ADD(l[1][t], g2[t])));
-                B[t][h] = PACK16(TRUNC(ADD(l[0][t], ub2[t])), TRUNC(ADD(l[1][t], ub2[t])));
+            S8 u = twice(bias_shl(ld_u8(cb + 2 * x + cstep * h), 128, 8)), v = twice(bias_shl(ld_u8(cr + 2 * x + cstep * h), 128, 8));
+            S8 l[2], c[3] = {mulr(v, K(1.596 / 4)), ADDS16(mulr(v, -K(.813 / 4)), mulr(u, -K(.392 / 4))), mulr(u, K(2.017 / 4))};
+#pragma GCC unroll 2
+            for (int i = 0; i < 2; i++) l[i] = mulr(bias_shl(ld_u8(y + 4 * x + 4 * w * (2 * h + i)), 16, 7), K(1.164 / 2));
+            S8 *to[3] = {&R[0][h], &G[0][h], &B[0][h]};
+#pragma GCC unroll 3
+            for (int k = 0; k < 3; k++) {
+                S8 a = ADDS16(l[0], c[k]), b = ADDS16(l[1], c[k]);
+                to[k][0] = lo8(a, b), to[k][2] = hi8(a, b);
             }
         }
+#pragma GCC unroll 2
         for (int t = 0; t < 2; t++) {
             st_tile(o + 64 * t, ALL255, ALL255, R[t][0], R[t][1]);
             st_tile(o + 64 * t + 32, G[t][0], G[t][1], B[t][0], B[t][1]);
         }
     }
 }
-static int rgba_helper(void* core) {
-    rt_thread_pin((int)(intptr_t)core);
-    rt_thread_lower_priority();  /* the renderer, the GP thread and the mixer come first */
-    mtx_lock(&g_lock);
-    for (uint32_t seen = 0;;) {
-        while (seen == g_job) cnd_wait(&g_go, &g_lock);
-        seen = g_job;
-        g_busy++;
-        mtx_unlock(&g_lock);
-        for (uint32_t r; (r = atomic_fetch_add(&g_row, 1)) < g_pic.rows;) rgba_row(&g_pic, r);
-        mtx_lock(&g_lock);
-        if (!--g_busy) cnd_signal(&g_done);
-    }
-    return 0;
-}
 static void movie_rgba(Cpu* c) {
-    static int started, inside;  /* game thread only */
     uint32_t s = c->r[3], d = c->r[4], mine = 0;
     const Picture p = {ppc_ptr(ld32(s)), ppc_ptr(ld32(s + 4)), ppc_ptr(ld32(s + 8)), ld32(s + 12) >> 2, ld32(s + 16) >> 1 << 1,
                        ld32(d), (ld32(d + 12) >> 2) * 64, ld32(d + 8) >> 2};
-    if (inside) {  /* another movie, begun while an interrupt holds up the first: alone */
-        for (uint32_t r = 0; r < p.rows; r++) { rgba_row(&p, r); PPC_LOOP(); }
-    } else {
-        inside = 1;
-        if (!started) {
-            started = 1;
-            mtx_init(&g_lock, mtx_plain), cnd_init(&g_go), cnd_init(&g_done);
-            for (intptr_t core = 1; core <= 2; core++) {
-#ifdef __vita__
-                void vita_thread_start_small(int (*fn)(void*), void* arg);
-                vita_thread_start_small(rgba_helper, (void*)core);
-#else
-                rt_thread_start(rgba_helper, (void*)core);
-#endif
-            }
-        }
-        mtx_lock(&g_lock);
-        while (g_busy) cnd_wait(&g_done, &g_lock);  /* one that woke up late for the last picture */
-        g_pic = p;
-        atomic_store(&g_row, 0);
-        g_job++;
-        cnd_broadcast(&g_go);
-        mtx_unlock(&g_lock);
-        for (uint32_t r; (r = atomic_fetch_add(&g_row, 1)) < p.rows; mine++) {
-            rgba_row(&p, r);
-            PPC_LOOP();
-            g_ppc_cur_fn = 0x800E0C8Cu;  /* the profiler: not the scheduler, if that was an interrupt */
-        }
-        mtx_lock(&g_lock);
-        while (g_busy) cnd_wait(&g_done, &g_lock);
-        mtx_unlock(&g_lock);
-        inside = 0;
-        for (; mine < p.rows; mine++) PPC_LOOP();  /* as often as without helpers: the same run again on the PC */
+    job_finish();
+    g_pic = p;
+    job_start(rgba_row, p.rows, 0);
+    /* an interrupt can bring the thread that decodes, whose next job finishes this one */
+    for (uint32_t r, job = g_job; g_job == job && (r = atomic_fetch_add(&g_next, 1)) < p.rows; mine++) {
+        rgba_row(r);
+        PPC_LOOP();
+        g_ppc_cur_fn = 0x800E0C8Cu;  /* the profiler: not the scheduler, if that was an interrupt */
     }
+    job_finish();
+    for (; mine < p.rows; mine++) PPC_LOOP();  /* as often as without helpers: the same run again on the PC */
     static uint64_t since;
     uint64_t now = platform_now_ns();
     if (now - since >= 10000000000ull) {
-        if (since) rt_log("[movie] in %u ms: %u pictures shown, blocks read %u (P, B) + %u (I), macroblocks transformed %u, put %u, predicted %u + %u",
-                          (unsigned)((now - since) / 1000000), g_calls[0], g_calls[5], g_calls[6], g_calls[1], g_calls[2], g_calls[3], g_calls[4]);
-        since = now;
+        if (since) rt_log("[movie] in %u ms: %u pictures shown, blocks read %u (P, B) + %u (I), macroblocks transformed %u, put %u, predicted %u + %u; the game's core did %u shared items and waited %u ms",
+                          (unsigned)((now - since) / 1000000), g_calls[0], g_calls[5], g_calls[6], g_calls[1], g_calls[2], g_calls[3], g_calls[4], g_own, (unsigned)(g_waited / 1000000));
+        since = now, g_waited = 0, g_own = 0;
         memset(g_calls, 0, sizeof g_calls);
     }
+    g_off = 1;
     for (uint32_t r = 0; r < p.rows; r++) wrote(p.dea + p.dstep * r, 64 * p.w);
+    g_off = 0;
 }
 HLE(0, movie_rgba, 800E0C8C, !(ld32(c->r[3] + 12) >> 2 & 1) && movie_tables())
 

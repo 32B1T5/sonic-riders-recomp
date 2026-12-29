@@ -205,3 +205,14 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - Both on the PC: 0 bytes differ, 74 captures as the reference. On the Vita: ~11 -> ~14 pictures a second, 48 -> 57 drawn frames, the player saw it better. Less than hoped, and the game's core is
   still full. Not compared byte by byte on the Vita yet. Next profile not run: the console was asleep.
 - `configure.py`: a Vita build with `RECOMP_PROFEXACT=1` keeps the function entry marks, else small functions are charged to their callers.
+- **Transform and block writers on the free cores:** a macroblock's coefficients and prediction are copied into batches of 32; any core transforms and writes them, and all are done when the
+  picture function 800AEE00 returns. The transform's six outputs are not in the writers' order (matched by address in the work buffer). PC: 1,178 opening pictures and 224 of the menu run are
+  the serial decoder's.
+- **No gain at first** (14.5 pictures a second): the game's core stood still ~2.4 s of every 10 for a helper paused in the middle of an item by the renderer or the GP thread. Helper priorities
+  tried on the Vita: all low 14.5, blocks one step up 15, blocks high + colours low 17, blocks high + colours normal 20 (wait 0.3 s). The last is kept; drawn frames fall (57 -> ~42).
+- **Memory is not the cause:** the kubridge window reads and writes as fast as static memory (1.85 / 1.36 GB/s in the cache, 0.6 GB/s read outside it) [confirmed].
+- **Slow code from small arrays:** the transform took 3.0 us a block (1,500 cycles for ~380 instructions) with all data in the cache; with the loops unrolled, so that values stay in registers, 1.9 us.
+  The coefficients no longer pass from the float unit through an integer register (a long wait on the Cortex-A9).
+- **Colours in 16-bit integers:** at most one step of 255 off the game's floats (944 million bytes); small gain. So the 7 captures of the opening movie differ from the reference, the races' do not.
+- Result: **21-23.5** of 24 pictures a second. Byte check on the Vita: only the colour steps were reported, charged to other functions; the check now keeps the tolerance with the bytes.
+- **The capture test under load:** with 16 busy processes the RAM of every step is as in a quiet run, but captures differ (58 here, 6 with the ordinary PC build): run it on a quiet PC.
