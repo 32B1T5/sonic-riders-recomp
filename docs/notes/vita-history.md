@@ -284,4 +284,6 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   the tutorial 16.5-22.4 of 30 [confirmed].
 - **A third coefficient reader:** the previews and the tutorial read their I macroblocks with 800BBDCC, which was still translated (0 blocks counted by the native one, 44-70 thousand a second in the tutorial). It
   differs from 800BFFFC only in the first value: a 7-bit table, times 8. Native now (`movie_coefs_i1`). PC: 1.0 million blocks of the tutorial and 98 thousand of the previews, 0 bytes differ; the demo route's RAM and
-  captures as before [confirmed]. Not measured on the Vita yet.
+  captures as before [confirmed].
+- **The tutorial on the Vita with it** (500 MHz, one run each): 16.5-22.4 -> 22.8-25.6 of 30 pictures a second, 19.2 -> 24.1 on average over the same eight stretches [confirmed]. The game's core is still full. The
+  sound's queue ran dry 39 times in that run, 23 before; most of it while a video plays.

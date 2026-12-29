@@ -187,7 +187,7 @@ is nothing to download.** The original project, by [teclilla18](https://github.c
 | Picture | Textures, colours and water are right; speed blur and some of the HUD are not finished |
 | Controls | Work, with the Vita's own button icons; texts that name a button still use the GameCube names |
 | Sound | Works. When the console can't keep up, short pieces are cut so that the sound stays on time |
-| Videos | Menu previews play at full rate; the title's opening shows 21-24 of its 24 pictures per second, the story's opening 24-25 of 30 and the tutorial 16-22 of 30 |
+| Videos | Menu previews play at full rate; the title's opening shows 21-24 of its 24 pictures per second, the story's opening 24-25 of 30 and the tutorial 23-26 of 30 |
 | Riders Rebuilt's newer features (online, added racers, texture packs, music) | Not adapted or tested on the Vita |
 
 **Next steps:** the remaining videos, full-screen 16:9 at the Vita's own 960x544, and more race speed without drawing fewer frames.
