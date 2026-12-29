@@ -19,9 +19,10 @@
 
 # --- a race's heaviest sums (vita/src/runtime/collide.c) ---
 8184EDC0 track_hit       # a line against the track: the nearest triangle
-818BFF54 triangle_hit    # a line against one triangle
+818BFB44 wake_hit        # a line against a racer's wake
 8184F404 object_pairs    # which objects touch each other
 8005E77C bend            # a model bent by its bones
 8004D048 distance        # between two points
 818508A4 balls_meet      # two moving balls
 8189E70C nearest_stretch # where on a path a racer is
+818BF74C nearest_wake    # the nearest point of the others' wakes

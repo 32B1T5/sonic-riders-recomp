@@ -8,7 +8,7 @@ static struct { uint32_t ea, n, at, off; } g_wr[4096];
 static uint32_t g_off;  /* how far a byte may be off: 1 for the colours */
 static uint8_t g_wrb[1 << 21];
 static uint32_t g_nwr, g_wrn;
-static struct { uint32_t ea, n; uint8_t b[64]; } g_undo[4];  /* what the native code reads and changes: put back for the game's */
+static struct { uint32_t ea, n; uint8_t b[64]; } g_undo[6];  /* what the native code reads and changes: put back for the game's */
 static int g_nundo;
 static int checking(void) {
     static int on = -1;

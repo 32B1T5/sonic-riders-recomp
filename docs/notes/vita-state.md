@@ -58,7 +58,7 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
   in the setup, ~2 MB of memory free).
 - **Black sides** (`gxm_vita.c` present): cleared in every frame; PSVshell's counter stayed in the buffers. **Accepted** on the Vita (2026-12-29). Chosen: plain black, no picture.
 
-- **Race speed** (500 MHz, Auto, 2026-12-29): 83 / 85 % (1P / 2P demo) before, now 94 / 89 % and 85 / 91 % in two runs. Approximate: the demo race differs from run to run. Seven of a race's
+- **Race speed** (500 MHz, Auto, 2026-12-29): 83 / 85 % (1P / 2P demo) before, now 94 / 89 % and 85 / 91 % in two runs. Approximate: the demo race differs from run to run. Eight of a race's
   heaviest functions are native (`vita/src/runtime/collide.c`): the PC's RAM is the reference's in every step [confirmed].
 - **Smoothness before speed** (user, 2026-12-29): do not draw fewer frames to gain speed.
 
@@ -66,8 +66,8 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
 
 Order agreed with the user (2026-12-28): icons (done), videos (good enough for now), speed, sound.
 
-1. Speed: 13-14 % short on average, more in the heavy stretches. Rank functions with the exact profile only (`RECOMP_PROFEXACT=1`). Next: the rest of the line-against-track family
-   (818BFF54, 818BF74C, 818BFB44: ~17 % in heavy stretches), then the GX FIFO (~5 %). Compare versions with `SR_DETCLOCK=1`, without `SR_DET_SKIP` (freezes). Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
+1. Speed: 13-14 % short on average, more in the heavy stretches. Rank functions with the exact profile only (`RECOMP_PROFEXACT=1`). Next: measure the native wake loops
+   (818BF74C, 818BFB44: ~17 % of heavy stretches before), then the GX FIFO (~5 %). Compare versions with `SR_DETCLOCK=1`, without `SR_DET_SKIP` (freezes). Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
 2. Sound.
 3. Later, if needed, the videos: the heavy scenes of the opening (21.6 of 24), the menu previews, and the story and tutorial movies (full size, 30 pictures a second; not measured). The game's core is
    still full: bit stream reading 21 %, colours 8 %.

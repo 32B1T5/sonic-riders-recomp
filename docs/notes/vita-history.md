@@ -237,3 +237,6 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Why runs differ:** the demo race is not the same race each time (317 to 513 draws a frame at the same point of the 1P one), so all these speeds are approximate. `SR_DETCLOCK=1` gives the same race.
 - **`SR_DET_SKIP=1` with `SR_DETCLOCK=1` freezes offline** at the third step (Vita and PC): the game's 30 fps mode waits for two retraces, the fixed clock hands out one per frame end. Without it the game runs [confirmed on the PC].
 - **Kept by the user (2026-12-29):** smoothness before speed: Auto still draws at least one step in three.
+- **What 818BFF54 is for:** its two callers are in 818BFB44, a racer's path against the wake (turbulence) they follow [likely from the data: two strips per racer]. The whole loop is native now, and so is
+  818BF74C (the nearest point of the others' wakes). The normal is made a unit only when the signs do not already tell that the line misses; the distance is worked out only for points that can be nearer.
+  PC: 32 thousand calls, 0 bytes differ, RAM as the reference in every step of both races [confirmed]; not run on the Vita yet.
