@@ -250,3 +250,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **GX FIFO, two changes tried and taken out again** (same race, 1P / 2P, 23.00 / 25.32 ms before, one run each): a ring of 512 KB instead of 16 MB with the next lines loaded early 23.00 / 25.40; the ring's
   counter moved for the GP thread every 256 bytes instead of every 32 23.43 / 25.81. Alone, in a timing loop on the Vita, a 32-byte burst costs 0.41 us in the ring (0.11 with the counter moved every 8th) and
   0.05 for the copy in RAM, a barrier 0.03 [confirmed]; why the race got slower is open [uncertain: the GP thread may sleep more and finish later]. Publishing the flushed pages is not it: once in 500-800 bursts (PC).
+- **The profile is flat now:** half of a drawn race step is in functions too small to be listed. The profiler goes by the last function entered, so after an interrupt it charges the handler (80030694, 80030760)
+  for the interrupted code, and tiny functions (800630F4) for their callers [likely].
+- **Hot code packed together** (ld's `--section-ordering-file`, functions in the order of their runs in a race: 99 % of them on 145 pages of 4 KB instead of 225): 22.76 / 25.13 ms against 23.03 / 25.36 for the same
+  code linked as usual, one run each; that one is within 0.04 ms of the build before it, so where the code lies hardly moves the numbers by chance [confirmed]. About 1 %. Not in the build: the list
+  changes with every function made native, so it belongs at the end of the speed work.
