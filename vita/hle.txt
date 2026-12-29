@@ -4,6 +4,7 @@
 800E0C8C movie_rgba     # YCbCr 4:2:0 -> RGBA8 texture
 800B7934 movie_coefs    # a block's coefficients from the bit stream (P and B macroblocks)
 800BFFFC movie_coefs_i  # the same, I macroblocks
+800BBDCC movie_coefs_i1 # the same, I macroblocks of the menu previews and the tutorial (first value: 7-bit table, times 8)
 800AEE00 movie_picture  # the game's own, then waits for the blocks other cores still write
 800AC150 movie_mb_i     # an I macroblock: clears the coefficients, reads six blocks, transforms them
 800AC0A4 movie_mb       # the others: reads the blocks in use, transforms them

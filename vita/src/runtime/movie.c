@@ -93,7 +93,7 @@ static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
 #endif
 
 /* --- SR_MOVIECHECK=1: what the native code wrote, against what the game's code writes after it --- */
-#define NCHK 7
+#define NCHK 8
 #include "hle_check.h"
 static uint32_t g_calls[NCHK];
 static void mb_give_back(void);
@@ -176,7 +176,7 @@ static __attribute__((noinline)) uint32_t long_code(const uint8_t* r, uint8_t* b
     put32(blk, run), put32(blk + 4, (uint32_t)level), put32(blk + 8, sign), put32(blk + 12, len);
     return len;
 }
-static inline void coefs(Cpu* c, int intra) {
+static inline void coefs(Cpu* c, int intra) {  /* intra: 0, or the bits that look up the length of the first value */
     if (!g_code[128].len) code_table();
     uint8_t *r = ppc_ptr(c->r[3]), *blk = ppc_ptr(c->r[4]), *out = ppc_ptr(be32(blk + 0x1C));
     undo(c->r[3], 16), undo(c->r[4], 0x18);
@@ -186,12 +186,13 @@ static inline void coefs(Cpu* c, int intra) {
     int32_t i = 0;
     uint32_t v = peek(&b);
     if (intra) {
-        uint32_t e = ld8(be32(blk + 0x2C) + (v >> 22)), size = e >> 4, len = e & 15, dc = 0, last = be32(blk + 0x28);
+        uint32_t e = ld8(be32(blk + 0x2C) + (v >> (32 - intra))), size = e >> 4, len = e & 15, dc = 0, last = be32(blk + 0x28);
         undo(last, 4);
         if (size) {
             v <<= len, len += size;
             dc = v >> (32 - size);
             if (!(v >> 31)) dc -= (1u << size) - 1;
+            if (intra == 7) dc <<= 3;  /* as 800BBDCC does */
         }
         skip(&b, len);
         dc += ld32(last);
@@ -235,9 +236,11 @@ static inline void coefs(Cpu* c, int intra) {
     c->r[3] = (uint32_t)i;
 }
 static void movie_coefs(Cpu* c) { coefs(c, 0); }
-static void movie_coefs_i(Cpu* c) { coefs(c, 1); }
+static void movie_coefs_i(Cpu* c) { coefs(c, 10); }
+static void movie_coefs_i1(Cpu* c) { coefs(c, 7); }
 HLE(5, movie_coefs, 800B7934, !ld32(0x800EB2C0u) && !ld32(0x800EB2C4u))
 HLE(6, movie_coefs_i, 800BFFFC, 1)
+HLE(7, movie_coefs_i1, 800BBDCC, ld32(c->r[3] + 0x1E8) != 4)
 
 /* --- work the game's core shares: one job at a time, and every core that has time takes its next item. The game's thread
  * never stops in the middle of an item, so whichever guest thread runs can finish a job. --- */
@@ -449,6 +452,7 @@ static void mb_block(Cpu* c, uint32_t s, uint32_t b, uint32_t reader) {
     c->r[3] = s, c->r[4] = s + 0x44, c->pc = reader;
     if (reader == 0x800BFFFCu) hle_movie_coefs_i(c);
     else if (reader == 0x800B7934u) hle_movie_coefs(c);
+    else if (reader == 0x800BBDCCu) hle_movie_coefs_i1(c);
     else ppc_dispatch(c);
     st8(s + 0x78 + b, (uint8_t)c->r[3]);
 }
@@ -576,8 +580,8 @@ static void movie_rgba(Cpu* c) {
     static uint64_t since;
     uint64_t now = platform_now_ns();
     if (now - since >= 10000000000ull) {
-        if (since) rt_log("[movie] in %u ms: %u pictures shown, blocks read %u (P, B) + %u (I), macroblocks transformed %u, put %u, predicted %u + %u; the game's core did %u shared items and waited %u ms",
-                          (unsigned)((now - since) / 1000000), g_calls[0], g_calls[5], g_calls[6], g_calls[1], g_calls[2], g_calls[3], g_calls[4], g_own, (unsigned)(g_waited / 1000000));
+        if (since) rt_log("[movie] in %u ms: %u pictures shown, blocks read %u (P, B) + %u + %u (I), macroblocks transformed %u, put %u, predicted %u + %u; the game's core did %u shared items and waited %u ms",
+                          (unsigned)((now - since) / 1000000), g_calls[0], g_calls[5], g_calls[6], g_calls[7], g_calls[1], g_calls[2], g_calls[3], g_calls[4], g_own, (unsigned)(g_waited / 1000000));
         since = now, g_waited = 0, g_own = 0;
         memset(g_calls, 0, sizeof g_calls);
     }

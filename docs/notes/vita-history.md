@@ -280,3 +280,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **What is left in translated code:** two long macroblock loops with everything inlined, 800B6698-800B78E0 (~1,200 instructions) and 800B10F0-800B2104 (~900), and the picture's loop 800ACAAC (399): 18.4 % of
   the samples in the last movie profile; coefficients 21.5 %, colours 7.9 %. Native loops could save a good part of the 18 % [likely].
 - The previews, story and tutorial have not been measured on the Vita since the decoder became native; that comes before rewriting the loops. A scripted route would touch the player's saved game.
+- **On the Vita** (500 MHz, one run each, scripted buttons, a separate card file; pictures shown a second): Story Mode's preview 30.0 of 30, the title's opening 21-23 of 24, the story's opening 23.9-25.1 of 30,
+  the tutorial 16.5-22.4 of 30 [confirmed].
+- **A third coefficient reader:** the previews and the tutorial read their I macroblocks with 800BBDCC, which was still translated (0 blocks counted by the native one, 44-70 thousand a second in the tutorial). It
+  differs from 800BFFFC only in the first value: a 7-bit table, times 8. Native now (`movie_coefs_i1`). PC: 1.0 million blocks of the tutorial and 98 thousand of the previews, 0 bytes differ; the demo route's RAM and
+  captures as before [confirmed]. Not measured on the Vita yet.
