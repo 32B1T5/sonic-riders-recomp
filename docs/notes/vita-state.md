@@ -53,17 +53,18 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
   opening reaches its end, but pictures are still skipped, there and in the menus (player's report, no numbers).
   Then a NEON path for the pictures' unpacking (`gx_texture.c`): colours right, still skipping. Measured there (500 MHz, log of 2026-12-29): only ~9 of the 24 pictures a second
   reach the screen. The game's core has no idle time during the movie (0.6 ms per frame), so the player drops pictures: the decoding itself is too slow.
-  Then native bit stream reading, and the transform, the block writers and the colours shared by the three cores: **21.6-24 of 24** (500 MHz, 2026-12-29), 40-45 drawn frames a second. **Open.**
+  Then native bit stream reading, and the transform, the block writers and the colours shared by the three cores: **21.6-24 of 24** (500 MHz, 2026-12-29), 40-45 drawn frames a second. **Accepted for now** (2026-12-29).
   Other movies (opening story, tutorial, menu previews) have 30 pictures a second. Plan B: Sony's `SceAvPlayer` with movies converted to H.264 on each user's PC (not chosen: lossy, FFmpeg
   in the setup, ~2 MB of memory free).
 - **Black sides** (`gxm_vita.c` present): cleared in every frame; PSVshell's counter stayed in the buffers. **Accepted** on the Vita (2026-12-29). Chosen: plain black, no picture.
 
 ## Next
 
-Order agreed with the user (2026-12-28): icons (done), videos, speed, sound.
+Order agreed with the user (2026-12-28): icons (done), videos (good enough for now), speed, sound.
 
-1. Videos: the game's core is still full (bit stream reading 21 %, colours 8 %); then the menu previews and the 30-picture movies.
-2. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default. With the next measuring round: the
+1. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default. With the next measuring round: the
    same program twice, for the spread between runs. Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
-3. Sound.
+2. Sound.
+3. Later, if needed, the videos: the heavy scenes of the opening (21.6 of 24), the menu previews, and the story and tutorial movies (full size, 30 pictures a second; not measured). The game's core is
+   still full: bit stream reading 21 %, colours 8 %.
 4. Later: full-screen 16:9 and native 960x544.
