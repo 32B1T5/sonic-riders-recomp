@@ -179,3 +179,9 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Stick and triggers:** the textures that every race file on the disc shares hold them, in three sheets. Two are painted over (128x128: the stick to turn or move; 256x128: stick,
   R, L); the third (256x64) already shows a stick "L" and flat R / L keys and was not seen in use. In four captures of the 1P demo race 0.4-1.1 % of the values change, only at the icons.
 - Comparing captures needs the same switches in both runs: a run with a texture dump and 134 captures differed from one without in 40-56 % of the values; cause not looked into [open].
+- **Videos, cause:** the PC's profiler over the opening movie (640x480) puts 78 % of the game's own time in eight small functions: colour conversion 800E0C8C, inverse
+  transform 800A98D8, block writers 800B63AC / 800B5D50 / 800B5958, cache flushes 8000B46C / 8000B498 / 8000B4C8 (a loop step per 32 bytes) [confirmed on the PC; on the Vita likely].
+- **Fix:** native versions with NEON (SSE2 on the PC). The five colour tables are exactly constant x (value - offset), so nothing is looked up. Checked against the game's code:
+  5.1 billion bytes of the opening movie and 0.7 billion in the menu run, none differs. Profiler samples of the game threads over the same steps: 7,588 -> 3,872.
+- Demo route: 74 captures as the reference. RAM differs in 31 steps, all during the movie: the transform's work buffer (8022CA80, 288 bytes) and up to 6 words at 801E6F00,
+  probably old stack [likely]; none after it. Unproven: the speed on the Vita.

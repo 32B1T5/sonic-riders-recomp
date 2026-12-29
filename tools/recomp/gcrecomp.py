@@ -14,7 +14,7 @@ Front end for the forked ZeldaWWHDRecomp translator (ppc2c.py, crlive.py, leaflo
   them, and an indirect `bctr` in that function switches over its targets.
 - The REL is linked at a fixed address (REL_BASE): every relocation is applied here, the way
   OSLink would, and the runtime links the module at the same address (runtime/src/rel.c).
-- Native replacements (HLE): CONFIG_DIR/hle.txt lists `ADDRESS NAME` lines; f_ADDRESS then calls the
+- Native replacements (HLE): CONFIG_DIR/hle.txt (with --vita also vita/hle.txt) lists `ADDRESS NAME` lines; f_ADDRESS then calls the
   runtime's hle_NAME(c), and the game's code stays available as f_ADDRESS_orig.
 - Code patches: CONFIG_DIR/patches.txt lists `ADDRESS before|after C-STATEMENT` lines (the statement
   in the translator's terms: c->r[n], c->f[n].ps0, ...; it is rewritten with the instruction's) and
@@ -163,8 +163,9 @@ class GcRecompiler:
         self._load_dtk(os.path.join(config_dir, "_Main", "symbols.txt"), rel=True)
         self.entries.add(self.dol.entry)
         self.hooks = {}  # address -> hle name
-        hle = os.path.join(config_dir, "hle.txt")
-        if os.path.exists(hle):
+        for hle in [os.path.join(config_dir, "hle.txt")] + (["vita/hle.txt"] if "--vita" in sys.argv else []):
+            if not os.path.exists(hle):
+                continue
             for ln, line in enumerate(open(hle), 1):
                 line = line.split("#")[0].strip()
                 if not line:

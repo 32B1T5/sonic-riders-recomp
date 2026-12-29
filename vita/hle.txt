@@ -1,0 +1,13 @@
+# Native replacements only the Vita port has: ADDRESS NAME, as in config/GXEE8P/hle.txt (read by gcrecomp.py --vita)
+
+# --- the movie player's inner loops (vita/src/runtime/movie.c) ---
+800E0C8C movie_rgba     # YCbCr 4:2:0 -> RGBA8 texture
+800A98D8 movie_idct     # the inverse transform of a macroblock's six 8x8 blocks
+800B63AC movie_put      # six blocks: the residue alone
+800B5D50 movie_pred     # prediction (+ residue)
+800B5958 movie_pred2    # mean of two predictions (+ residue)
+
+# --- cache flushes: one note per page instead of one step per 32 bytes ---
+8000B46C dc_range       # DCInvalidateRange
+8000B498 dc_range       # DCFlushRange
+8000B4C8 dc_range       # DCStoreRange

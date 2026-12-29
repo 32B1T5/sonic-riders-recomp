@@ -44,16 +44,18 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
   the Switch 2: online play was never tried there.
 - **Button icons** (`vita/src/runtime/button_icons.c`, pictures by `vita/tools/button_icons.py`), painted over the game's sheets when they are decoded:
   - Cross, Circle, Triangle (menu bar, Player Entry, BOOST): seen right on the Vita by the player (2026-12-28).
-  - Left stick, L and R (turn the stick, move it in a rival's wake, stick + R in a corner): **tested** on the PC (`SR_VITAICONS=1`: only the icons change),
-    **not run on the Vita**. Not captured: the turning prompt and the L trigger (same sheets as the ones seen).
+  - Left stick, L and R (turn the stick, move it in a rival's wake, stick + R in a corner): seen right on the Vita by the player (2026-12-28).
   - Texts that name a button ("Press the A Button") are unchanged.
 - Mode Select's list, the five modes and saving (a story mission kept after a restart): right on the Vita, reported by the player (2026-12-28).
 
+- **Videos** (`vita/src/runtime/movie.c`, hooks in `vita/hle.txt`): the movie player's inner loops are native. **Tested** on the PC: every byte as the game's code
+  (`SR_MOVIECHECK=1`: opening movie, the previews of Normal Race), half the processor time during the opening movie. **Not run on the Vita.**
+
 ## Next
 
-Order agreed with the user (2026-12-28): icons (now, to be put on the Vita), videos, speed, sound.
+Order agreed with the user (2026-12-28): icons (done), videos, speed, sound.
 
-1. Videos: the opening video and the previews at the right of the mode menus stutter on the Vita.
+1. Videos: put the native loops on the Vita; do the opening video and the previews at the right of the mode menus still stutter?
 2. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default. With the next measuring round: the
    same program twice, for the spread between runs. Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
 3. Sound.
