@@ -744,7 +744,7 @@ int gx_texture_lookup(int map) {
         g_decoded_bytes += (unsigned long long)w * h * 4;
         if (bc1) decode_bc1(t->rgba, src, w, h);
         else decode(t->rgba, src, (int)fmt, w, h, tlut, tfmt);
-        if (fmt == 9) button_icons(t->rgba, w, h, src, size);  /* button_icons.c */
+        if (fmt == 8 || fmt == 9) button_icons(t->rgba, w, h, src, size);  /* button_icons.c */
         if ((g_nsheet_patches || g_nsheet_painters) && (fmt == 8 || fmt == 9) && ((w == 256 && h == 256) || (w == 512 && h == 512))) {  /* the face and name sheets, the race HUD's */
             uint32_t mode0 = g_gx.bp[(hi ? 0xA0 : 0x80) + i];
             int has_tlut, mip = ((mode0 >> 5) & 3) != 0;

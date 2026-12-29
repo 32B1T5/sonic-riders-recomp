@@ -4,8 +4,7 @@ Read this at the start of every Vita session. Rewrite it in place at the end of 
 behind each line: `grep` the date or topic in [vita-history.md](vita-history.md). Durable facts: [vita-research.md](vita-research.md); `SR_*`
 variables: [debug-variables.md](debug-variables.md). Everything that is not the Vita: the author's [STATE.md](../../STATE.md).
 
-**Branches of the fork:** `vita` = the last state measured on the Vita, on the author's code of 2026-11-06. `vita-main` = the same port on the
-author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` once it is measured there.
+**Branch of the fork:** `vita`, on the author's v0.16.5 (`9ae74da7`), measured on the Vita.
 
 ## Rules for the port
 
@@ -43,13 +42,19 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
   compact at the end of the frame now (`gx_vc_pack`). On the PC the pictures are the same as the shared renderer's, bit for bit [tested]; **not run on the Vita**.
   With an empty card every mode opens on the PC. The Online row is hidden on the Vita (user decision, 2026-12-28), as on
   the Switch 2: online play was never tried there.
-- **Button icons** (`vita/src/runtime/button_icons.c`, pictures by `vita/tools/button_icons.py`): Cross, Circle and Triangle painted over the three sheets with
-  GameCube buttons when they are decoded (menu bar, Player Entry, BOOST in the race). **Tested** on the PC (`SR_VITAICONS=1`: only the icons change); **not run on
-  the Vita**. Texts that name a button ("Press the A Button") are unchanged.
+- **Button icons** (`vita/src/runtime/button_icons.c`, pictures by `vita/tools/button_icons.py`), painted over the game's sheets when they are decoded:
+  - Cross, Circle, Triangle (menu bar, Player Entry, BOOST): seen right on the Vita by the player (2026-12-28).
+  - Left stick, L and R (turn the stick, move it in a rival's wake, stick + R in a corner): **tested** on the PC (`SR_VITAICONS=1`: only the icons change),
+    **not run on the Vita**. Not captured: the turning prompt and the L trigger (same sheets as the ones seen).
+  - Texts that name a button ("Press the A Button") are unchanged.
+- Mode Select's list, the five modes and saving (a story mission kept after a restart): right on the Vita, reported by the player (2026-12-28).
 
 ## Next
 
-1. The list of modes on the Vita, saving. With the next measuring round: the same program twice, for the spread between runs.
-2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, saves.
-3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
+Order agreed with the user (2026-12-28): icons (now, to be put on the Vita), videos, speed, sound.
+
+1. Videos: the opening video and the previews at the right of the mode menus stutter on the Vita.
+2. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default. With the next measuring round: the
+   same program twice, for the spread between runs. Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
+3. Sound.
 4. Later: full-screen 16:9 and native 960x544.

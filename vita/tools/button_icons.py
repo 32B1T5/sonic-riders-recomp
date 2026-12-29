@@ -13,7 +13,9 @@ from embed_icons import decode_png  # noqa: E402
 from livearea import resize  # noqa: E402
 
 WANT = [("menu_cross", "Vita_Cross", 22, 20), ("menu_circle", "Vita_Circle", 22, 20), ("entry_cross", "Vita_Cross", 18, 17),
-        ("entry_triangle", "Vita_Triangle", 18, 17), ("hud_circle", "Vita_Circle", 25, 25)]
+        ("entry_triangle", "Vita_Triangle", 18, 17), ("hud_circle", "Vita_Circle", 25, 25),
+        ("spin_stick", "Vita_Left_Stick", 45, 46), ("stick", "Vita_Left_Stick", 57, 56), ("r", "Vita_Bumper_Right", 50, 34),
+        ("l", "Vita_Bumpter_Left", 50, 34)]
 
 
 def main():
@@ -24,7 +26,10 @@ def main():
         px = rows(os.path.join(sys.argv[1], png + ".png"))
         ys = [y for y, r in enumerate(px) if any(p[3] > 8 for p in r)]
         xs = [x for x in range(len(px[0])) if any(r[x][3] > 8 for r in px)]
-        px = resize([r[xs[0]:xs[-1] + 1] for r in px[ys[0]:ys[-1] + 1]], w, h)
+        px = [r[xs[0]:xs[-1] + 1] for r in px[ys[0]:ys[-1] + 1]]
+        ih = h if h > .8 * w else min(h, round(w * len(px) / len(px[0])))  # the triggers keep their shape, in the middle
+        clear = [[(0, 0, 0, 0)] * w]
+        px = clear * ((h - ih) // 2) + resize(px, w, ih) + clear * (h - ih - (h - ih) // 2)
         v = [min(255, max(0, round(c))) for r in px for p in r for c in p]
         out.append("static const unsigned char k_%s[%d * %d * 4] = {" % (name, w, h))
         out += [",".join(map(str, v[i:i + 32])) + "," for i in range(0, len(v), 32)]

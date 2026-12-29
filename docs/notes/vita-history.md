@@ -174,3 +174,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - Replacing the program over FTP: an upload that broke off deleted the old program. It goes to the data folder first, is checked there, then renamed into the app.
 - **Button icons:** a dump of the textures of the menus and a race (`SR_DUMPTEX_DOLPHIN`) shows GameCube buttons in three sheets. A search of the disc for the same
   pixels found only the race sheet, not the two menu ones, so it misses some textures: other screens may still show GameCube buttons [open]. Licence: CC0, in the pack's readme.
+- **Second try at the send:** the program arrived whole and was renamed into the app. Reported by the player: the list, the five modes, the icons and saving are right; the
+  previews at the right of the mode menus stutter like the opening video; the stick and trigger prompts of the race still show GameCube parts.
+- **Stick and triggers:** the textures that every race file on the disc shares hold them, in three sheets. Two are painted over (128x128: the stick to turn or move; 256x128: stick,
+  R, L); the third (256x64) already shows a stick "L" and flat R / L keys and was not seen in use. In four captures of the 1P demo race 0.4-1.1 % of the values change, only at the icons.
+- Comparing captures needs the same switches in both runs: a run with a texture dump and 134 captures differed from one without in 40-56 % of the values; cause not looked into [open].
