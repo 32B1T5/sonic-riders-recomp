@@ -192,3 +192,6 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Fix:** the unpacking (a loop per pixel, a hash of all 1.2 MB) has a NEON path and only the sampled hash.
 - **Tried and dropped:** a steady 30 while a movie plays. It holds every fourth picture twice as long, saves none at the heavy loads and slows the game (60 -> 48 steps/s).
 - **Black sides:** `present` drew only the 4:3 picture, so an overlay stayed in the buffers; two black rectangles per frame now. Demo route: 74 captures as the reference.
+- **On the Vita (2026-12-29, 500 MHz, log on):** sides clean, colours right, videos still skip (counter 40 to 60). `[gxm]`: 20-25 new pictures per 120 shown frames (2.4 s), so ~9 a second, not 24.
+  `[perf]`: "no ready thread" 0.6 ms per frame (15-26 ms before the movie): the game's core is full. GP thread 3 ms, sending 1.4 ms, GPU 3 ms per frame: not the limit [confirmed].
+  So the unpacking was not the main cause. Ruled out on the PC: the rhythm, and thread switches (~320 a second). Next: the Vita's own profile of the decoder.
