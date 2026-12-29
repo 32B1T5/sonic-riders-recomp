@@ -257,3 +257,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   changes with every function made native, so it belongs at the end of the speed work.
 - **Compiler options for the game's code**, same race, one run each, against 23.03 / 25.36 ms for the usual -O2 Thumb: -O3 23.60 / 25.90, ARM instead of Thumb 24.37 / 26.86, -Os 24.26 / 26.90 (10.2 MB of code
   instead of 12.4) [confirmed]. -O2 Thumb stays; neither bigger nor smaller code is better as such.
+- **Real speed with the wake loops native** (500 MHz, Auto, normal clock, two runs, steps/s 1P / 2P): 55.5 / 53.6 and 53.5 / 56.2, so 93, 89 % and 89, 94 % (before today 83 / 85 %); 20-21 drawn frames a second
+  (18-20 before); a drawn step 27-29 ms, one without drawing 10-11 [confirmed].
+- **What fills the game's core in a race:** the game thread 870-905 ms of each second, the game's other threads 70-95: it does not wait. The decode helper (72-112 ms/s, core 1), the mixer (240-263, core 1) and
+  the video helpers (41-45 ms/s, cores 1 and 2; what they do in a race is open) are on other cores [confirmed]. Drawn steps cost less with the fixed clock (23 ms with ~4 of mixing); the races differ (up to
+  461 against 430 draws a frame), so that is no proof of waste [uncertain].
