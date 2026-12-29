@@ -243,3 +243,7 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **The first comparison over the same race** (`SR_DETCLOCK=1 SR_DETSTRICT=1`, every step drawn, 500 MHz): before today 26.69 / 27.68 ms a step (1P / 2P), seven native functions 24.17 / 25.91 and
   24.19 / 25.92. So -2.5 and -1.8 ms, and two runs of one program are 0.02 ms apart [confirmed]. A run takes 5.5 minutes. The wake loops are not in it.
 - **With the wake loops native too** (same race, 500 MHz, one run): 23.00 / 25.32 ms a drawn step, so -14 % / -9 % against the start of the day [confirmed].
+- **The profile of the same race with every step drawn:** 80025E84 took 9-18 %, but it is only the store of a mail for the DSP: with `SR_DETCLOCK=1` the sound is mixed right there, on the game thread
+  (4.07 ms a frame in one stretch), in normal play on another core; it is not in the profiles without the fixed clock [confirmed]. So the times above are too high by the mixing; their differences stand, as every
+  version carried it. Without sound and idle, 1P: GX FIFO ~9 % (20 thousand stores a frame), 800630F4 3.7, 8184EDC0 3.5, 8003505C 3.4, the rest below 2.5 each.
+- **The link failed for the profile build** ("Cannot allocate 2788 bytes for SCE data at end of segment 0"): the code ended 1,428 bytes before the data, chance alone. `__sce_headroom` now keeps 64 KB free there.

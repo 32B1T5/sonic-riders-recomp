@@ -377,8 +377,8 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
         vinc = "-Ivita/include -I%s/arm-vita-eabi/include %s" % (vsdk, inc)
         n.variable("cflags", "-std=gnu11 -g %s %s" % (arch, vinc))
         n.variable("cxxflags", "-std=gnu++20 -g %s %s -fno-rtti -fno-exceptions" % (arch, vinc))
-        # -Wl,-q keeps the relocations vita-elf-create needs
-        n.variable("ldflags", "-g %s -Wl,-q -Wl,--gc-sections -Wl,-Map,%s/sonicriders.map -lkubridge_stub -lScePower_stub -lSceDisplay_stub -lSceCtrl_stub -lSceGxm_stub -lSceShaccCg_stub_weak "
+        # -Wl,-q keeps the relocations vita-elf-create needs, __sce_headroom the room for its module data behind the code
+        n.variable("ldflags", "-g %s -Wl,-q -Wl,--defsym=__sce_headroom=0x10000 -Wl,--gc-sections -Wl,-Map,%s/sonicriders.map -lkubridge_stub -lScePower_stub -lSceDisplay_stub -lSceCtrl_stub -lSceGxm_stub -lSceShaccCg_stub_weak "
                    "-lSceRtc_stub -lSceKernelDmacMgr_stub -lSceNet_stub -lSceNetCtl_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceKernelThreadMgr_stub "
                    "-lpthread -lm" % (arch, OUT))
         exe = OUT + "/sonicriders.elf"
