@@ -163,3 +163,5 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Cause:** the generated shaders refused draws with indirect textures. A PC build made to skip them and the copies of the picture lost the same water;
   its log showed the water as an indirect draw without a copy [confirmed on the PC].
 - **Fix:** the lookups and the moved coordinates in `gx_material.c`. PC pictures as the original on the stretch [tested]. Unproven: the Vita, and its GPU cost.
+- **Runs 56 (30 fps mode) / 57 (Auto):** the water is there [confirmed, seen on the console], no shader compiled in a race, no crash. Speeds and the open
+  5 points of the 30 fps mode: vita-state.md. Checked for the loss: sending 26.5 us per material (27.4 before), GPU 22.0 ms (22.3), audio +2.6 %, ARAM copies equal.

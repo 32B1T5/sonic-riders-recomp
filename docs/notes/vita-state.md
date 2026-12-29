@@ -34,11 +34,14 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
   before installing: the first try failed with an error and a power-off, the same pictures went in after a restart [cause likely the state of the console].
   A LiveArea is not registered when it comes in an update of an app without one (`ur0:appmeta` got only the icon): delete the app, then install [confirmed].
 - **Indirect textures** (the water of the 2P demo was missing): written into the generated shaders. On the PC they give the original's picture on the
-  whole water stretch (9 captures, at most 0.2 % of the values off by more than 4) [tested on the PC]. **Not run on the Vita.** `materials.bin` is a new version.
+  whole water stretch (9 captures, at most 0.2 % of the values off by more than 4). **Accepted** on the Vita (2026-12-28, seen in runs 56 / 57). `materials.bin` is a new version.
+- **Auto against 30 fps mode** (runs 56 / 57, one each, 500 MHz): 30 fps mode 71 / 71 % (21.4 / 21.3 fps), Auto 77 / 83 % (17.4 / 18.9 fps). Auto stays the default for now.
+  The 30 fps mode was 76 / 75 % in run 55: the loss is in the game thread (undrawn steps too, 1P without water too); sending per material and GPU time are
+  the same. Spread between runs or the moved code [open]: repeat the same program before blaming a change.
 
 ## Next
 
-1. The water on the Vita, with its cost; Auto against the 30 fps mode, to choose the default.
+1. With the next Vita round: the same program twice, for the spread between runs.
 2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, controls, saves.
 3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
 4. Later: PlayStation button icons (from the Xelu pack; layout: vita-research.md, "Controls"), full-screen 16:9 and native 960x544.
