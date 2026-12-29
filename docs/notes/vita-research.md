@@ -564,7 +564,9 @@ captures far less. The Cg texts pass Windows' HLSL compiler; that is a syntax ch
   DXT code and Vita3K's texture hash both read that way [likely]. 48 MB pool in video memory; its peak is logged.
 - **Compiled shaders** are kept in `ux0:data/sonicriders/shaders/`, the materials met in `materials.bin`; listed ones are made ready at start.
   The log says "material N was not ready" for any other: the stage's gate is none during the two demo races.
-- Not drawn: copies of the picture, indirect textures, points, exact scissor (stage 7).
+- Not drawn: copies of the picture, points, exact scissor (stage 7).
+- Indirect textures: `GxFsKey.imap/icoord`, `GxFsStage.ind`, uniforms `uI`; the formulas of gx.frag, without the dynamic matrices (as there). In the
+  demos only the 2P race's water has them (2 TEV stages, 2 lookups, 4 maps, from step ~10,200 of the test route). Check: `SR_VCACHE=1 SR_GENSHADER=1`.
 
 **First Vita run** (2026-12-28, PCH-1101, CPU 500 / GPU 222, one run each; two-pass alpha not in yet):
 

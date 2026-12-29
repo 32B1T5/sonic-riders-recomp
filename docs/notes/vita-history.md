@@ -155,3 +155,11 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - The racers' places differ from run 50's at four race captures. Cause: the merge. A PC build with `PPC_NO_ENTER` changed in the same way, and run 54
   follows the new PC pictures as run 50 followed the old ones (4-18 % of the values differ, the effects not drawn yet; 26-46 % against the other)
   [confirmed].
+
+## 2026-12-28 (night, 2): app installed, the missing water
+
+- The app is installed with name, icon and LiveArea; how, in vita-state.md. `ux0:data/sonicriders` holds only the game, saves, shaders, mods and `debug/`.
+- A start with `SR_DEBUG=0` ran without a crash. Reported there: no water after the metal platform at the start of the 2P demo.
+- **Cause:** the generated shaders refused draws with indirect textures. A PC build made to skip them and the copies of the picture lost the same water;
+  its log showed the water as an indirect draw without a copy [confirmed on the PC].
+- **Fix:** the lookups and the moved coordinates in `gx_material.c`. PC pictures as the original on the stretch [tested]. Unproven: the Vita, and its GPU cost.

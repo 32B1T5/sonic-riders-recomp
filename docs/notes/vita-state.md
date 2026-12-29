@@ -26,16 +26,19 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
 - Stages 1-5 (kept geometry, compact vertices, first picture): **done**.
 - Stage 6 (textures, materials): tested on the Vita. Constant alpha in two passes works; the gate (no shader compiled in a race) is met [tested, run 55]. The title menu's flicker is gone (`flat_depth`; 24 captures in a row
   without holes, run 52) [confirmed].
-- **Debug switch:** `SR_DEBUG=1` in env.txt; logs, captures and the queue of runs are in `debug/`. Off by default. On: tested on the Vita (run 54). Off: **implemented, not run**.
+- **Debug switch:** `SR_DEBUG=1` in env.txt; logs, captures and the queue of runs are in `debug/`. Off by default. On: tested on the Vita (run 54). Off: tested on the
+  Vita (a start from the icon, both demos, no crash; the frame rate is then Auto, which aims at 60, not the 30 fps mode of the test runs).
 - **The app closed in the 1P race (run 52)**: the author's new slow-game reports each took a thread whose 4 MB stack was never given back. Threads
   are detached now and the reports are off here: fixed [tested, runs 54 / 55].
 - App: name "Sonic Riders", icon and LiveArea from `setup/icon.png` (fan art by cedry2kio): **accepted** on the Vita (2026-12-28). Restart the console
   before installing: the first try failed with an error and a power-off, the same pictures went in after a restart [cause likely the state of the console].
   A LiveArea is not registered when it comes in an update of an app without one (`ur0:appmeta` got only the icon): delete the app, then install [confirmed].
+- **Indirect textures** (the water of the 2P demo was missing): written into the generated shaders. On the PC they give the original's picture on the
+  whole water stretch (9 captures, at most 0.2 % of the values off by more than 4) [tested on the PC]. **Not run on the Vita.** `materials.bin` is a new version.
 
 ## Next
 
-1. A start with the debug switch off.
+1. The water on the Vita, with its cost; Auto against the 30 fps mode, to choose the default.
 2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, controls, saves.
 3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
 4. Later: PlayStation button icons (from the Xelu pack; layout: vita-research.md, "Controls"), full-screen 16:9 and native 960x544.
