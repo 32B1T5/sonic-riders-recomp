@@ -271,3 +271,12 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   is not judged yet; if the gaps are heard, collect more before playing.
 - **Sound accepted by the user** ("sounds good"), who prefers that it is cut and stays on time. It does already: in the slowest stretch of that run (48.9 steps/s) the mixer still made 200 blocks a second,
   real time, and the queue cannot hold more than 128 ms [confirmed]. The queue is not made longer.
+
+## 2026-12-29: the other videos, first look (PC only)
+
+- **The disc's 11 movies** (MPEG-1): the title's opening (TITLE_G) is the only one with 24 pictures a second; OPENING, STORY, ENDING (640x480), TUTO_G_E (640x448) and the six menu previews (320x240) have
+  29.97. All carry 20-29 KB a picture, the small previews too, so the bit stream costs a preview as much as a full picture and only the pixel work is a quarter [confirmed].
+- **Every picture is one slice:** slices cannot be shared between the cores [confirmed].
+- **What is left in translated code:** two long macroblock loops with everything inlined, 800B6698-800B78E0 (~1,200 instructions) and 800B10F0-800B2104 (~900), and the picture's loop 800ACAAC (399): 18.4 % of
+  the samples in the last movie profile; coefficients 21.5 %, colours 7.9 %. Native loops could save a good part of the 18 % [likely].
+- The previews, story and tutorial have not been measured on the Vita since the decoder became native; that comes before rewriting the loops. A scripted route would touch the player's saved game.
