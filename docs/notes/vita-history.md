@@ -216,3 +216,6 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Colours in 16-bit integers:** at most one step of 255 off the game's floats (944 million bytes); small gain. So the 7 captures of the opening movie differ from the reference, the races' do not.
 - Result: **21-23.5** of 24 pictures a second. Byte check on the Vita: only the colour steps were reported, charged to other functions; the check now keeps the tolerance with the bytes.
 - **The capture test under load:** with 16 busy processes the RAM of every step is as in a quiet run, but captures differ (58 here, 6 with the ordinary PC build): run it on a quiet PC.
+- **The macroblock functions natively** (800AC150 clears 1.5 KB of coefficients with 192 single stores and reads six blocks through a function pointer; 800AC0A4 reads the blocks in use):
+  vector stores and direct calls. PC: 74 captures the same as before, RAM differs only during the movie, in the blocks that already did. Vita (500 MHz, one run each): **21.6-24.0** of 24 pictures a
+  second, 20.7-23.5 before; drawn frames 40-45.

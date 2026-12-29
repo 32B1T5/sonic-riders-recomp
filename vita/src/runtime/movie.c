@@ -43,6 +43,7 @@ static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
     vst2q_u8(p, v);
 }
 #define ALL255 vdupq_n_s16(255 << 6)
+#define ZERO vdupq_n_s16(0)
 #else
 #include <emmintrin.h>
 typedef __m128 F4;
@@ -88,6 +89,7 @@ static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
     _mm_storeu_si128((__m128i*)(p + 16), _mm_unpackhi_epi8(a, b));
 }
 #define ALL255 _mm_set1_epi16(255 << 6)
+#define ZERO _mm_setzero_si128()
 #endif
 
 /* --- SR_MOVIECHECK=1: what the native code wrote, against what the game's code writes after it --- */
@@ -483,6 +485,45 @@ static void movie_idct(Cpu* c) {
     }
 }
 HLE(1, movie_idct, 800A98D8, c->gqr[7] == 0x00070007u)
+
+/* --- a macroblock's blocks: r3: the player's state, + 0x44 the block being read, + 0x78 a byte per block (movie_idct's r3), + 0x680 the coefficients --- */
+static void mb_block(Cpu* c, uint32_t s, uint32_t b, uint32_t reader) {
+    st32(s + 0x60, s + 0x680 + 0x100 * b);
+    c->r[3] = s, c->r[4] = s + 0x44, c->pc = reader;
+    if (reader == 0x800BFFFCu) hle_movie_coefs_i(c);
+    else if (reader == 0x800B7934u) hle_movie_coefs(c);
+    else ppc_dispatch(c);
+    st8(s + 0x78 + b, (uint8_t)c->r[3]);
+}
+static void mb_start(uint32_t s, uint32_t matrix, uint32_t coded) { st32(s + 0x68, ld32(s + 0x2E8)), st32(s + 0x64, matrix), st32(s + 0x74, coded); }
+static void mb_end(Cpu* c, uint32_t s, uint32_t used, uint32_t lr) {
+    c->r[3] = s + 0x78, c->r[4] = used;
+    hle_movie_idct(c);
+    c->r[3] = 0, c->lr = lr;
+}
+void hle_movie_mb_i(Cpu* c) {
+    uint32_t s = c->r[3], lr = c->lr;
+    uint8_t* p = ppc_ptr(s + 0x680);
+    for (int i = 0; i < 6 * 256; i += 16) st_be16(p + i, ZERO);
+    mb_start(s, s + 0xC80, 0);
+    st32(s + 0x70, ld32(s + 0x1328));
+    for (uint32_t b = 0; b < 6; b++) {
+        st32(s + 0x6C, s + (b < 4 ? 0x34C : b == 4 ? 0x350 : 0x354));  /* the last DC: Y, Cb, Cr */
+        if (b == 4) st32(s + 0x70, ld32(s + 0x132C));
+        mb_block(c, s, b, ld32(s + 0x1318));
+    }
+    mb_end(c, s, 0xFFFFFFFFu, lr);
+}
+void hle_movie_mb(Cpu* c) {
+    uint32_t s = c->r[3], lr = c->lr, coded = ld32(s + 0x348) << 2;
+    mb_start(s, s + 0xCC0, 1);
+    st32(s + 0xA0, coded);
+    for (uint32_t b = 0, left = coded; b < 6; b++, left <<= 1) {
+        if (left >> 31) mb_block(c, s, b, ld32(s + 0x131C));
+        if (b < 5) PPC_LOOP();
+    }
+    mb_end(c, s, coded, lr);
+}
 
 /* --- blocks into the picture: r4 + 4: address and line length of each of the six. The game also clears the cache line it
  * writes to; the blocks beside it are written after that, so it makes no difference to the picture. --- */
