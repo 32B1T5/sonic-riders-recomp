@@ -269,3 +269,5 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Sound on the console, one run** (500 MHz, Auto, normal clock): port opened, 0 blocks dropped, the queue ran dry 8 times in 190 s (4 in the first 40 s; each time at least 32 ms are collected again
   before playing). Races 58.2 / 55.5 steps/s (1P / 2P, 97 / 92 %), drawn steps 25.3 / 26.3 ms: no slower than without sound, the difference is within the spread between runs [confirmed]. How it sounds
   is not judged yet; if the gaps are heard, collect more before playing.
+- **Sound accepted by the user** ("sounds good"), who prefers that it is cut and stays on time. It does already: in the slowest stretch of that run (48.9 steps/s) the mixer still made 200 blocks a second,
+  real time, and the queue cannot hold more than 128 ms [confirmed]. The queue is not made longer.
