@@ -240,3 +240,5 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **What 818BFF54 is for:** its two callers are in 818BFB44, a racer's path against the wake (turbulence) they follow [likely from the data: two strips per racer]. The whole loop is native now, and so is
   818BF74C (the nearest point of the others' wakes). The normal is made a unit only when the signs do not already tell that the line misses; the distance is worked out only for points that can be nearer.
   PC: 32 thousand calls, 0 bytes differ, RAM as the reference in every step of both races [confirmed]; not run on the Vita yet.
+- **The first comparison over the same race** (`SR_DETCLOCK=1 SR_DETSTRICT=1`, every step drawn, 500 MHz): before today 26.69 / 27.68 ms a step (1P / 2P), seven native functions 24.17 / 25.91 and
+  24.19 / 25.92. So -2.5 and -1.8 ms, and two runs of one program are 0.02 ms apart [confirmed]. A run takes 5.5 minutes. The wake loops are not in it.

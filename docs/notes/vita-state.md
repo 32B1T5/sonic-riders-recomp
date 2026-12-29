@@ -60,6 +60,7 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
 
 - **Race speed** (500 MHz, Auto, 2026-12-29): 83 / 85 % (1P / 2P demo) before, now 94 / 89 % and 85 / 91 % in two runs. Approximate: the demo race differs from run to run. Eight of a race's
   heaviest functions are native (`vita/src/runtime/collide.c`): the PC's RAM is the reference's in every step [confirmed].
+- **Over the same race** (`SR_DETCLOCK=1`, every step drawn): seven native functions 24.2 / 25.9 ms a step, 26.7 / 27.7 before; runs repeat within 0.02 ms [confirmed]. Use this to compare versions.
 - **Smoothness before speed** (user, 2026-12-29): do not draw fewer frames to gain speed.
 
 ## Next
