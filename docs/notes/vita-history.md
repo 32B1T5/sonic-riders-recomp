@@ -166,3 +166,9 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Runs 56 (30 fps mode) / 57 (Auto):** the water is there [confirmed, seen on the console], no shader compiled in a race, no crash. Speeds and the open
   5 points of the 30 fps mode: vita-state.md. Checked for the loss: sending 26.5 us per material (27.4 before), GPU 22.0 ms (22.3), audio +2.6 %, ARAM copies equal.
 - Controls written: a peek at the console's buttons and sticks each time the game asks (`input_get_pad`), started by the render thread. Unproven: all of it on the Vita.
+- **First race played on the Vita** (2026-12-28), to the results table, slow but playable [reported by the player]. The list of Mode Select was missing.
+- **Cause** [confirmed on the PC]: `gxm_vita.c` skips draws whose vertices are in the full format, and the rows of Mode Select are (tag `GX_XR_MODE_ROW`). The PC gives
+  such draws to the shared shader, so no PC picture showed it. New switch `SR_GENONLY=1`: what the Vita cannot draw is left out on the PC as well; it gave the photo's picture.
+- **Fix:** `gx_vc_pack` (gx_vcache.c). With `SR_GENONLY=1`, 8 captures of Mode Select and the Online page equal the shared renderer's bit for bit. Demo races: nothing is left out (4 captures
+  of the 1P race the same with and without the switch); only the known colour lift of Metal City differs. Unproven: the Vita.
+- Replacing the program over FTP: an upload that broke off deleted the old program. It goes to the data folder first, is checked there, then renamed into the app.

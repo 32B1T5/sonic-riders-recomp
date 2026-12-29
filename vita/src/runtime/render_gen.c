@@ -102,7 +102,10 @@ static void attr(GLint loc, int n, GLenum type, int norm, int stride, int off) {
 int gen_draw(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const GxCmd* c, unsigned frame) {
     static GxMatUniforms m;
     GxFsKey fk; GxVsKey vk;
-    if (!c->copy[GXV_WHERE]) return 0;
+    /* SR_GENONLY=1: what the Vita cannot draw is left out here too, not given to the ubershader */
+    static int only = -1;
+    if (only < 0) only = getenv("SR_GENONLY") && atoi(getenv("SR_GENONLY"));
+    if (!c->copy[GXV_WHERE]) return only;
     if (!g_vao) {
 #define LOAD(t, n) p_##n = (t)SDL_GL_GetProcAddress(#n);
         FN(LOAD)
@@ -110,7 +113,7 @@ int gen_draw(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const GxCmd
         if (getenv("SR_GENTEXT")) g_text = fopen("build/gen_shaders.txt", "w");
     }
     const GxLayout* l = &g_gx_layouts[c->copy[GXV_LAYOUT]];
-    if (!gx_material(f, u, x, c, l, &fk, &vk, &m)) return 0;
+    if (!gx_material(f, u, x, c, l, &fk, &vk, &m)) return only;
     for (int j = 0; j < 4; j++) {  /* the viewport's signs, as gx.vert */
         if (u->xfr[0x1A] >> 31) m.m[0][j] = -m.m[0][j];
         if (u->xfr[0x1B] >> 31) m.m[1][j] = -m.m[1][j];

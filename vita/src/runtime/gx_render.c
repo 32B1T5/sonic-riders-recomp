@@ -4644,6 +4644,9 @@ static void efb_copy(uint32_t v) {
         game_mods_frame();
         push_cmd(GXC_PRESENT);
         gx_decode_sync();
+        if (gx_vc_on())
+            for (uint32_t i = 0; i < g_frame->ncmds; i++)
+                if (g_frame->cmds[i].type == GXC_DRAW && !g_frame->cmds[i].copy[GXV_WHERE]) gx_vc_pack(g_frame, &g_frame->cmds[i]);
 #if !defined(__vita__)
         expand_compact(g_frame);  /* first: what follows reads and moves full vertices */
         if (solo_camera) solo_camera_frame(g_frame, p, seat);

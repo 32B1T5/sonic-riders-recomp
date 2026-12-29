@@ -38,11 +38,14 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
 - **Auto against 30 fps mode** (runs 56 / 57, one each, 500 MHz): 30 fps mode 71 / 71 % (21.4 / 21.3 fps), Auto 77 / 83 % (17.4 / 18.9 fps). Auto stays the default for now.
   The 30 fps mode was 76 / 75 % in run 55: the loss is in the game thread (undrawn steps too, 1P without water too); sending per material and GPU time are
   the same. Spread between runs or the moved code [open]: repeat the same program before blaming a change.
-- **Controls** (`vita/src/input_vita.c`): the PS5 port's layout, L / R = L / R, Z on Select. **Implemented, not run on the Vita**; no settings menu yet.
+- **Controls** (`vita/src/input_vita.c`): the PS5 port's layout, L / R = L / R, Z on Select. **Tested** on the Vita (2026-12-28: menus and one whole race, no button reported wrong); no settings menu yet.
+- **Mode Select had no list of modes on the Vita**: its rows are full-format draws (the author's additions move them), which the Vita left out. They are made
+  compact at the end of the frame now (`gx_vc_pack`). On the PC the pictures are the same as the shared renderer's, bit for bit [tested]; **not run on the Vita**.
+  With an empty card every mode opens on the PC. The Online page was as invisible as the list; online play was never tried on the Vita.
 
 ## Next
 
-1. The controls on the Vita (menus, a race, saving). With the next measuring round: the same program twice, for the spread between runs.
+1. The list of modes on the Vita, saving. With the next measuring round: the same program twice, for the spread between runs.
 2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, saves.
 3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
 4. Later: PlayStation button icons (from the Xelu pack), full-screen 16:9 and native 960x544.

@@ -136,6 +136,17 @@ static void add_attr(CPlan* pl, GxAttr* a, const DAttr* d, int n) {
     add_step(pl, d, n * k_csize[d->fmt], n * k_csize[fmt], k_copy[fmt / 2][n]);
 }
 
+static int layout_id(const GxLayout* l) {
+    int k = 0;
+    while (k < g_nlayouts && memcmp(&g_gx_layouts[k], l, sizeof *l)) k++;
+    if (k == MAX_LAYOUTS) return -1;
+    if (k == g_nlayouts) {
+        g_gx_layouts[g_nlayouts++] = *l;
+        rt_log("[vcache] vertex format %d: %d bytes", k, l->stride);
+    }
+    return k;
+}
+
 static Format* format_for(int vat) {
     Format* fm = &g_fmt[vat];
     if (fm->gen == g_gx.cp_gen + 1) return fm;
@@ -163,13 +174,7 @@ static Format* format_for(int vat) {
         }
     for (int i = 0; i < 8; i++) add_attr(pl, &l.tex[i], &dp.tex[i], dp.tex[i].n);
     l.stride = (uint8_t)pl->stride;  /* at most 12 + 12 + 12 + 8 + 64 */
-    int k = 0;
-    while (k < g_nlayouts && memcmp(&g_gx_layouts[k], &l, sizeof l)) k++;
-    if (k == g_nlayouts && k < MAX_LAYOUTS) {
-        g_gx_layouts[g_nlayouts++] = l;
-        rt_log("[vcache] vertex format %d: %d bytes", k, l.stride);
-    }
-    fm->layout = k < MAX_LAYOUTS && pl->stride ? k : -1;
+    fm->layout = pl->stride ? layout_id(&l) : -1;
     uint64_t h = mix(0x1234567, g_gx.cp[0x50]);
     h = mix(mix(h, g_gx.cp[0x60]), g_gx.cp[0x70 + vat]);
     h = mix(mix(h, g_gx.cp[0x80 + vat]), g_gx.cp[0x90 + vat]);
@@ -421,6 +426,26 @@ uint32_t gx_vc_list(GxCmd* c, int vat, const uint8_t* src, uint32_t len, uint32_
     return g_ent[i].strips;
 }
 
+/* room for `size` more bytes of this frame's compact vertices */
+static void frame_room(GxFrame* f, uint32_t size) {
+    if (f->ncverts + size > f->cap_cverts) {
+        gx_decode_sync();  /* queued conversions write into it */
+        uint32_t cap = f->cap_cverts ? f->cap_cverts : 1u << 18;
+        while (cap < f->ncverts + size) cap *= 2;
+#if defined(__vita__)
+        /* the GPU reads it: a new block; the old ones, together smaller than it, stay allocated */
+        void* vita_vertex_memory(uint32_t size);
+        uint8_t* grown = vita_vertex_memory(cap);
+        if (grown && f->ncverts) memcpy(grown, f->cverts, f->ncverts);
+        f->cverts = grown;
+#else
+        f->cverts = realloc(f->cverts, cap);
+#endif
+        if (!f->cverts) rt_fatal("out of memory (frame)");
+        f->cap_cverts = cap;
+    }
+}
+
 int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const uint8_t* src, uint32_t bytes, int now) {
     if (!g_arena) arena_init();
     const Format* fm = format_for(vat);
@@ -445,22 +470,7 @@ int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const ui
         fill_cmd(c, GXV_KEPT, g_ent[ent].off, count, fm->layout, prim);
     } else {
         g_st.direct++; g_st.direct_v += count;
-        if (f->ncverts + size > f->cap_cverts) {
-            gx_decode_sync();  /* queued conversions write into it */
-            uint32_t cap = f->cap_cverts ? f->cap_cverts : 1u << 18;
-            while (cap < f->ncverts + size) cap *= 2;
-#if defined(__vita__)
-            /* the GPU reads it: a new block; the old ones, together smaller than it, stay allocated */
-            void* vita_vertex_memory(uint32_t size);
-            uint8_t* grown = vita_vertex_memory(cap);
-            if (grown && f->ncverts) memcpy(grown, f->cverts, f->ncverts);
-            f->cverts = grown;
-#else
-            f->cverts = realloc(f->cverts, cap);
-#endif
-            if (!f->cverts) rt_fatal("out of memory (frame)");
-            f->cap_cverts = cap;
-        }
+        frame_room(f, size);
         fill_cmd(c, GXV_FRAME, f->ncverts, count, fm->layout, prim);
         out = f->cverts + f->ncverts;
         f->ncverts += size;
@@ -502,6 +512,63 @@ void gx_vc_expand(const GxFrame* f, const GxCmd* c, uint32_t i, GxVertex* o) {
     }
     for (int k = 0; k < 2; k++)
         for (int j = 0; j < 4; j++) o->col[k][j] = l->col[k] ? (float)v[l->col[k] - 1 + j] / 255.0f : 1.0f;
+}
+
+/* A draw in the full format (the author's additions make or move those: the rows of Mode Select, a menu card, an effect)
+ * as a compact one with an index list, at the end of the frame. Two passes: which attributes it needs, then the bytes.
+ * shortcut: triangles only, up to 65,535 vertices; the others stay full, which the Vita leaves out (and counts). */
+void gx_vc_pack(GxFrame* f, GxCmd* c) {
+    if (c->prim != GXP_TRIANGLES || !c->b) return;
+    const uint32_t* ix = f->idx + c->a;
+    uint32_t lo = ix[0], hi = ix[0];
+    for (uint32_t i = 1; i < c->b; i++) { if (ix[i] < lo) lo = ix[i]; if (ix[i] > hi) hi = ix[i]; }
+    uint32_t n = hi - lo + 1;
+    if (n > 65535) return;
+    const GxVertex* v = f->verts + lo;
+    int has_nrm = 0, has_tex = 0, varies = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        has_nrm |= v[i].nrm[0] != 0 || v[i].nrm[1] != 0 || v[i].nrm[2] != 0;
+        for (int k = 0; k < 8; k++) has_tex |= (v[i].tex[k][0] != 0 || v[i].tex[k][1] != 0) << k;
+        varies |= v[i].pos[3] != v[0].pos[3] || memcmp(v[i].tmtx, v[0].tmtx, sizeof v[0].tmtx);
+    }
+    GxLayout l;
+    memset(&l, 0, sizeof l);
+    uint32_t at = 0;
+    if (varies) { for (int k = 0; k < 9; k++) l.mtx[k] = (uint8_t)(1 + k); at = 12; }
+    l.pos = (GxAttr){3, 4, (uint8_t)at, 1.0f}; at += 12;
+    if (has_nrm) { l.nrm = (GxAttr){3, 4, (uint8_t)at, 1.0f}; at += 12; }
+    for (int k = 0; k < 2; k++, at += 4) l.col[k] = (uint8_t)(1 + at);
+    for (int k = 0; k < 8; k++) if (has_tex >> k & 1) { l.tex[k] = (GxAttr){2, 4, (uint8_t)at, 1.0f}; at += 8; }
+    l.stride = (uint8_t)at;
+    int id = layout_id(&l);
+    if (id < 0) return;
+    uint32_t size = (n * at + c->b * 2 + 3) & ~3u;
+    frame_room(f, size);
+    uint8_t* o = f->cverts + f->ncverts;
+    for (uint32_t i = 0; i < n; i++, o += at) {
+        if (varies) {
+            uint8_t m[12] = {(uint8_t)v[i].pos[3]};
+            for (int k = 0; k < 8; k++) m[1 + k] = (uint8_t)v[i].tmtx[k];
+            memcpy(o, m, sizeof m);
+        }
+        memcpy(o + l.pos.off, v[i].pos, 12);
+        if (has_nrm) memcpy(o + l.nrm.off, v[i].nrm, 12);
+        for (int k = 0; k < 2; k++) {
+            uint8_t rgba8[4];
+            for (int j = 0; j < 4; j++) {
+                float x = v[i].col[k][j];
+                rgba8[j] = (uint8_t)(x <= 0 ? 0 : x >= 1 ? 255 : x * 255.0f + 0.5f);
+            }
+            memcpy(o + l.col[k] - 1, rgba8, 4);
+        }
+        for (int k = 0; k < 8; k++) if (l.tex[k].n) memcpy(o + l.tex[k].off, v[i].tex[k], 8);
+    }
+    for (uint32_t i = 0; i < c->b; i++) ((uint16_t*)(void*)o)[i] = (uint16_t)(ix[i] - lo);
+    fill_cmd(c, GXV_FRAME, f->ncverts, n, id, GXV_PRIM_LIST);
+    c->copy[GXV_MTXA] = (uint32_t)v[0].pos[3];
+    c->copy[GXV_MTXB] = 0;
+    for (int k = 0; k < 8; k++) c->copy[k < 4 ? GXV_MTXA : GXV_MTXB] |= (uint32_t)v[0].tmtx[k] << (k < 4 ? 6 + 6 * k : 6 * (k - 4));
+    f->ncverts += size;
 }
 
 void gx_vc_perf(unsigned frames) {

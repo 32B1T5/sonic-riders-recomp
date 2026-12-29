@@ -29,4 +29,5 @@ int gx_vc_draw(GxFrame* f, GxCmd* c, int prim, int vat, uint32_t count, const ui
 void gx_vc_run(const CPlan* pl, int ent, const uint8_t* src, uint32_t count, uint8_t* out, int list);  /* a queued conversion; list: src has draw commands */
 int gx_vc_queue(const CPlan* pl, int ent, uint8_t* out, uint32_t count, const uint8_t* src, uint32_t bytes, int list);  /* gx_render.c */
 void gx_vc_expand(const GxFrame* f, const GxCmd* c, uint32_t i, GxVertex* o);  /* vertex i as the full format */
+void gx_vc_pack(GxFrame* f, GxCmd* c);  /* a full-format draw made compact, once the frame is complete */
 void gx_vc_perf(unsigned frames);
