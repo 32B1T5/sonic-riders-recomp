@@ -1,4 +1,4 @@
-/* PS Vita: the frame queue in front of the renderer (gxm_vita.c); no sound yet. Without the
+/* PS Vita: the frame queue in front of the renderer (gxm_vita.c). Without the
  * renderer (SR_VITA_NULL=1, or it could not start) frames are taken over and recycled at once, as the
  * PC's SR_HEADLESS mode does (render_gl.c), so the game thread's own work can be measured (SR_PERFTEST). */
 #include <stdatomic.h>
@@ -138,5 +138,3 @@ void render_dump(void) {
     rt_log("[vita] null renderer: phase %d, free frames %d, frame pending %d", g_rphase, g_nfree, g_pending != NULL);
 }  /* stall dumps: where the GP thread is */
 double platform_gpu_frame_ms(void) { return -1.0; }
-
-void platform_audio_push(const int16_t* lr, unsigned frames) { (void)lr; (void)frames; }

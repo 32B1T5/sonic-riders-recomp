@@ -437,6 +437,8 @@ static int stall_thread(void* arg) {
                 if (g[k].us >= 10000) len += snprintf(line + len, sizeof line - len, " %p:%u", g[k].fn, (unsigned)(g[k].us / 10000));
             rt_log("[vita] CPU ms/s by thread start function:%s", len ? line : " (none)");
             fault_report();
+            void vita_audio_report(void);
+            vita_audio_report();
         }
         if (f != last) {
             if (reported) rt_log("[stall] frames again after %u s", still);

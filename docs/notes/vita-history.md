@@ -262,3 +262,7 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **What fills the game's core in a race:** the game thread 870-905 ms of each second, the game's other threads 70-95: it does not wait. The decode helper (72-112 ms/s, core 1), the mixer (240-263, core 1) and
   the video helpers (41-45 ms/s, cores 1 and 2; what they do in a race is open) are on other cores [confirmed]. Drawn steps cost less with the fixed clock (23 ms with ~4 of mixing); the races differ (up to
   461 against 430 draws a frame), so that is no proof of waste [uncertain].
+- **Sound output implemented** (`vita/src/audio_vita.c`): the mixer (core 1) puts its 5 ms blocks into a 128 ms queue and never waits; a thread on core 2 gives them to the BGM port, which takes the
+  game's 32 kHz without resampling. It starts with 32 ms collected, plays silence when the queue runs dry, and the log counts dry runs and dropped blocks every 10 s. Tested on the PC only: the queue
+  against a simulated port (order kept, stalls, full queue), and the mixer's output in the opening is real stereo sound (peak half of full scale). Builds for the Vita; not run there [uncertain].
+  In the earlier race runs the mixer kept 200 blocks a second at 90 % game speed, so the music should keep its pitch and tempo [likely].
