@@ -704,6 +704,25 @@ things had to be fixed first:
 - Rerun: `SR_PERFTEST=1 SR_DETCLOCK=1 SR_DETSTRICT=1 SR_FRAMERATE=0 SR_RAMHASH=11500 SR_RAMHASH_EVERY=10` (~16 min on the
   Vita), then compare the `[hash]` lines with a PC log.
 
+## What a float access costs, and where a race's time goes (2026-12-29, PCH-1101, 500 MHz) [benchmark confirmed; profile one run]
+
+Cycles per value, everything in the cache, one 1-cycle add included:
+
+| Access | Cycles |
+|---|---|
+| Load as the recompiled code does (`ldr`, `rev`, `vmov s`) | 8 |
+| Load a pair through `vmov d, r, r` | 5.6 |
+| Load a pair in NEON (`vldr d`, `vrev32`), used later / at once | 3.8 / 7.6 |
+| Store as now | 5 |
+| Store a pair through `vmov r, r, d` | 3.5 |
+| Store in NEON, one value / a pair | 19 / 9 |
+
+A drawn step of the 1P demo has ~167 thousand single loads, 40 thousand pair loads, 49 thousand single stores and 28 thousand pair stores: pairs would save ~0.5 of ~20 ms.
+A drawn step runs 8.6 million ARM instructions for 2.2 million PowerPC ones; a third of them sit at branches, calls and returns.
+
+Exact profile (run 86), share of the game's core over 10 s windows of the 1P race: 8184EDC0 5-7 %, 818BFF54 4-8 %, GX FIFO 4-5 %, 8184F404 2-4 %, 8005E77C 3 %, 8004D048 1-4 %, 8004CF6C 1-3 %,
+818508A4 2 %, 800664FC 2 %. The rest is flat: the 30 first functions hold half of the time.
+
 ## Sources (read 2026-11-03)
 
 - vita.hacks.guide, updating firmware 3.74 / HENlo: <https://vita.hacks.guide/updating-firmware-(3.74)>

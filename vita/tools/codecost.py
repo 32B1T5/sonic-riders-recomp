@@ -65,7 +65,7 @@ def write_sites(gen, out):
 def scan(job):
     """Counter {(guest address, ARM instruction, ppc.h line or ""): how many} of one object file"""
     obj, gen, objdump = job
-    code = os.path.basename(obj)[len("build_gen_"):-2]
+    code = re.search(r"code_\d+\.c", obj)[0]
     addr = {}
     for i, line in enumerate(open(gen + "/" + code), 1):
         m = GUEST.search(line)
@@ -138,7 +138,7 @@ def report(count_gen, gen, objs, objdump):
     f = open("build/block_runs.bin", "rb")
     steps = struct.unpack("<2I", f.read(8))
     words, _ = read_blocks(count_gen)
-    files = sorted(glob.glob(objs + "/build_gen_code_*.o"))
+    files = sorted(glob.glob(objs + "/build_gen*_code_*.o"))
     with Pool(8) as pool:
         total = sum(pool.map(scan, [(o, gen, os.path.abspath(objdump)) for o in files], 1), collections.Counter())
     names = helper_names()

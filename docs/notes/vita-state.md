@@ -1,4 +1,4 @@
-# State of the PS Vita port (2026-12-28)
+# State of the PS Vita port (2026-12-29)
 
 Read this at the start of every Vita session. Rewrite it in place at the end of each session (never append). Stories
 behind each line: `grep` the date or topic in [vita-history.md](vita-history.md). Durable facts: [vita-research.md](vita-research.md); `SR_*`
@@ -58,11 +58,14 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
   in the setup, ~2 MB of memory free).
 - **Black sides** (`gxm_vita.c` present): cleared in every frame; PSVshell's counter stayed in the buffers. **Accepted** on the Vita (2026-12-29). Chosen: plain black, no picture.
 
+- **Race speed** (500 MHz, Auto, 2026-12-29, one run each): 83 / 85 % (1P / 2P demo), 87 / 86 % with the collision native. Five of a race's heaviest functions are native now
+  (`vita/src/runtime/collide.c`): bit-exact on the PC [confirmed]; the last three are **not measured on the Vita yet**.
+
 ## Next
 
 Order agreed with the user (2026-12-28): icons (done), videos (good enough for now), speed, sound.
 
-1. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default. With the next measuring round: the
+1. Speed: 13-14 % short on average, more in the heavy stretches. Rank functions with the exact profile only (`RECOMP_PROFEXACT=1`). Next: the GX FIFO, 818508A4, 800664FC, 8189E70C. The
    same program twice, for the spread between runs. Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
 2. Sound.
 3. Later, if needed, the videos: the heavy scenes of the opening (21.6 of 24), the menu previews, and the story and tutorial movies (full size, 30 pictures a second; not measured). The game's core is

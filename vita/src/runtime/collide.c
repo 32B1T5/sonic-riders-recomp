@@ -1,0 +1,230 @@
+/* A race's heaviest sums, native (vita/hle.txt): lines against the track's triangles, pairs of objects, bending the models. The same operations
+ * and roundings as the game's code, bit for bit: a bit off would change a race. SR_MOVIECHECK=1 runs both and compares. */
+#include <math.h>
+#include "runtime.h"
+#define NCHK 3
+#include "hle_check.h"
+
+typedef struct { float x, y, z; } V3;
+static inline float ldf(uint32_t ea) { return u32_as_f32(ld32k(ea)); }
+static inline void stf(uint32_t ea, float f) { st32k(ea, f32_as_u32(f)); }
+static inline V3 ldv(uint32_t ea) { return (V3){ldf(ea), ldf(ea + 4), ldf(ea + 8)}; }
+static inline void stv(uint32_t ea, V3 v) { stf(ea, v.x), stf(ea + 4, v.y), stf(ea + 8, v.z); }
+static inline V3 sub(V3 a, V3 b) { return (V3){a.x - b.x, a.y - b.y, a.z - b.z}; }
+static inline float madd(float a, float b, float c) { return (float)((double)a * b + c); }  /* fmadds: the product is not rounded */
+static inline float msub(float a, float b, float c) { return (float)((double)a * b - c); }
+static inline float dot(V3 a, V3 b) { return madd(a.z, b.z, madd(a.x, b.x, a.y * b.y)); }
+static inline V3 cross(V3 a, V3 b) {  /* 8004D00C */
+    return (V3){msub(a.y, b.z, b.y * a.z), -msub(a.x, b.z, b.x * a.z), -msub(a.y, b.x, b.y * a.x)};
+}
+static V3 unit(Cpu* c, V3 v) {  /* 8004CF6C: an estimate and one Newton step */
+    float half = ldf(c->r[2] - 0x77C0), three = ldf(c->r[2] - 0x77BC), n = madd(v.z, v.z, v.x * v.x) + v.y * v.y;
+    double e = ppc_frsqrte(n);
+    float k = (float)-((double)(float)(e * round25(e)) * n - three) * (float)(e * half);
+    return (V3){v.x * k, v.y * k, v.z * k};
+}
+/* on the inner side of the edge a-b, both seen from the point */
+static inline int inside(V3 a, V3 b, V3 n, float eps, float zero) {
+    V3 q = cross(a, b);
+    return !(fabsf(q.z) + (fabsf(q.x) + fabsf(q.y)) > eps) || !(zero <= dot(q, n));
+}
+
+/* 8184EDC0. r3: the line's ends; r4: + 4 how many groups, from + 8 on 0x30 bytes each: centre, radius squared, + 0x10 the strips (byte seen,
+ * byte turn, u16 triangles), + 0x14, + 0x18, + 0x1C the vertices, + 0x20 the normals, + 0x24 how many strips, + 0x25 the ground; r5: 1 = only the
+ * groups seen by the call before; r6: the nearest hit (point, normal's address, u16 flags, + 0x14, + 0x18, u16 ground, + 0x20 how far along) */
+static void track_hit(Cpu* c) {
+    const uint32_t again = c->r[5], out = c->r[6], model = c->r[4], k = 0x819C4B80u;
+    const V3 A = ldv(c->r[3]), B = ldv(c->r[3] + 12), d = sub(B, A);
+    const float zero = ldf(k + 0x34), one = ldf(k + 0x30), eps = ldf(k + 0x38);
+    float best = ldf(k + 0x58);
+    undo(out, 0x24);
+    st16k(out + 0x10, 0);
+    uint32_t groups = ld16k(model + 4), g = model + 8;
+    do {
+        uint32_t strip = ld32k(g + 0x10);
+        if (again) {
+            if (!(ld8k(strip) & 1)) goto next;
+        } else {
+            V3 m = ldv(g), a = sub(A, m), b;
+            float r = ldf(g + 0xC);
+            if (!(dot(a, a) <= r) && (b = sub(B, m), !(dot(b, b) <= r))) { st8k(strip, 0); wrote(strip, 1); goto next; }
+            st8k(strip, ld8k(strip) | 1);
+            wrote(strip, 1);
+        }
+        uint32_t v = ld32k(g + 0x1C), n = ld32k(g + 0x20), strips = ld8k(g + 0x24);
+        do {
+            uint32_t turn = ld8k(strip + 1), odd = 0, left = ld16k(strip + 2), step = 12 + (turn ^ 1) * 24;
+            do {
+                V3 N = ldv(n);
+                float into = dot(d, N);
+                if (!(zero <= into)) {
+                    V3 v0 = ldv(v);
+                    float h = dot(sub(A, v0), N), t;
+                    if (!(h <= zero) && (t = -(h / into), !(t > one || t < zero || best <= t))) {
+                        V3 P = {madd(d.x, t, A.x), madd(d.y, t, A.y), madd(d.z, t, A.z)};
+                        V3 p0 = sub(v0, P), p1 = sub(ldv(v + (2 - odd) * 12), P), p2 = sub(ldv(v + 12 + odd * 12), P);
+                        if (inside(p0, p1, N, eps, zero) && inside(p1, p2, N, eps, zero) && inside(p2, p0, N, eps, zero)) {
+                            best = t;
+                            stv(out, P);
+                            st32k(out + 0xC, n);
+                            st16k(out + 0x10, ld16k(out + 0x10) | 4);
+                            st32k(out + 0x14, ld32k(g + 0x14)), st32k(out + 0x18, ld32k(g + 0x18));
+                            st16k(out + 0x1C, ld8k(g + 0x25));
+                            stf(out + 0x20, t);
+                        }
+                    }
+                }
+                v += step, odd ^= turn, n += 12;
+                if (--left) PPC_LOOP();
+            } while (left);
+            strip += 4, v += turn * 24;
+            if (--strips) PPC_LOOP();
+        } while (strips);
+    next:
+        g += 0x30;
+        if (--groups) PPC_LOOP();
+    } while (groups);
+    wrote(out, 0x24);
+}
+
+/* 818BFF54. r3: + 0x1029 the player; r4: a triangle; r5: the line's ends; r6: the hit. The triangle's normal goes to the player's own place. */
+static void triangle_hit(Cpu* c) {
+    const uint32_t tri = c->r[4], line = c->r[5], out = c->r[6], k = 0x819CB600u, place = 0x81A86E8Cu + ld8k(c->r[3] + 0x1029) * 12;
+    const V3 v0 = ldv(tri), v1 = ldv(tri + 12), v2 = ldv(tri + 24);
+    const float zero = ldf(k + 0x130), eps = ldf(k + 0x158);
+    V3 N = cross(sub(v2, v0), sub(v1, v0));
+    undo(out, 0x16);
+    int hit = 0;
+    if (dot(N, N) > zero) {
+        N = unit(c, N);
+        V3 A = ldv(line), d = sub(ldv(line + 12), A);
+        float into = dot(d, N), h, t;
+        if (!(zero <= into) && !((h = dot(sub(A, v0), N)) <= zero) && (t = -(h / into), !(t > ldf(k + 0x138) || t < zero))) {
+            V3 P = {madd(d.x, t, A.x), madd(d.y, t, A.y), madd(d.z, t, A.z)};
+            V3 p0 = sub(v0, P), p1 = sub(v1, P), p2 = sub(v2, P);
+            hit = inside(p0, p1, N, eps, zero) && inside(p1, p2, N, eps, zero) && inside(p2, p0, N, eps, zero);
+            if (hit) {
+                float s = ldf(k + 0x134);
+                stv(out, P);
+                N = (V3){N.x * s, N.y * s, N.z * s};
+                st32k(out + 0xC, place);
+                st16k(out + 0x10, ld16k(out + 0x10) | 4);
+                st16k(out + 0x14, 0x18);
+            }
+        }
+    }
+    stv(place, N);
+    wrote(place, 12), wrote(out, 0x16);
+}
+
+/* 8184F404. The objects are a list (+ 0x168 the next one; the ones that look for others come first). Each step: every object moves its shape, forgets
+ * what it touched, and then each looking one is tested against all after it that have its kind or kind 0x3F. The game walks the list again for
+ * each looking object; here the kinds are read once into a table. */
+#define MAXOBJ 1024
+void f_8184F404_orig(Cpu* c);
+void hle_memset(Cpu* c);
+static void touched(uint32_t o, uint32_t point, float dist, uint32_t other) {
+    uint32_t n = ld32k(o + 0x160), e = o + 0x98 + n * 20;
+    if (n == 10) return;
+    for (int i = 0; i < 12; i += 4) st32k(e + i, ld32k(point + i));
+    stf(e + 0xC, dist), st32k(e + 0x10, other);
+    st32k(o + 0x88, ld32k(o + 0x88) | 2);
+    st32k(o + 0x160, n + 1);
+}
+static inline uint32_t kind(uint32_t o) { return ld32k(o + 0x88) & 1 ? ld8k(ld32k(o + 0x8C) + 0x18) : 0x100; }
+void hle_object_pairs(Cpu* c) {
+    static uint32_t obj[MAXOBJ];
+    static uint16_t kinds[MAXOBJ];
+    const uint32_t head = ld32k(0x81A17008u), sp = c->r[1], lr = c->lr;
+    uint32_t n = 0, o;
+    if (!head) return;
+    for (o = ld32k(head + 0x168); o; o = ld32k(o + 0x168))
+        if (n++ == MAXOBJ - 1 || (ld32k(o + 0x88) & 8)) { f_8184F404_orig(c); return; }  /* a new order in the list: rare */
+    if (ld32k(0x8021BB88u)) { f_8184F404_orig(c); return; }
+    c->r[1] = sp - 0x30;
+    st32k(c->r[1], sp);
+    for (o = ld32k(head + 0x168); o; o = ld32k(o + 0x168)) {
+        uint32_t fn = ld32k(o + 0x90);
+        if (fn) c->r[3] = o, c->r[4] = o + 0x30, c->r[5] = ld32k(o + 0x16C), c->pc = fn, ppc_dispatch(c);
+        st32k(o + 0x88, ld32k(o + 0x88) & ~6u);
+        st32k(o + 0x44, 0), st32k(o + 0x40, 0), st32k(o + 0x3C, 0);
+        c->r[3] = o + 0x98, c->r[4] = 0, c->r[5] = 0xC8, hle_memset(c);
+        st32k(o + 0x160, 0);
+        PPC_LOOP();
+    }
+    n = 0;
+    for (o = ld32k(head + 0x168); o && n < MAXOBJ; o = ld32k(o + 0x168)) obj[n] = o, kinds[n++] = (uint16_t)kind(o);
+    for (uint32_t i = 0; i < n && (ld32k(obj[i] + 0x54) & 4); i++) {
+        const uint32_t a = obj[i], mine = kinds[i];
+        for (uint32_t j = i + 1; mine != 0x100 && j < n; j++) {
+            const uint32_t b = obj[j];
+            if (checking() && (kind(b) != kinds[j] || kind(a) != mine || ld32k(obj[j - 1] + 0x168) != b)) rt_log("[moviecheck] object_pairs: %08X changed", b);
+            if (kinds[j] != mine && kinds[j] != 0x3F) continue;
+            c->r[3] = a, c->r[4] = b, c->r[5] = sp - 0x1C, c->r[6] = sp - 0x28;
+            c->pc = ld32k(0x819D98E0u + (ld32k(a + 0x50) | ld32k(b + 0x50)) * 4);
+            ppc_dispatch(c);
+            float dist = (float)c->f[1].ps0;
+            if (dist < ldf(0x819C4C64u)) touched(a, sp - 0x1C, dist, b), touched(b, sp - 0x28, dist, a);
+        }
+        PPC_LOOP();
+        uint32_t f = ld32k(a + 0x54);
+        if (f & 0x10) st32k(a + 0x54, f & ~0x10u), st32k(a + 0x5C, ld32k(0x819C4C68u));
+    }
+    c->r[1] = sp, c->lr = lr;
+}
+
+/* 8005E77C: a model bent by its bones. r3, r4: where the new places' and normals' addresses go; r5: + 2 how many, + 4 the places, + 0xA how many
+ * normals, + 0xC the normals (3 bytes each), + 0x2C per vertex two bones and the first one's share (/ 16384); r6: the bones, 3x4 floats each */
+void f_800630F4(Cpu* c);
+void f_8000B524(Cpu* c);
+void f_80009804(Cpu* c);
+static void bend(Cpu* c) {
+    const uint32_t pout = c->r[3], nout = c->r[4], d = c->r[5], bones = c->r[6], n = ld16k(d + 2), bytes = n * 12, nbytes = ld16k(d + 0xA) * 3;
+    undo(c->r[13] - 0x7728, 4), undo(c->r[13] - 0x7730, 4), undo(pout, 4), undo(nout, 4);
+    c->gqr[6] = 0x06060606, c->gqr[7] = 0x0E050E05;
+    c->r[3] = pout, c->r[4] = bytes, f_800630F4(c);
+    c->r[3] = nout, c->r[4] = nbytes, f_800630F4(c);
+    const uint32_t to = ld32k(pout), nto = ld32k(nout), from = ld32k(d + 4), nfrom = ld32k(d + 0xC), bone = ld32k(d + 0x2C);
+    const float one = ldf(c->r[2] - 0x7698), least = ldf(c->r[2] - 0x7694);
+    double m[12];
+    uint32_t last = ~0u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w = ld32k(bone + i * 4), p = from + i * 12, q = nfrom + i * 3;
+        if (w != last) {
+            uint32_t a = bones + (w >> 24) * 0x30, b = bones + (w >> 16 & 0xFF) * 0x30;
+            float s = (float)(w & 0xFFFF) * (1 / 16384.0f), t = one - s;
+            for (int k = 0; k < 12; k++) m[k] = t < least ? ldf(a + k * 4) : madd(ldf(a + k * 4), s, ldf(b + k * 4) * t);
+            last = w;
+        }
+        double x = ldf(p), y = ldf(p + 4), z = ldf(p + 8);
+        double nx = (int8_t)ld8k(q) * (1 / 64.0), ny = (int8_t)ld8k(q + 1) * (1 / 64.0), nz = (int8_t)ld8k(q + 2) * (1 / 64.0);
+        for (int k = 0; k < 3; k++) {
+            const double* r = m + k * 4;
+            stf(to + i * 12 + k * 4, (float)r[3] + (float)(r[2] * z + (float)(r[0] * x + (float)(r[1] * y))));
+            st8k(nto + i * 3 + k, (uint8_t)psq_quant((float)(r[2] * nz + (float)(r[0] * nx + (float)(r[1] * ny))), 6, 6));
+        }
+        PPC_LOOP();
+    }
+    wrote(to, bytes), wrote(nto, n * 3);
+    c->r[3] = to, c->r[4] = bytes, f_8000B524(c);
+    c->r[3] = nto, c->r[4] = nbytes, f_8000B524(c);
+    f_80009804(c);
+}
+
+/* 8004D048: how far apart two points are */
+void hle_distance(Cpu* c) {
+    V3 d = sub(ldv(c->r[3]), ldv(c->r[4]));
+    float half = ldf(c->r[2] - 0x77C0), three = ldf(c->r[2] - 0x77BC), n = madd(d.x, d.x, d.y * d.y) + d.z * d.z;
+    if (n != 0) {
+        double e = ppc_frsqrte(n);
+        n *= (float)-((double)(float)(e * round25(e)) * n - three) * (float)(e * half);
+    }
+    c->f[1].ps0 = c->f[1].ps1 = n;
+}
+
+void f_8005E77C_orig(Cpu* c);
+void hle_bend(Cpu* c) { uint32_t lr = c->lr; run(c, bend, f_8005E77C_orig, 2, "bend"); c->lr = lr; }
+void f_8184EDC0_orig(Cpu* c);
+void f_818BFF54_orig(Cpu* c);
+void hle_track_hit(Cpu* c) { g_ppc_cur_fn = 0x8184EDC0u; run(c, track_hit, f_8184EDC0_orig, 0, "track_hit"); }
+void hle_triangle_hit(Cpu* c) { g_ppc_cur_fn = 0x818BFF54u; run(c, triangle_hit, f_818BFF54_orig, 1, "triangle_hit"); }

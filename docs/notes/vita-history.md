@@ -219,3 +219,15 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **The macroblock functions natively** (800AC150 clears 1.5 KB of coefficients with 192 single stores and reads six blocks through a function pointer; 800AC0A4 reads the blocks in use):
   vector stores and direct calls. PC: 74 captures the same as before, RAM differs only during the movie, in the blocks that already did. Vita (500 MHz, one run each): **21.6-24.0** of 24 pictures a
   second, 20.7-23.5 before; drawn frames 40-45.
+
+## 2026-12-29: race speed, the heaviest functions natively
+
+- **The older race profiles blamed the wrong functions:** without entry marks, time goes to the last function entered. With `RECOMP_PROFEXACT=1` (run 86) the top of the game's core in the
+  1P race is line-against-track collision (8184EDC0, 818BFF54 and their vector helpers), then the object pairs (8184F404), the bent models (8005E77C) and the GX FIFO, 4-5 % [confirmed].
+- **Loading floats in pairs** was measured before writing it: about 2 % of a step at best (table in vita-research.md). Not done.
+- **`vita/src/runtime/collide.c`:** 8184EDC0, 818BFF54 (collision), 8184F404 (pairs of objects: the kinds read once into a table instead of walking a list of ~317 objects for each looking one),
+  8005E77C (models) and 8004D048 (distance). PC: 4.4 million triangle and 93 thousand track calls, 0 bytes differ; RAM as the reference in every step of both races [confirmed].
+- **A hole in the byte check:** the game's code runs after the native one on the same memory, so a hit only the native code wrote would have stayed there unseen. The output is put back first now.
+  The checks before that (Vita run 89 too) did not cover it; the RAM comparison on the PC did.
+- **On the Vita** (500 MHz, Auto, one run each; the first two functions only): 1P 49.9 -> 52.1 steps/s, 2P 51.2 -> 51.5; undrawn step 13.1 -> 12.4 and 12.1 -> 11.9 ms. Within the spread of
+  repeated runs (up to ~3 steps/s), so the gain is [likely], and small. Run 89: 0 bytes differ on the Vita.
