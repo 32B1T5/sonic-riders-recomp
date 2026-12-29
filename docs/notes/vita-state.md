@@ -35,7 +35,7 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
 
 ## Next
 
-1. A start with the debug switch off. The old files in `ux0:data/sonicriders`.
+1. A start with the debug switch off.
 2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, controls, saves.
 3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
 4. Later: PlayStation button icons (from the Xelu pack; layout: vita-research.md, "Controls"), full-screen 16:9 and native 960x544.

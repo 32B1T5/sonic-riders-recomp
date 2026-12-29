@@ -1,5 +1,5 @@
 /* PS Vita renderer (docs/notes/vita-research.md): the game's geometry, textures and materials (lighting, TEV, alpha
- * test, fog, blending). Not yet: draws that use a copy of the picture, indirect textures, points, exact scissor.
+ * test, fog, blending). Not yet: draws that use a copy of the picture, points, exact scissor.
  *
  * - The vertices are drawn where gx_vcache.c keeps them, in the compact format (GxLayout).
  * - Each material has a small shader pair of its own (gx_material.c), compiled with the user's libshacccg
@@ -216,8 +216,8 @@ typedef struct Mat {
     GxFsKey fk; GxVsKey vk;
     int ok;
     Prog vs, fs;
-    const SceGxmProgramParameter *uv[11], *uf[5];
-    uint16_t nv[11], nf[5];                 /* components of each */
+    const SceGxmProgramParameter *uv[11], *uf[6];
+    uint16_t nv[11], nf[6];                 /* components of each */
     int nvp, nfp;
     struct { uint32_t layout; SceGxmVertexProgram* p; } vp[16];
     struct { uint32_t key; SceGxmFragmentProgram* p; } fp[24];
@@ -236,7 +236,7 @@ static Mat* material(const GxFsKey* fk, const GxVsKey* vk) {
     m->ok = gx_material_vs(vk, 1, text, sizeof text) && prog(&m->vs, text, 0) &&
             gx_material_fs(fk, 1, text, sizeof text) && prog(&m->fs, text, 1);
     if (!m->ok) return m;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 17; i++) {
         const GxMatArray* a = i < 11 ? &g_gx_mat_vs[i] : &g_gx_mat_fs[i - 11];
         const SceGxmProgramParameter* p = PARAM(i < 11 ? &m->vs : &m->fs, a->name);
         unsigned n = p ? 4 * sceGxmProgramParameterGetArraySize(p) : 0;
@@ -363,11 +363,9 @@ static void texture_free(int id) {
     g_vt[id].state = 0;
 }
 static void bind_textures(const Mat* m, const GxCmd* c, const GxUniforms* u) {
-    uint32_t done = 0;
-    for (int s = 0; s < m->fk.stages; s++) {
-        uint32_t k = m->fk.s[s].map;
-        if (k > 7 || done >> k & 1) continue;
-        done |= 1u << k;
+    uint32_t maps = gx_material_maps(&m->fk);
+    for (uint32_t k = 0; k < 8; k++) {
+        if (!(maps >> k & 1)) continue;
         SceGxmTexture t = *texture(c->tex[k]);
         uint32_t mode = u->bp[(k >= 4 ? 0xA0 : 0x80) + (k & 3)];
         static const SceGxmTextureAddrMode wrap[4] = {SCE_GXM_TEXTURE_ADDR_CLAMP, SCE_GXM_TEXTURE_ADDR_REPEAT, SCE_GXM_TEXTURE_ADDR_MIRROR,
@@ -652,7 +650,7 @@ static Mat* apply_material(const GxFrame* f, const GxUniforms* u, const GxXTab* 
     if (rc >= 0) rc = sceGxmReserveFragmentDefaultUniformBuffer(g_ctx, &fb);
     if (rc < 0) rt_fatal("the uniform buffers are full (0x%08X)", rc);
     for (int i = 0; i < 11; i++) if (t->uv[i]) sceGxmSetUniformDataF(vb, t->uv[i], 0, t->nv[i], (const float*)(const void*)((const char*)&m + g_gx_mat_vs[i].off));
-    for (int i = 0; i < 5; i++) if (t->uf[i]) sceGxmSetUniformDataF(fb, t->uf[i], 0, t->nf[i], (const float*)(const void*)((const char*)&m + g_gx_mat_fs[i].off));
+    for (int i = 0; i < 6; i++) if (t->uf[i]) sceGxmSetUniformDataF(fb, t->uf[i], 0, t->nf[i], (const float*)(const void*)((const char*)&m + g_gx_mat_fs[i].off));
     g_st.uniforms++;
     return t;
 }

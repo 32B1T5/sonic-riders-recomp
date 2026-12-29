@@ -10,7 +10,8 @@
 #define A(name, field, rows) {name, rows, offsetof(GxMatUniforms, field)}
 const GxMatArray g_gx_mat_vs[11] = {A("uM", m, 4), A("uV", mv, 3), A("uN", n, 3), A("uB", mat, 4), A("uL", light, 40), A("uT", t, 24),
                                     A("uP", post, 24), A("uS", s, 1), A("uX", ts, 8), A("uR", rows, 64), A("uQ", nrows, 36)};
-const GxMatArray g_gx_mat_fs[5] = {A("uC", c, 4), A("uK", k, 4), A("uA", a, 1), A("uF", f, 1), A("uG", fc, 1)};
+const GxMatArray g_gx_mat_fs[6] = {A("uC", c, 4), A("uK", k, 4), A("uA", a, 1), A("uF", f, 1), A("uG", fc, 1),
+                                   A("uI", ind, 18)};
 #undef A
 
 static inline uint32_t bits(uint32_t v, int s, int n) { return v >> s & ((1u << n) - 1); }
@@ -41,6 +42,8 @@ static void fs_key(const GxUniforms* u, GxFsKey* k) {
     memset(k, 0, sizeof *k);
     k->stages = (uint8_t)(bits(bp[0], 10, 4) + 1);
     k->nind = (uint8_t)bits(bp[0], 16, 3);
+    if (k->nind > 4) k->nind = 4;
+    for (int i = 0; i < k->nind; i++) { k->imap[i] = (uint8_t)bits(bp[0x27], 6 * i, 3); k->icoord[i] = (uint8_t)bits(bp[0x27], 6 * i + 3, 3); }
     k->fog = (uint8_t)bits(bp[0xF1], 21, 3);
     k->atest = (uint8_t)(bp[0xF3] >> 16);
     uint32_t cm = bp[0x41];
@@ -53,7 +56,10 @@ static void fs_key(const GxUniforms* u, GxFsKey* k) {
         t->cenv = c;
         t->aenv = a & ~15u;
         t->map = t->coord = t->ras = 0xFF;
-        if ((color_uses(c, 8, 9) || alpha_uses(a, 4)) && bits(order, 6, 1)) {
+        uint32_t ic = bp[0x10 + s], mid = bits(ic, 9, 4);
+        if (k->nind && bits(order, 6, 1) && (mid || bits(ic, 13, 6) || bits(ic, 20, 1)))  /* the dynamic matrices (mid > 3): no offset, as gx.frag */
+            t->ind = 1u << 31 | (ic & (0x3Fu << 13 | 1u << 20)) | (mid >= 1 && mid <= 3 ? ic & 0x67F : 0);
+        if ((color_uses(c, 8, 9) || alpha_uses(a, 4) || t->ind) && bits(order, 6, 1)) {
             t->map = (uint8_t)bits(order, 0, 3);
             t->coord = (uint8_t)bits(order, 3, 3);
             uint32_t tb = bits(a, 2, 2);
@@ -77,12 +83,41 @@ uint32_t gx_material_link(const GxFsKey* k) {
         if (k->s[s].ras != 0xFF) l |= 1u << k->s[s].ras;
         if (k->s[s].coord != 0xFF) l |= 1u << (8 + k->s[s].coord);
     }
+    for (int i = 0; i < k->nind; i++) l |= 1u << (8 + k->icoord[i]);
     return l | (uint32_t)(k->proj & (l >> 8 & 255)) << 16;
+}
+
+uint32_t gx_material_maps(const GxFsKey* k) {
+    uint32_t maps = 0;
+    for (int s = 0; s < k->stages; s++) if (k->s[s].map != 0xFF) maps |= 1u << k->s[s].map;
+    for (int i = 0; i < k->nind; i++) maps |= 1u << k->imap[i];
+    return maps;
 }
 
 static void mul34(const float (*a)[4], const float (*b)[4], float (*o)[4]) {  /* a after b, both 3 x 4 with a last row 0 0 0 1 */
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 4; j++) o[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + (j == 3 ? a[i][3] : 0.0f);
+}
+
+/* the indirect matrices in texels per unit of the lookup, the lookups' coordinate scales, the maps' sizes */
+static void indirect(const uint32_t* bp, GxMatUniforms* m) {
+    for (int i = 0; i < 3; i++) {
+        const uint32_t* r = bp + 0x06 + 3 * i;
+        float sc = ldexpf(1.0f, (int)(bits(r[0], 22, 2) | bits(r[1], 22, 2) << 2 | bits(r[2], 22, 2) << 4) - 17 - 10);
+        for (int j = 0; j < 3; j++)
+            for (int k = 0; k < 2; k++) m->ind[2 * i + k][j] = (float)((int32_t)(r[j] << (21 - 11 * k)) >> 21) * sc;
+        m->ind[2 * i][3] = m->ind[2 * i + 1][3] = 0;
+    }
+    for (int i = 0; i < 4; i++) {
+        uint32_t ss = bp[0x25 + i / 2] >> (i & 1) * 8;
+        m->ind[6 + i][0] = 1.0f / (float)(1u << (ss & 15)); m->ind[6 + i][1] = 1.0f / (float)(1u << (ss >> 4 & 15));
+        m->ind[6 + i][2] = m->ind[6 + i][3] = 0;
+    }
+    for (int i = 0; i < 8; i++) {
+        uint32_t sz = bp[(i < 4 ? 0x88 : 0xA8) + (i & 3)];
+        m->ind[10 + i][0] = (float)(bits(sz, 0, 10) + 1); m->ind[10 + i][1] = (float)(bits(sz, 10, 10) + 1);
+        m->ind[10 + i][2] = 1.0f / m->ind[10 + i][0]; m->ind[10 + i][3] = 1.0f / m->ind[10 + i][1];
+    }
 }
 
 /* the fog distance from the interpolated v (clip w, or depth 0..1 when orthographic): (v x + y) / (v z + w), the
@@ -114,7 +149,6 @@ int gx_material(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const Gx
                 GxFsKey* fk, GxVsKey* vk, GxMatUniforms* m) {
     g_f = f; g_x = x;
     fs_key(u, fk);
-    if (fk->nind) return 0;
     uint32_t link = gx_material_link(fk);
     memset(vk, 0, sizeof *vk);
     vk->pos_n = l->pos.n;
@@ -262,6 +296,7 @@ int gx_material(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const Gx
     m->a[0] = (float)(u->bp[0xF3] & 255); m->a[1] = (float)(u->bp[0xF3] >> 8 & 255);
     m->a[2] = (float)(u->bp[0x42] & 255) / 255.0f; m->a[3] = 0;
     if (fk->fog) fog(u, m);
+    if (fk->nind) indirect(u->bp, m);
     return 1;
 }
 
@@ -328,10 +363,10 @@ static int acmp(char* o, size_t n, uint32_t f, const char* ref) {
 
 int gx_material_fs(const GxFsKey* k, int cg, char* text, int size) {
     Out o = {text, 0, size};
-    uint32_t link = gx_material_link(k), maps = 0;
-    for (int s = 0; s < k->stages; s++) if (k->s[s].map != 0xFF) maps |= 1u << k->s[s].map;
+    uint32_t link = gx_material_link(k), maps = gx_material_maps(k);
     put(&o, "%s", cg ? k_cg : k_glsl);
     put(&o, "uniform F4 uC[4];\nuniform F4 uK[4];\nuniform F4 uA[1];\nuniform F4 uF[1];\nuniform F4 uG[1];\n");
+    if (k->nind) put(&o, "uniform F4 uI[18];\n");
     for (int i = 0; i < 8; i++) if (maps >> i & 1) put(&o, cg ? "uniform sampler2D u%d : TEXUNIT%d;\n" : "uniform sampler2D u%d;\n", i, i);
     const char* sep = "";
     if (cg) put(&o, "H4 main(");
@@ -344,6 +379,13 @@ int gx_material_fs(const GxFsKey* k, int cg, char* text, int size) {
     if (link >> 24) { put(&o, cg ? "%sfloat vf : TEXCOORD8" : "%sin float vf;\n", cg ? sep : ""); sep = ", "; }
     put(&o, cg ? ") : COLOR {\n" : "layout(location = 0) out vec4 o_color;\nlayout(location = 0, index = 1) out vec4 o_blend;\nvoid main() {\n");
     put(&o, "  H4 r0 = uC[0];\n  H4 r1 = uC[1];\n  H4 r2 = uC[2];\n  H4 r3 = uC[3];\n  H4 t = H4(0.0, 0.0, 0.0, 0.0);\n  H4 s = t;\n  H3 c;\n  H a;\n");
+    /* the indirect lookups: 0-255, of alpha, blue, green */
+    for (int i = 0; i < k->nind; i++) {
+        int q = k->icoord[i];
+        if (link >> (16 + q) & 1) put(&o, "  F3 i%d = floor(F3(TEX(u%d, q%d.xy / q%d.z * uI[%d].xy).abg) * 255.0 + 0.5);\n", i, k->imap[i], q, q, 6 + i);
+        else put(&o, "  F3 i%d = floor(F3(TEX(u%d, q%d * uI[%d].xy).abg) * 255.0 + 0.5);\n", i, k->imap[i], q, 6 + i);
+    }
+    if (k->nind) put(&o, "  F2 w;\n  F2 wp = F2(0.0, 0.0);\n");
     int over_c = 15, over_a = 15;  /* registers that may be outside 0..1 */
     for (int st = 0; st < k->stages; st++) {
         const GxFsStage* g = &k->s[st];
@@ -351,7 +393,26 @@ int gx_material_fs(const GxFsKey* k, int cg, char* text, int size) {
         if (g->map != 0xFF) {
             swizzle(sw, g->texswz);
             int i = g->coord;
-            if (link >> (16 + i) & 1) put(&o, "  t = TEX(u%d, q%d.xy / q%d.z).%s;\n", g->map, i, i, sw);
+            if (g->ind) {  /* in texels: wrapped, moved by the lookup, added to the stage's before */
+                uint32_t v = g->ind, ws = bits(v, 13, 3), wt = bits(v, 16, 3), fmt = bits(v, 2, 2), bias = bits(v, 4, 3), mid = bits(v, 9, 2), n = bits(v, 0, 2);
+                if (link >> (16 + i) & 1) put(&o, "  w = q%d.xy / q%d.z * uI[%d].xy;\n", i, i, 10 + g->map);
+                else put(&o, "  w = q%d * uI[%d].xy;\n", i, 10 + g->map);
+                for (int a = 0; a < 2; a++) {
+                    uint32_t wr = a ? wt : ws; char x = "xy"[a];
+                    if (wr >= 6) put(&o, "  w.%c = 0.0;\n", x);
+                    else if (wr) put(&o, "  w.%c = w.%c - %d.0 * floor(w.%c / %d.0);\n", x, x, 512 >> wr, x, 512 >> wr);
+                }
+                if (mid && (int)n < k->nind) {
+                    int low = fmt == 1 ? 32 : fmt == 2 ? 16 : 8;
+                    const char* b = fmt ? "1.0" : "-128.0";
+                    put(&o, "  { F3 d = i%u", n);
+                    if (fmt) put(&o, " - %d.0 * floor(i%u / %d.0)", low, n, low);
+                    if (bias) put(&o, " + F3(%s, %s, %s)", bias & 1 ? b : "0.0", bias & 2 ? b : "0.0", bias & 4 ? b : "0.0");
+                    put(&o, "; w = w + F2(dot(uI[%u].xyz, d), dot(uI[%u].xyz, d)); }\n", 2 * mid - 2, 2 * mid - 1);
+                }
+                if (bits(v, 20, 1)) put(&o, "  w = w + wp;\n");
+                put(&o, "  wp = w;\n  t = TEX(u%d, w * uI[%d].zw).%s;\n", g->map, 10 + g->map, sw);
+            } else if (link >> (16 + i) & 1) put(&o, "  t = TEX(u%d, q%d.xy / q%d.z).%s;\n", g->map, i, i, sw);
             else put(&o, "  t = TEX(u%d, q%d).%s;\n", g->map, i, sw);
         } else put(&o, "  t = H4(0.0, 0.0, 0.0, 0.0);\n");
         if (g->ras != 0xFF) { swizzle(sw, g->rasswz); put(&o, "  s = v%d.%s;\n", g->ras, sw); }
@@ -432,7 +493,7 @@ int gx_material_fs(const GxFsKey* k, int cg, char* text, int size) {
 }
 
 /* ---- the file of materials ---- */
-#define MAGIC 0x3254414Du  /* "MAT2": another number when a key changes its meaning */
+#define MAGIC 0x3354414Du  /* "MAT3": another number when a key changes its meaning */
 void gx_material_append(const char* path, const GxFsKey* fk, const GxVsKey* vk) {
     FILE* f = fopen(path, "ab");
     if (!f) return;
@@ -448,6 +509,7 @@ int gx_material_read(const char* path, void (*each)(const GxFsKey* fk, const GxV
     while (f && fread(h, sizeof h, 1, f) == 1 && h[0] == MAGIC && h[1] == sizeof fk && h[2] == sizeof vk &&
            fread(&fk, sizeof fk, 1, f) == 1 && fread(&vk, sizeof vk, 1, f) == 1) { each(&fk, &vk); n++; }
     if (f) fclose(f);
+    if (f && !n) remove(path);  /* of another version: what is appended to it would never be read */
     return n;
 }
 

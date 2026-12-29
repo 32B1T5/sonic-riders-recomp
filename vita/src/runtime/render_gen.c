@@ -24,7 +24,7 @@
 #define DECL(t, n) static t p_##n;
 FN(DECL)
 
-typedef struct { GxFsKey fk; GxVsKey vk; GLuint prog; GLint u[16], pos, nrm, col[2], tex[8], mtx, tm[8]; } Prog;
+typedef struct { GxFsKey fk; GxVsKey vk; GLuint prog; GLint u[17], pos, nrm, col[2], tex[8], mtx, tm[8]; } Prog;
 static Prog g_progs[512];
 static int g_n;
 static GLuint g_vao, g_vbo, g_ibo;
@@ -77,7 +77,7 @@ static Prog* program(const GxFsKey* fk, const GxVsKey* vk) {
     if (!ok) { char log[4096]; p_glGetProgramInfoLog(p->prog, sizeof log, NULL, log); rt_fatal("[gen] %s\n%s\n%s", log, vt, ft); }
     p_glUseProgram(p->prog);
     char n[16];
-    for (int i = 0; i < 16; i++) p->u[i] = p_glGetUniformLocation(p->prog, i < 11 ? g_gx_mat_vs[i].name : g_gx_mat_fs[i - 11].name);
+    for (int i = 0; i < 17; i++) p->u[i] = p_glGetUniformLocation(p->prog, i < 11 ? g_gx_mat_vs[i].name : g_gx_mat_fs[i - 11].name);
     for (int i = 0; i < 8; i++) {
         snprintf(n, sizeof n, "u%d", i); GLint l = p_glGetUniformLocation(p->prog, n); if (l >= 0) p_glUniform1i(l, i);
         snprintf(n, sizeof n, "aTex%d", i); p->tex[i] = p_glGetAttribLocation(p->prog, n);
@@ -124,7 +124,7 @@ int gen_draw(const GxFrame* f, const GxUniforms* u, const GxXTab* x, const GxCmd
     draws++; twice += fk.const_alpha == 2;
     if (frame / 300 != last) { last = frame / 300; rt_log("[gen] frame %u: %u draws, %u blended with a constant stored alpha", frame, draws, twice); draws = twice = 0; }
     p_glUseProgram(p->prog);
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 17; i++) {
         const GxMatArray* a = i < 11 ? &g_gx_mat_vs[i] : &g_gx_mat_fs[i - 11];
         int rows = i == 4 ? (vk.nlights ? 5 * vk.nlights : 1) : a->rows;
         if (p->u[i] >= 0) p_glUniform4fv(p->u[i], rows, (const float*)((const char*)&m + a->off));

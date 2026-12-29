@@ -1,7 +1,7 @@
 /* GX materials as small shaders of their own, for the renderers without an ubershader (the Vita): from a draw's
  * state the two keys (all a shader's text depends on), the shader texts (Cg, or GLSL to test them on the PC:
  * SR_GENSHADER=1, platform/host/render_gen.c) and the uniforms. The formulas are those of runtime/shaders/gx.vert
- * and gx.frag. Not done, as the caller is told: indirect textures. */
+ * and gx.frag. */
 #pragma once
 #include <stdint.h>
 
@@ -10,6 +10,7 @@
 /* fragment shader: TEV stages, alpha test, fog */
 typedef struct GxFsStage {
     uint32_t cenv, aenv;      /* BP 0xC0 / 0xC1 + 2s, without the swap table numbers */
+    uint32_t ind;             /* BP 0x10 + s when the coordinate is moved by an indirect lookup, only the bits read; bit 31 set */
     uint8_t map, coord, ras;  /* 0xFF: not used; ras: colour channel 0 / 1 */
     uint8_t texswz, rasswz;   /* the swap tables' four 2-bit selects */
     uint8_t kc, ka, pad;      /* konst selects, 0 when not used */
@@ -20,6 +21,7 @@ typedef struct GxFsKey {
     uint8_t const_alpha;               /* 1: a constant is stored as alpha; 2: and the blending needs the TEV's, too: two
                                         * passes on the Vita, a second output on the PC */
     uint8_t pad[2];
+    uint8_t imap[4], icoord[4];        /* the indirect stages' map and coordinate, 0 beyond nind */
     GxFsStage s[16];
 } GxFsKey;
 
@@ -52,6 +54,7 @@ typedef struct GxMatUniforms {
     float c[4][4], k[4][4];      /* [uC] TEV registers, [uK] konst colours */
     float a[4];          /* [uA] alpha test references 0-255, constant alpha */
     float f[4], fc[4];   /* [uF] fog: distance = (v x + y) / (v z + w), [uG] colour */
+    float ind[18][4];    /* [uI] indirect: 0-5 the three matrices' rows (texels), 6-9 scale of the lookups' coordinates, 10-17 per map: size, 1 / size */
 } GxMatUniforms;
 
 /* 1; 0: a state these shaders cannot draw */
@@ -62,10 +65,11 @@ int gx_material_fs(const GxFsKey* k, int cg, char* out, int size);
 int gx_material_vs(const GxVsKey* k, int cg, char* out, int size);
 /* bits 0-1: colour channels, 8-15: coordinates, 16-23: with a third component, 24: fog; what a pair must agree on */
 uint32_t gx_material_link(const GxFsKey* k);
+uint32_t gx_material_maps(const GxFsKey* k);  /* the texture maps read, a bit each */
 /* a file of the materials met, so that a renderer can have them ready before they are drawn: append one; read all
  * (calls back for each, returns how many). Derived from the game: never in the repository */
 void gx_material_append(const char* path, const GxFsKey* fk, const GxVsKey* vk);
 int gx_material_read(const char* path, void (*each)(const GxFsKey* fk, const GxVsKey* vk));
 /* the uniform arrays: name, rows, where in GxMatUniforms; a shader has only those it uses */
 typedef struct GxMatArray { const char* name; int rows; unsigned off; } GxMatArray;
-extern const GxMatArray g_gx_mat_vs[11], g_gx_mat_fs[5];
+extern const GxMatArray g_gx_mat_vs[11], g_gx_mat_fs[6];
