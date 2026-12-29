@@ -21,7 +21,7 @@
 
 <p align="center">
   On Windows PC, Nintendo Switch, Android, Linux / Steam Deck, Mac, iPhone / iPad, and Switch 2 and PlayStation 5 via homebrew (experimental alphas).
-  <br>In this fork: a <a href="#ps-vita"><b>PS Vita</b></a> port, in development and not playable yet.
+  <br>In this fork: a <a href="#ps-vita"><b>PS Vita</b></a> port, in development: races can be played, but it is not finished.
 </p>
 
 <p align="center">
@@ -177,17 +177,20 @@ no game files. [All requirements](docs/INSTALL.md#what-you-need)
 
 ## PS Vita (in development, this fork only)
 
-A port of this project to a modded **PS Vita**. **It is not playable yet and there is nothing to download.** The original
-project, by [teclilla18](https://github.com/teclilla18/sonic-riders-recomp), doesn't ship or support it, so please don't report Vita problems there.
+A port of this project to a modded **PS Vita**. **Races can be played, but the port is not finished: it still needs a lot of optimisation, and there
+is nothing to download.** The original project, by [teclilla18](https://github.com/teclilla18/sonic-riders-recomp), doesn't ship or support it, so please don't report Vita problems there.
 
-| | PS Vita today |
+| | PS Vita today (CPU at 500 MHz) |
 |---|---|
-| Starts, title screen, the game's own demo races | Run on the console, with textures and colours |
-| Speed in the demo races | About 75 % (one player) and 73 % (two players), some 22 pictures per second, with the CPU at 500 MHz |
-| Title menu | Pictures flickered in the last test; a fix is written, not tried on the console yet |
-| Speed blur, opening video, some of the HUD | Missing or not right yet |
-| Sound, controls, saves | Not done yet |
+| Menus, races, saves | Work on the console: every mode the menu shows opens (Online is hidden), and races can be played from start to finish |
+| Race speed | 89-97 % on average in the game's demo races, slower in heavy scenes (82 % at worst in the last test), with about 20-22 drawn frames per second |
+| Picture | Textures, colours and water are right; speed blur and some of the HUD are not finished |
+| Controls | Work, with the Vita's own button icons; texts that name a button still use the GameCube names |
+| Sound | Works. When the console can't keep up, short pieces are cut so that the sound stays on time |
+| Videos | The opening plays at 21.6-24 of its 24 pictures per second; menu previews, story and tutorial videos still need work |
 | Riders Rebuilt's newer features (online, added racers, texture packs, music) | Not adapted or tested on the Vita |
+
+**Next steps:** the remaining videos, full-screen 16:9 at the Vita's own 960x544, and more race speed without drawing fewer frames.
 
 Built like every other version: on your own PC, from **your own Sonic Riders (USA) disc image**. The built app holds game code:
 never share it. For developers: [vita/README.md](vita/README.md) (folders, building) and [its state](docs/notes/vita-state.md).
