@@ -172,3 +172,5 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **Fix:** `gx_vc_pack` (gx_vcache.c). With `SR_GENONLY=1`, 8 captures of Mode Select and the Online page equal the shared renderer's bit for bit. Demo races: nothing is left out (4 captures
   of the 1P race the same with and without the switch); only the known colour lift of Metal City differs. Unproven: the Vita.
 - Replacing the program over FTP: an upload that broke off deleted the old program. It goes to the data folder first, is checked there, then renamed into the app.
+- **Button icons:** a dump of the textures of the menus and a race (`SR_DUMPTEX_DOLPHIN`) shows GameCube buttons in three sheets. A search of the disc for the same
+  pixels found only the race sheet, not the two menu ones, so it misses some textures: other screens may still show GameCube buttons [open]. Licence: CC0, in the pack's readme.

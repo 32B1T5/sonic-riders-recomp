@@ -43,10 +43,13 @@ author's v0.16.5 (`9ae74da7`), **not run on the Vita yet**; it goes into `vita` 
   compact at the end of the frame now (`gx_vc_pack`). On the PC the pictures are the same as the shared renderer's, bit for bit [tested]; **not run on the Vita**.
   With an empty card every mode opens on the PC. The Online row is hidden on the Vita (user decision, 2026-12-28), as on
   the Switch 2: online play was never tried there.
+- **Button icons** (`vita/src/runtime/button_icons.c`, pictures by `vita/tools/button_icons.py`): Cross, Circle and Triangle painted over the three sheets with
+  GameCube buttons when they are decoded (menu bar, Player Entry, BOOST in the race). **Tested** on the PC (`SR_VITAICONS=1`: only the icons change); **not run on
+  the Vita**. Texts that name a button ("Press the A Button") are unchanged.
 
 ## Next
 
 1. The list of modes on the Vita, saving. With the next measuring round: the same program twice, for the spread between runs.
 2. Stage 7: copies of the picture (speed blur), exact scissor, videos, HUD. Then sound, saves.
 3. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default.
-4. Later: PlayStation button icons (from the Xelu pack), full-screen 16:9 and native 960x544.
+4. Later: full-screen 16:9 and native 960x544.

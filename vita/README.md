@@ -3,8 +3,8 @@
 A PS Vita port of [teclilla18/sonic-riders-recomp](https://github.com/teclilla18/sonic-riders-recomp) (the static recompilation of
 Sonic Riders, GameCube, USA). It lives in this fork only; the original project doesn't ship or support it.
 
-**Status: in development, not playable yet.** The game's demo races run on the console with textures and colours, at about 75 % speed with
-the CPU at 500 MHz. No sound, controls or saves yet. State and next steps: [docs/notes/vita-state.md](../docs/notes/vita-state.md); design and
+**Status: in development.** A race can be played from the menus. The game's demo races run on the console with textures and colours, at about 75 % speed with
+the CPU at 500 MHz. Controls work; no sound yet, saves untested. State and next steps: [docs/notes/vita-state.md](../docs/notes/vita-state.md); design and
 measurements: [vita-research.md](../docs/notes/vita-research.md); dated sessions: [vita-history.md](../docs/notes/vita-history.md).
 
 ## What is where
