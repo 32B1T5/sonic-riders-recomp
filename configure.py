@@ -176,7 +176,7 @@ if args.trace_loads:
     inc += " -DPPC_TRACE_LOADS"
 # generated code: no FMA contraction (Gekko rounds the product of fmadds; ppc.h models it exactly)
 gen_flags = "-O%s -ffp-contract=off -fno-strict-aliasing -fwrapv -w" % args.gen_opt
-if args.target == "vita":
+if args.target == "vita" and not os.environ.get("RECOMP_PROFEXACT"):  # the profiler needs the marks
     gen_flags += " -DPPC_NO_ENTER"  # not in the PC test build: it moves when interrupts are taken, so RAM hashes differ
 
 def shader_key_files():

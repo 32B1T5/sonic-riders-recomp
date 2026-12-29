@@ -1,6 +1,8 @@
 /* The movie player's inner loops (CRI Sofdec, MPEG-1), native: vita/hle.txt. Every byte is what the game's code writes;
  * SR_MOVIECHECK=1 runs both and compares. A quantizer (GQR) set differently than the player does it: the game's code. */
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <threads.h>
 #include "runtime.h"
 #include "geostat.h"
 
@@ -26,7 +28,8 @@ static inline F4 hi_hi(F4 a, F4 b) { return vcombine_f32(vget_high_f32(a), vget_
 static inline F4 zip_lo(F4 a, F4 b) { return vzipq_f32(a, b).val[0]; }
 static inline F4 zip_hi(F4 a, F4 b) { return vzipq_f32(a, b).val[1]; }
 static inline F4 half_away(F4 a) {  /* a + (a >= 0 ? .5 : -.5) */
-    return vaddq_f32(a, vbslq_f32(vcgeq_f32(a, vdupq_n_f32(0)), vdupq_n_f32(.5f), vdupq_n_f32(-.5f)));
+    /* by the sign bit: the compiler makes four scalar compares of a float vcge, for the sake of denormals */
+    return vaddq_f32(a, vbslq_f32(vdupq_n_u32(0x80000000u), a, vdupq_n_f32(.5f)));
 }
 /* eight bytes minus a bias, as floats */
 static inline void ld_floats(const uint8_t* p, int bias, F4* a, F4* b) {
@@ -83,10 +86,12 @@ static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
 #endif
 
 /* --- SR_MOVIECHECK=1: what the native code wrote, against what the game's code writes after it --- */
-#define NCHK 5
+#define NCHK 7
 static struct { uint32_t ea, n, at; } g_wr[4096];
 static uint8_t g_wrb[1 << 21];
 static uint32_t g_nwr, g_wrn;
+static struct { uint32_t ea, n; uint8_t b[64]; } g_undo[4];  /* what the native code reads and changes: put back for the game's */
+static int g_nundo;
 static int checking(void) {
     static int on = -1;
     if (on < 0) on = getenv("SR_MOVIECHECK") && atoi(getenv("SR_MOVIECHECK"));
@@ -99,14 +104,22 @@ static void wrote(uint32_t ea, uint32_t n) {
     g_wr[g_nwr].ea = ea, g_wr[g_nwr].n = n, g_wr[g_nwr++].at = g_wrn;
     g_wrn += n;
 }
+static void undo(uint32_t ea, uint32_t n) {
+    if (!checking()) return;
+    g_undo[g_nundo].ea = ea, g_undo[g_nundo].n = n;
+    memcpy(g_undo[g_nundo++].b, ppc_ptr(ea), n);
+}
 static void run(Cpu* c, void (*native)(Cpu*), void (*orig)(Cpu*), int k, const char* name) {
     if (!checking()) { native(c); return; }
     static uint64_t calls[NCHK], bytes[NCHK], bad[NCHK];
     Cpu in = *c;
-    g_nwr = g_wrn = 0;
+    g_nwr = g_wrn = 0, g_nundo = 0;
     native(c);
+    uint32_t ret = c->r[3];
     *c = in;
+    while (g_nundo) g_nundo--, memcpy(ppc_ptr(g_undo[g_nundo].ea), g_undo[g_nundo].b, g_undo[g_nundo].n);
     orig(c);
+    if (k > 4 && ret != c->r[3] && bad[k]++ < 5) rt_log("[moviecheck] %s returns %08X, the game's code %08X", name, ret, c->r[3]);
     for (uint32_t i = 0; i < g_nwr; i++) {
         const uint8_t *a = g_wrb + g_wr[i].at, *b = ppc_ptr(g_wr[i].ea);
         for (uint32_t j = 0; j < g_wr[i].n; j++)
@@ -117,12 +130,135 @@ static void run(Cpu* c, void (*native)(Cpu*), void (*orig)(Cpu*), int k, const c
     if (!(++calls[k] & (k ? 0x3FFF : 0xFF))) rt_log("[moviecheck] %s: %llu calls, %llu bytes, %llu differ", name, (unsigned long long)calls[k],
                                                       (unsigned long long)bytes[k], (unsigned long long)bad[k]);
 }
+static uint32_t g_calls[NCHK];
 #define HLE(k, name, addr, cond)                                                                                   \
     void f_##addr##_orig(Cpu* c);                                                                                  \
     void hle_##name(Cpu* c) {                                                                                      \
+        g_ppc_cur_fn = 0x##addr##u;  /* for the profiler */                                                        \
+        g_calls[k]++;                                                                                              \
         if (cond) run(c, name, f_##addr##_orig, k, #name);                                                         \
         else f_##addr##_orig(c);                                                                                   \
     }
+
+/* --- a block's coefficients from the bit stream (MPEG-1, table B.14), times the quantizer and the transform's scale ---
+ * r3: the reader (+ 0 the current word, moved up by the bits used; + 4 the next word; + 8 bits used; + 0xC where to read on;
+ * + 0x10.. the tables of the codes longer than 8 bits; + 0x2C the zigzag order; + 0x34 the scale). r4: the block (+ 0 run,
+ * + 4 level, + 8 sign, + 0xC length of the last long code; + 0x10 first and + 0x14 last position; + 0x1C the coefficients;
+ * + 0x20 the matrix; + 0x24 the quantizer; + 0x28 where the last DC is; + 0x2C the DC table). */
+static inline uint32_t be32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+static inline void put32(uint8_t* p, uint32_t v) { v = __builtin_bswap32(v); memcpy(p, &v, 4); }
+/* the codes of up to 8 bits, the sign with them, by the next 8 bits; len 0: longer. skip: run + 1, 0 at the end of the block */
+static struct { uint8_t len, skip, level, neg; } g_code[256];
+static void code_table(void) {
+    static const struct { uint8_t len, bits, run, level; } k[] = {{2, 3, 0, 1}, {3, 3, 1, 1}, {4, 4, 0, 2}, {4, 5, 2, 1}, {5, 5, 0, 3},
+        {5, 7, 3, 1}, {5, 6, 4, 1}, {6, 6, 1, 2}, {6, 7, 5, 1}, {6, 5, 6, 1}, {6, 4, 7, 1}, {7, 6, 0, 4}, {7, 4, 2, 2}, {7, 7, 8, 1}, {7, 5, 9, 1}};
+    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++)
+        for (unsigned v = 0; v < 256; v++)
+            if (v >> (8 - k[i].len) == k[i].bits) {
+                g_code[v].len = k[i].len + 1, g_code[v].skip = k[i].run + 1, g_code[v].level = k[i].level;
+                g_code[v].neg = v >> (7 - k[i].len) & 1;
+            }
+    for (unsigned v = 0x80; v < 0xC0; v++) g_code[v].len = 2;  /* the end of the block */
+}
+typedef struct { uint32_t cur, next, pos; const uint8_t* p; } Bits;
+static inline uint32_t peek(const Bits* b) { return b->cur | b->next >> 1 >> (31 - b->pos); }
+static inline void skip(Bits* b, uint32_t n) {  /* n < 32 */
+    b->pos += n;
+    if (b->pos < 32) { b->cur <<= n; return; }
+    b->pos -= 32;
+    b->cur = b->next << b->pos;
+    b->next = be32(b->p);
+    b->p += 4;
+}
+/* a code longer than 8 bits, by the game's tables; its parts stay in the block as there */
+static __attribute__((noinline)) uint32_t long_code(const uint8_t* r, uint8_t* blk, uint32_t v) {
+    uint32_t top = v >> 24, len, run = 64, sign, tab, at;
+    int32_t level;
+    if (top >= 4) {
+        uint32_t e = ld32(be32(r + 0x10) + (top & 0x7F) * 4);
+        run = e & 255, level = (int8_t)(e >> 8), len = e >> 16;
+        if (run != 64) sign = v >> 1 >> (31 - len) & 1;
+        else {  /* escape: the run in 6 bits, the level in 8 or 16 */
+            run = v >> 20 & 63, level = (int8_t)(v >> 12), len = 20;
+            if (!(level & 127)) level = (int32_t)((uint32_t)level << 1 | (v >> 4 & 255)), len = 28;
+            sign = level < 0;
+            if (sign) level = -level;
+        }
+    } else {
+        if (top >= 2) len = 11, tab = 0x14, at = v >> 21 & 0x3FF;
+        else if (top) len = 13, tab = 0x18, at = v >> 19 & 0xFFF;
+        else if (v >> 23) len = 14, tab = 0x1C, at = v >> 18 & 0x1FFF;
+        else if (v >> 22) len = 15, tab = 0x20, at = v >> 17 & 31;
+        else if (v >> 21) len = 16, tab = 0x24, at = v >> 16 & 31;
+        else len = 17, tab = 0x28, at = v >> 15 & 31;
+        uint32_t e = ld16(be32(r + tab) + (at & ~1u));
+        run = e & 255, level = (int8_t)(e >> 8), sign = at & 1;
+    }
+    put32(blk, run), put32(blk + 4, (uint32_t)level), put32(blk + 8, sign), put32(blk + 12, len);
+    return len;
+}
+static inline void coefs(Cpu* c, int intra) {
+    if (!g_code[128].len) code_table();
+    uint8_t *r = ppc_ptr(c->r[3]), *blk = ppc_ptr(c->r[4]), *out = ppc_ptr(be32(blk + 0x1C));
+    undo(c->r[3], 16), undo(c->r[4], 0x18);
+    const uint8_t *zz = ppc_ptr(be32(r + 0x2C)), *scale = ppc_ptr(be32(r + 0x34)), *matrix = ppc_ptr(be32(blk + 0x20));
+    const uint32_t q = be32(blk + 0x24);
+    Bits b = {be32(r), be32(r + 4), be32(r + 8), ppc_ptr(be32(r + 12))};
+    int32_t i = 0;
+    uint32_t v = peek(&b);
+    if (intra) {
+        uint32_t e = ld8(be32(blk + 0x2C) + (v >> 22)), size = e >> 4, len = e & 15, dc = 0, last = be32(blk + 0x28);
+        undo(last, 4);
+        if (size) {
+            v <<= len, len += size;
+            dc = v >> (32 - size);
+            if (!(v >> 31)) dc -= (1u << size) - 1;
+        }
+        skip(&b, len);
+        dc += ld32(last);
+        st32(last, dc);
+        wrote(last, 4);
+        put32(out, f32_as_u32(u32_as_f32(ld32(0x800EB2D0u)) * (float)(int32_t)dc));
+        put32(blk + 0x10, 0);
+    } else {
+        memset(out, 0, 256);
+        uint32_t run = 0, level = 1, neg = v >> 30 & 1, len = 2;  /* first in a block, 1 is short for 11 */
+        if (!(v >> 31)) {  /* all others through the long codes' tables, as the game does */
+            len = long_code(r, blk, v);
+            run = be32(blk), level = be32(blk + 4), neg = be32(blk + 8);
+        } else put32(blk, 0), put32(blk + 4, 1), put32(blk + 8, neg), put32(blk + 12, 2);
+        skip(&b, len);
+        zz += run;
+        i = (int8_t)*zz;
+        put32(blk + 0x10, (uint32_t)i);
+        int32_t f = (((int32_t)((2 * level + 1) * q * matrix[i]) >> 4) - 1) | 1;
+        put32(out + 4 * i, f32_as_u32((float)(neg ? -f : f) * u32_as_f32(be32(scale + 4 * i))));
+    }
+    for (;;) {
+        v = peek(&b);
+        uint32_t level, neg, len = g_code[v >> 24].len;
+        if (len) {
+            skip(&b, len);
+            if (!g_code[v >> 24].skip) break;
+            zz += g_code[v >> 24].skip, level = g_code[v >> 24].level, neg = g_code[v >> 24].neg;
+        } else {
+            skip(&b, long_code(r, blk, v));
+            zz += be32(blk) + 1, level = be32(blk + 4), neg = be32(blk + 8);
+        }
+        i = (int8_t)*zz;
+        int32_t f = (((int32_t)((2 * level + !intra) * q * matrix[i]) >> 4) - 1) | 1;
+        put32(out + 4 * i, f32_as_u32((float)(neg ? -f : f) * u32_as_f32(be32(scale + 4 * i))));
+    }
+    put32(r, b.cur), put32(r + 4, b.next), put32(r + 8, b.pos), put32(r + 12, be32(r + 12) + (uint32_t)(b.p - (const uint8_t*)ppc_ptr(be32(r + 12))));
+    if ((uint32_t)i != be32(blk + 0x10)) i = -i;  /* 0 or more: the first coefficient only */
+    put32(blk + 0x14, (uint32_t)i);
+    wrote(c->r[3], 16), wrote(c->r[4], 0x18), wrote(be32(blk + 0x1C), 256);
+    c->r[3] = (uint32_t)i;
+}
+static void movie_coefs(Cpu* c) { coefs(c, 0); }
+static void movie_coefs_i(Cpu* c) { coefs(c, 1); }
+HLE(5, movie_coefs, 800B7934, !ld32(0x800EB2C0u) && !ld32(0x800EB2C4u))
+HLE(6, movie_coefs_i, 800BFFFC, 1)
 
 /* --- the inverse transform (AAN, floating point) --- */
 static inline void idct8(const F4* x, F4* o) {
@@ -220,37 +356,103 @@ static int movie_tables(void) {
     if (!same) rt_log("[movie] other colour tables: the game's own conversion is used");
     return same;
 }
-static void movie_rgba(Cpu* c) {
-    uint32_t s = c->r[3], w = ld32(s + 12) >> 2, cstep = ld32(s + 16) >> 1 << 1, d = c->r[4], dea = ld32(d);
-    const uint8_t *y = ppc_ptr(ld32(s)), *cb = ppc_ptr(ld32(s + 4)), *cr = ppc_ptr(ld32(s + 8));
-    uint32_t rows = ld32(d + 8) >> 2, dstep = (ld32(d + 12) >> 2) * 64;
-    for (uint32_t r = 0; r < rows; r++, y += 16 * w, cb += 2 * cstep, cr += 2 * cstep, dea += dstep) {
-        uint8_t* o = ppc_ptr(dea);
-        for (uint32_t x = 0; x < w; x += 2, o += 128) {  /* two tiles */
-            S8 R[2][2], G[2][2], B[2][2];                 /* [tile][upper or lower half] */
-            for (int h = 0; h < 2; h++) {                 /* two lines share their colour */
-                F4 u, v, none, l[2][2];                   /* l[line][tile] */
-                ld_floats(cb + 2 * x + cstep * h, 128, &u, &none), ld_floats(cr + 2 * x + cstep * h, 128, &v, &none);
-                for (int i = 0; i < 2; i++) {
-                    ld_floats(y + 4 * x + 4 * w * (2 * h + i), 16, &l[i][0], &l[i][1]);
-                    l[i][0] = MUL(l[i][0], 1.164f), l[i][1] = MUL(l[i][1], 1.164f);
-                }
-                F4 vr = MUL(v, 1.596f), g = ADD(MUL(v, -.813f), MUL(u, -.392f)), ub = MUL(u, 2.017f);
-                F4 vr2[2] = {zip_lo(vr, vr), zip_hi(vr, vr)}, g2[2] = {zip_lo(g, g), zip_hi(g, g)}, ub2[2] = {zip_lo(ub, ub), zip_hi(ub, ub)};
-                for (int t = 0; t < 2; t++) {
-                    R[t][h] = PACK16(TRUNC(ADD(l[0][t], vr2[t])), TRUNC(ADD(l[1][t], vr2[t])));
-                    G[t][h] = PACK16(TRUNC(ADD(l[0][t], g2[t])), TRUNC(ADD(l[1][t], g2[t])));
-                    B[t][h] = PACK16(TRUNC(ADD(l[0][t], ub2[t])), TRUNC(ADD(l[1][t], ub2[t])));
-                }
+typedef struct { const uint8_t *y, *cb, *cr; uint32_t w, cstep, dea, dstep, rows; } Picture;
+/* rows still free of the picture being converted; every core that has time takes the next one */
+static Picture g_pic;
+static _Atomic uint32_t g_row;
+static mtx_t g_lock;
+static cnd_t g_go, g_done;
+static uint32_t g_job, g_busy;  /* pictures so far; helpers at work (under g_lock) */
+static void rgba_row(const Picture* p, uint32_t r) {
+    const uint32_t w = p->w, cstep = p->cstep;
+    const uint8_t *y = p->y + 16 * w * r, *cb = p->cb + 2 * cstep * r, *cr = p->cr + 2 * cstep * r;
+    uint8_t* o = ppc_ptr(p->dea + p->dstep * r);
+    for (uint32_t x = 0; x < w; x += 2, o += 128) {  /* two tiles */
+        S8 R[2][2], G[2][2], B[2][2];                 /* [tile][upper or lower half] */
+        for (int h = 0; h < 2; h++) {                 /* two lines share their colour */
+            F4 u, v, none, l[2][2];                   /* l[line][tile] */
+            ld_floats(cb + 2 * x + cstep * h, 128, &u, &none), ld_floats(cr + 2 * x + cstep * h, 128, &v, &none);
+            for (int i = 0; i < 2; i++) {
+                ld_floats(y + 4 * x + 4 * w * (2 * h + i), 16, &l[i][0], &l[i][1]);
+                l[i][0] = MUL(l[i][0], 1.164f), l[i][1] = MUL(l[i][1], 1.164f);
             }
+            F4 vr = MUL(v, 1.596f), g = ADD(MUL(v, -.813f), MUL(u, -.392f)), ub = MUL(u, 2.017f);
+            F4 vr2[2] = {zip_lo(vr, vr), zip_hi(vr, vr)}, g2[2] = {zip_lo(g, g), zip_hi(g, g)}, ub2[2] = {zip_lo(ub, ub), zip_hi(ub, ub)};
             for (int t = 0; t < 2; t++) {
-                st_tile(o + 64 * t, ALL255, ALL255, R[t][0], R[t][1]);
-                st_tile(o + 64 * t + 32, G[t][0], G[t][1], B[t][0], B[t][1]);
+                R[t][h] = PACK16(TRUNC(ADD(l[0][t], vr2[t])), TRUNC(ADD(l[1][t], vr2[t])));
+                G[t][h] = PACK16(TRUNC(ADD(l[0][t], g2[t])), TRUNC(ADD(l[1][t], g2[t])));
+                B[t][h] = PACK16(TRUNC(ADD(l[0][t], ub2[t])), TRUNC(ADD(l[1][t], ub2[t])));
             }
         }
-        wrote(dea, 64 * w);
-        PPC_LOOP();
+        for (int t = 0; t < 2; t++) {
+            st_tile(o + 64 * t, ALL255, ALL255, R[t][0], R[t][1]);
+            st_tile(o + 64 * t + 32, G[t][0], G[t][1], B[t][0], B[t][1]);
+        }
     }
+}
+static int rgba_helper(void* core) {
+    rt_thread_pin((int)(intptr_t)core);
+    rt_thread_lower_priority();  /* the renderer, the GP thread and the mixer come first */
+    mtx_lock(&g_lock);
+    for (uint32_t seen = 0;;) {
+        while (seen == g_job) cnd_wait(&g_go, &g_lock);
+        seen = g_job;
+        g_busy++;
+        mtx_unlock(&g_lock);
+        for (uint32_t r; (r = atomic_fetch_add(&g_row, 1)) < g_pic.rows;) rgba_row(&g_pic, r);
+        mtx_lock(&g_lock);
+        if (!--g_busy) cnd_signal(&g_done);
+    }
+    return 0;
+}
+static void movie_rgba(Cpu* c) {
+    static int started, inside;  /* game thread only */
+    uint32_t s = c->r[3], d = c->r[4], mine = 0;
+    const Picture p = {ppc_ptr(ld32(s)), ppc_ptr(ld32(s + 4)), ppc_ptr(ld32(s + 8)), ld32(s + 12) >> 2, ld32(s + 16) >> 1 << 1,
+                       ld32(d), (ld32(d + 12) >> 2) * 64, ld32(d + 8) >> 2};
+    if (inside) {  /* another movie, begun while an interrupt holds up the first: alone */
+        for (uint32_t r = 0; r < p.rows; r++) { rgba_row(&p, r); PPC_LOOP(); }
+    } else {
+        inside = 1;
+        if (!started) {
+            started = 1;
+            mtx_init(&g_lock, mtx_plain), cnd_init(&g_go), cnd_init(&g_done);
+            for (intptr_t core = 1; core <= 2; core++) {
+#ifdef __vita__
+                void vita_thread_start_small(int (*fn)(void*), void* arg);
+                vita_thread_start_small(rgba_helper, (void*)core);
+#else
+                rt_thread_start(rgba_helper, (void*)core);
+#endif
+            }
+        }
+        mtx_lock(&g_lock);
+        while (g_busy) cnd_wait(&g_done, &g_lock);  /* one that woke up late for the last picture */
+        g_pic = p;
+        atomic_store(&g_row, 0);
+        g_job++;
+        cnd_broadcast(&g_go);
+        mtx_unlock(&g_lock);
+        for (uint32_t r; (r = atomic_fetch_add(&g_row, 1)) < p.rows; mine++) {
+            rgba_row(&p, r);
+            PPC_LOOP();
+            g_ppc_cur_fn = 0x800E0C8Cu;  /* the profiler: not the scheduler, if that was an interrupt */
+        }
+        mtx_lock(&g_lock);
+        while (g_busy) cnd_wait(&g_done, &g_lock);
+        mtx_unlock(&g_lock);
+        inside = 0;
+        for (; mine < p.rows; mine++) PPC_LOOP();  /* as often as without helpers: the same run again on the PC */
+    }
+    static uint64_t since;
+    uint64_t now = platform_now_ns();
+    if (now - since >= 10000000000ull) {
+        if (since) rt_log("[movie] in %u ms: %u pictures shown, blocks read %u (P, B) + %u (I), macroblocks transformed %u, put %u, predicted %u + %u",
+                          (unsigned)((now - since) / 1000000), g_calls[0], g_calls[5], g_calls[6], g_calls[1], g_calls[2], g_calls[3], g_calls[4]);
+        since = now;
+        memset(g_calls, 0, sizeof g_calls);
+    }
+    for (uint32_t r = 0; r < p.rows; r++) wrote(p.dea + p.dstep * r, 64 * p.w);
 }
 HLE(0, movie_rgba, 800E0C8C, !(ld32(c->r[3] + 12) >> 2 & 1) && movie_tables())
 

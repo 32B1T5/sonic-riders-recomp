@@ -52,14 +52,18 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
   (`SR_MOVIECHECK=1`: opening movie, the previews of Normal Race), half the processor time during the opening movie. On the Vita (2026-12-28): better, the
   opening reaches its end, but pictures are still skipped, there and in the menus (player's report, no numbers).
   Then a NEON path for the pictures' unpacking (`gx_texture.c`): colours right, still skipping. Measured there (500 MHz, log of 2026-12-29): only ~9 of the 24 pictures a second
-  reach the screen. The game's core has no idle time during the movie (0.6 ms per frame), so the player drops pictures: the decoding itself is too slow. **Open.**
+  reach the screen. The game's core has no idle time during the movie (0.6 ms per frame), so the player drops pictures: the decoding itself is too slow.
+  Then native bit stream reading, a transform without scalar compares and the colour conversion shared by the three cores: ~14 of 24 (500 MHz), 55-58 drawn frames a second. **Open.**
+  Other movies (opening story, tutorial, menu previews) have 30 pictures a second. Plan B: Sony's `SceAvPlayer` with movies converted to H.264 on each user's PC (not chosen: lossy, FFmpeg
+  in the setup, ~2 MB of memory free).
 - **Black sides** (`gxm_vita.c` present): cleared in every frame; PSVshell's counter stayed in the buffers. **Accepted** on the Vita (2026-12-29). Chosen: plain black, no picture.
 
 ## Next
 
 Order agreed with the user (2026-12-28): icons (done), videos, speed, sound.
 
-1. Videos: profile the opening on the Vita (`RECOMP_PROFEXACT=1` build, `SR_PROFILE=1`), then work on what it shows.
+1. Videos: profile the opening on the Vita again (`RECOMP_PROFEXACT=1` build, `SR_PROFILE=1`; `[movie]` lines count the calls), compare the bytes there (`SR_MOVIECHECK=1`: not done since the
+   conversion is shared), then work on the heaviest step. More work for the free cores (transform and block writers) only if the profile asks for it.
 2. Speed: ~1.4x to go in 1P. Hand-written versions of the heaviest drawing functions; the switches as the Vita default. With the next measuring round: the
    same program twice, for the spread between runs. Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
 3. Sound.

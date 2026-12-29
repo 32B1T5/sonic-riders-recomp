@@ -195,3 +195,13 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **On the Vita (2026-12-29, 500 MHz, log on):** sides clean, colours right, videos still skip (counter 40 to 60). `[gxm]`: 20-25 new pictures per 120 shown frames (2.4 s), so ~9 a second, not 24.
   `[perf]`: "no ready thread" 0.6 ms per frame (15-26 ms before the movie): the game's core is full. GP thread 3 ms, sending 1.4 ms, GPU 3 ms per frame: not the limit [confirmed].
   So the unpacking was not the main cause. Ruled out on the PC: the rhythm, and thread switches (~320 a second). Next: the Vita's own profile of the decoder.
+- **Vita profile of the opening** (500 MHz): the functions that call the bit stream readers 800B7934 / 800BFFFC and the transform hold ~60 % of the game's core. Per core: the game's 96 %,
+  the other two 20-30 % each. The first measuring build stopped at start (4 MB stack for the profiler thread, no memory left); measuring threads now have 256 KB.
+- **Native bit stream readers** (MPEG-1 table B.14; codes over 8 bits through the game's own tables): 8.1 million blocks on the PC and 0.8 million on the Vita, no byte differs [confirmed].
+  On the Vita ~9 -> ~11 pictures a second.
+- **Scalar code in the transform:** GCC 15 turns a float `vcgeq_f32` into four scalar compares (denormals), eight per pair of rows. The rounding now copies the sign bit instead.
+- **Colour conversion on three cores:** `800E0C8C` runs once per picture and its rows are independent; two helpers (cores 1 and 2, 64 KB stacks, lowered priority) take rows next to the game thread.
+  The Vita's profile charged it to 80010650: it is interrupted midway and the time after that goes to the scheduler [likely].
+- Both on the PC: 0 bytes differ, 74 captures as the reference. On the Vita: ~11 -> ~14 pictures a second, 48 -> 57 drawn frames, the player saw it better. Less than hoped, and the game's core is
+  still full. Not compared byte by byte on the Vita yet. Next profile not run: the console was asleep.
+- `configure.py`: a Vita build with `RECOMP_PROFEXACT=1` keeps the function entry marks, else small functions are charged to their callers.

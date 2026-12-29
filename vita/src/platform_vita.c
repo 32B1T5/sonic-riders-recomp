@@ -327,23 +327,26 @@ static void* trampoline(void* p) {
     s.fn(s.arg);
     return NULL;
 }
-void rt_thread_start(int (*fn)(void*), void* arg) {
+static void thread_start(int (*fn)(void*), void* arg, size_t stack) {
     Start* s = malloc(sizeof *s);
     s->fn = fn;
     s->arg = arg;
     pthread_attr_t a;
     pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, 4 << 20);
+    pthread_attr_setstacksize(&a, stack);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);  /* nobody joins them: the stack goes back when one ends */
     pthread_t t;
     int rc = pthread_create(&t, &a, trampoline, s);
-    if (rc) {
-        SceKernelFreeMemorySizeInfo m = {.size = sizeof m};
-        sceKernelGetFreeMemorySize(&m);
-        rt_fatal("cannot create a thread (%d; %d KB of memory free)", rc, m.size_user >> 10);
-    }
+    SceKernelFreeMemorySizeInfo m = {.size = sizeof m};
+    sceKernelGetFreeMemorySize(&m);
+    if (rc) rt_fatal("cannot create a thread (%d; %d KB of memory free)", rc, m.size_user >> 10);
+    rt_log("[vita] thread %p, %d KB stack: %d KB of memory free", (void*)fn, (int)(stack >> 10), m.size_user >> 10);
     pthread_attr_destroy(&a);
 }
+void rt_thread_start(int (*fn)(void*), void* arg) { thread_start(fn, arg, 4 << 20); }
+/* the measuring threads: the game leaves only a few MB free (a 4 MB stack for the profiler stopped it from starting) */
+#define SMALL_STACK (256 << 10)
+void vita_thread_start_small(int (*fn)(void*), void* arg) { thread_start(fn, arg, 64 << 10); }
 
 static void change_priority(int delta) {
     int prio = sceKernelGetThreadCurrentPriority();
@@ -544,11 +547,11 @@ static int gpprof_thread(void* arg) {
 }
 
 void profile_start(void) {
-    rt_thread_start(stall_thread, NULL);
-    if (getenv("SR_GPPROF")) rt_thread_start(gpprof_thread, NULL);
+    thread_start(stall_thread, NULL, SMALL_STACK);
+    if (getenv("SR_GPPROF")) thread_start(gpprof_thread, NULL, SMALL_STACK);
     if (!getenv("SR_PROFILE")) return;
     rt_log("[profile] sampling the game thread every 1 ms (SR_PROFILE)");
-    rt_thread_start(prof_thread, NULL);
+    thread_start(prof_thread, NULL, SMALL_STACK);
 }
 void profile_dump(void) {}
 void platform_sample_threads(void) {}
