@@ -266,3 +266,6 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   game's 32 kHz without resampling. It starts with 32 ms collected, plays silence when the queue runs dry, and the log counts dry runs and dropped blocks every 10 s. Tested on the PC only: the queue
   against a simulated port (order kept, stalls, full queue), and the mixer's output in the opening is real stereo sound (peak half of full scale). Builds for the Vita; not run there [uncertain].
   In the earlier race runs the mixer kept 200 blocks a second at 90 % game speed, so the music should keep its pitch and tempo [likely].
+- **Sound on the console, one run** (500 MHz, Auto, normal clock): port opened, 0 blocks dropped, the queue ran dry 8 times in 190 s (4 in the first 40 s; each time at least 32 ms are collected again
+  before playing). Races 58.2 / 55.5 steps/s (1P / 2P, 97 / 92 %), drawn steps 25.3 / 26.3 ms: no slower than without sound, the difference is within the spread between runs [confirmed]. How it sounds
+  is not judged yet; if the gaps are heard, collect more before playing.
