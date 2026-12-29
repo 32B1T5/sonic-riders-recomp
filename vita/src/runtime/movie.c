@@ -93,7 +93,7 @@ static inline void st_tile(uint8_t* p, S8 a0, S8 a1, S8 b0, S8 b1) {
 #endif
 
 /* --- SR_MOVIECHECK=1: what the native code wrote, against what the game's code writes after it --- */
-#define NCHK 8
+#define NCHK 16
 #include "hle_check.h"
 static uint32_t g_calls[NCHK];
 static void mb_give_back(void);
@@ -485,6 +485,38 @@ void hle_movie_mb(Cpu* c) {
     }
     mb_end(c, s, coded, lr);
 }
+
+/* --- a macroblock's prediction out of an earlier picture: r3 + 24 where to, + 32 the picture's line length, + 36 the source, + 40 the line below it.
+ * 16x16 for Y (four blocks of 8x8, one after the other), 8x8 for Cb and Cr; as it is, or half a pixel to the right, down, or both --- */
+static inline void px8(uint8_t* o, const uint8_t* a, const uint8_t* b, int half) {
+#ifdef __ARM_NEON
+    uint8x8_t v = vld1_u8(a);
+    if (half == 1) v = vrhadd_u8(v, vld1_u8(a + 1));
+    if (half == 2) v = vrhadd_u8(v, vld1_u8(b));
+    if (half == 3) v = vrshrn_n_u16(vaddq_u16(vaddl_u8(v, vld1_u8(a + 1)), vaddl_u8(vld1_u8(b), vld1_u8(b + 1))), 2);
+    vst1_u8(o, v);
+#else
+    for (int i = 0; i < 8; i++)
+        o[i] = (uint8_t)(half == 0 ? a[i] : half == 1 ? (a[i] + a[i + 1] + 1) >> 1 : half == 2 ? (a[i] + b[i] + 1) >> 1 : (a[i] + a[i + 1] + b[i] + b[i + 1] + 2) >> 2);
+#endif
+}
+static inline void fetch(Cpu* c, uint32_t n, int half) {
+    const uint32_t s = c->r[3], to = ld32(s + 24), w = ld32(s + 32);
+    const uint8_t *a = ppc_ptr(ld32(s + 36)), *b = half & 2 ? ppc_ptr(ld32(s + 40)) : a;
+    uint8_t* o = ppc_ptr(to);
+    for (uint32_t y = 0; y < n; y++, a += w, b += w)
+        for (uint32_t x = 0; x < n; x += 8) px8(o + (y >> 3) * 128 + x * 8 + (y & 7) * 8, a + x, b + x, half);
+    wrote(to, n * n);
+}
+#define FETCH(k, name, addr, n, half) static void name(Cpu* c) { fetch(c, n, half); } HLE(k, name, addr, 1)
+FETCH(8, movie_y, 800B7280, 16, 0)
+FETCH(9, movie_y_h, 800B6950, 16, 1)
+FETCH(10, movie_y_v, 800B6DC0, 16, 2)
+FETCH(11, movie_y_hv, 800B6724, 16, 3)
+FETCH(12, movie_c, 800B1CB4, 8, 0)
+FETCH(13, movie_c_h, 800B1598, 8, 1)
+FETCH(14, movie_c_v, 800B1984, 8, 2)
+FETCH(15, movie_c_hv, 800B1468, 8, 3)
 
 /* --- blocks into the picture: r4 + 4: address and line length of each of the six. The game also clears the cache line it
  * writes to; the blocks beside it are written after that, so it makes no difference to the picture. --- */

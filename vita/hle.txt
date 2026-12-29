@@ -8,6 +8,14 @@
 800AEE00 movie_picture  # the game's own, then waits for the blocks other cores still write
 800AC150 movie_mb_i     # an I macroblock: clears the coefficients, reads six blocks, transforms them
 800AC0A4 movie_mb       # the others: reads the blocks in use, transforms them
+800B7280 movie_y        # a macroblock's Y out of an earlier picture
+800B6950 movie_y_h      # half a pixel to the right
+800B6DC0 movie_y_v      # half a pixel down
+800B6724 movie_y_hv     # both
+800B1CB4 movie_c        # the same for Cb or Cr
+800B1598 movie_c_h
+800B1984 movie_c_v
+800B1468 movie_c_hv
 800A98D8 movie_idct     # the inverse transform of a macroblock's six 8x8 blocks
 800B63AC movie_put      # six blocks: the residue alone
 800B5D50 movie_pred     # prediction (+ residue)

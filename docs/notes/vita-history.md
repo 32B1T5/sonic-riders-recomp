@@ -277,7 +277,7 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
 - **The disc's 11 movies** (MPEG-1): the title's opening (TITLE_G) is the only one with 24 pictures a second; OPENING, STORY, ENDING (640x480), TUTO_G_E (640x448) and the six menu previews (320x240) have
   29.97. All carry 20-29 KB a picture, the small previews too, so the bit stream costs a preview as much as a full picture and only the pixel work is a quarter [confirmed].
 - **Every picture is one slice:** slices cannot be shared between the cores [confirmed].
-- **What is left in translated code:** two long macroblock loops with everything inlined, 800B6698-800B78E0 (~1,200 instructions) and 800B10F0-800B2104 (~900), and the picture's loop 800ACAAC (399): 18.4 % of
+- **What is left in translated code:** two long ranges (taken for macroblock loops; they are the block copies below), 800B6698-800B78E0 (~1,200 instructions) and 800B10F0-800B2104 (~900), and the picture's loop 800ACAAC (399): 18.4 % of
   the samples in the last movie profile; coefficients 21.5 %, colours 7.9 %. Native loops could save a good part of the 18 % [likely].
 - The previews, story and tutorial have not been measured on the Vita since the decoder became native; that comes before rewriting the loops. A scripted route would touch the player's saved game.
 - **On the Vita** (500 MHz, one run each, scripted buttons, a separate card file; pictures shown a second): Story Mode's preview 30.0 of 30, the title's opening 21-23 of 24, the story's opening 23.9-25.1 of 30,
@@ -287,3 +287,8 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   captures as before [confirmed].
 - **The tutorial on the Vita with it** (500 MHz, one run each): 16.5-22.4 -> 22.8-25.6 of 30 pictures a second, 19.2 -> 24.1 on average over the same eight stretches [confirmed]. The game's core is still full. The
   sound's queue ran dry 39 times in that run, 23 before; most of it while a video plays.
+- **The block copies natively:** the two long ranges are eight functions that take a macroblock's prediction out of an earlier picture: Y 16x16 (800B7280 as it is, 800B6950 half a pixel right, 800B6DC0 down,
+  800B6724 both) and Cb / Cr 8x8 (800B1CB4, 800B1598, 800B1984, 800B1468), each written out once per alignment of the source. One routine with vector averages now (`fetch`). 0 bytes differ on the PC
+  (over 10 million calls) and on the Vita (its NEON code, 13 reported functions of the player); demo route as before, RAM now differs from the reference in 2 steps, 35 before [confirmed].
+- **Gain on the Vita: ~4.5 %** (500 MHz, one run each): story's opening 24.1 -> 25.1 of 30 on average, tutorial 24.1 -> 25.1, title's opening 21.5-22.8 -> 22.4-23.7 of 24 [likely; close to the spread]. Much
+  less than their 18 % in the profile, which was older and charges time to the last function entered. Take a new exact profile before the next step.

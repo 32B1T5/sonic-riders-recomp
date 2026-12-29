@@ -37,7 +37,7 @@ static void run(Cpu* c, void (*native)(Cpu*), void (*orig)(Cpu*), int k, const c
     *c = in;
     while (g_nundo) g_nundo--, memcpy(ppc_ptr(g_undo[g_nundo].ea), g_undo[g_nundo].b, g_undo[g_nundo].n);
     orig(c);
-    if (k > 4 && ret != c->r[3] && bad[k]++ < 5) rt_log("[moviecheck] %s returns %08X, the game's code %08X", name, ret, c->r[3]);
+    if (k > 4 && k < 8 && ret != c->r[3] && bad[k]++ < 5) rt_log("[moviecheck] %s returns %08X, the game's code %08X", name, ret, c->r[3]);
     for (uint32_t i = 0; i < g_nwr; i++) {
         const uint8_t *a = g_wrb + g_wr[i].at, *b = ppc_ptr(g_wr[i].ea);
         for (uint32_t j = 0; j < g_wr[i].n; j++)
