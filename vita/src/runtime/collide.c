@@ -211,15 +211,65 @@ static void bend(Cpu* c) {
     f_80009804(c);
 }
 
+static float root(Cpu* c, float n) {
+    float half = ldf(c->r[2] - 0x77C0), three = ldf(c->r[2] - 0x77BC);
+    if (n == 0) return n;
+    double e = ppc_frsqrte(n);
+    return n * ((float)-((double)(float)(e * round25(e)) * n - three) * (float)(e * half));
+}
+static float length(Cpu* c, V3 d) { return root(c, madd(d.x, d.x, d.y * d.y) + d.z * d.z); }
 /* 8004D048: how far apart two points are */
-void hle_distance(Cpu* c) {
-    V3 d = sub(ldv(c->r[3]), ldv(c->r[4]));
-    float half = ldf(c->r[2] - 0x77C0), three = ldf(c->r[2] - 0x77BC), n = madd(d.x, d.x, d.y * d.y) + d.z * d.z;
-    if (n != 0) {
-        double e = ppc_frsqrte(n);
-        n *= (float)-((double)(float)(e * round25(e)) * n - three) * (float)(e * half);
+void hle_distance(Cpu* c) { c->f[1].ps0 = c->f[1].ps1 = length(c, sub(ldv(c->r[3]), ldv(c->r[4]))); }
+
+/* 818508A4: do two moving balls meet? r3 to r4 and r5 to r6: their paths, f1 and f3: their sizes, r10: options (8: they may start touching). Nearly
+ * every pair passes wide of the other: that is told here, all else by the game's code. */
+void f_818508A4_orig(Cpu* c);
+void hle_balls_meet(Cpu* c) {
+    if (!(c->r[10] & 0x10)) {
+        V3 A = ldv(c->r[3]), C = ldv(c->r[5]), v = sub(sub(ldv(c->r[4]), A), sub(ldv(c->r[6]), C)), s = sub(A, C);
+        float size = (float)(c->f[1].ps0 + c->f[3].ps0), vv = dot(v, v), sv = dot(s, v), gap = (float)-((double)size * size - (s.x * s.x + s.y * s.y + s.z * s.z));
+        if ((vv == 0 || msub(sv, sv, vv * gap) < 0) && !(c->r[10] & 8 && root(c, madd(s.z, s.z, s.x * s.x) + s.y * s.y) <= size)) { c->r[3] = 0; return; }
     }
-    c->f[1].ps0 = c->f[1].ps1 = n;
+    f_818508A4_orig(c);
+}
+
+/* 800664FC: is a ball (r3: centre, size) within a stretch's size (r4: its two ends, size) of it? */
+static inline int near_stretch(V3 p, float size, V3 a, V3 b, float width, float zero, float one) {
+    V3 q = sub(p, a), d = sub(b, a);
+    float t = dot(q, d) / dot(d, d), r = size + width, n;
+    if (t < zero) n = dot(q, q);
+    else if (t > one) { V3 e = sub(d, q); n = dot(e, e); }
+    else { V3 e = {msub(t, d.x, q.x), msub(t, d.y, q.y), msub(t, d.z, q.z)}; n = dot(e, e); }
+    return n <= r * r;
+}
+/* 8189E70C: which stretch of a path is nearest. r3: + 0x12 the stretch (+ 0x14: the one before), r4: the path (+ 8 points, + 0xC stretches of 0x30
+ * bytes: two points' numbers, + 8 the width; + 0x20 how many), r5: the place */
+void f_81854EC8(Cpu* c);
+void hle_nearest_stretch(Cpu* c) {
+    const uint32_t who = c->r[3], path = c->r[4], at = c->r[5], sp = c->r[1], lr = c->lr, was = ld16k(who + 0x12), points = ld32k(path + 8), list = ld32k(path + 0xC);
+    const float size = ldf(0x819C7674u), zero = ldf(c->r[2] - 0x75F0), one = ldf(c->r[2] - 0x75EC);
+    const V3 p = ldv(at);
+    float best = ldf(0x8021BAA8u);
+    int32_t i = (int32_t)ld32k(path + 0x20) - 1;
+    c->r[1] = sp - 0x90;
+    st32k(c->r[1], sp);
+    do {
+        uint32_t e = list + (uint32_t)i * 0x30, pa = points + ld16k(e) * 12, pb = points + ld16k(e + 2) * 12;
+        V3 a = ldv(pa), b = ldv(pb);
+        if (near_stretch(p, size, a, b, ldf(e + 8), zero, one)) {
+            stv(sp - 0x50, a), stv(sp - 0x44, b);
+            c->r[3] = at, c->r[4] = sp - 0x50, c->r[5] = 0, c->r[6] = sp - 0x88, f_81854EC8(c);
+            float far = length(c, sub(ldv(sp - 0x88), p));
+            if (far < best) {
+                V3 q = sub(a, p), d = sub(b, a);
+                float t = madd(-d.z, q.z, madd(-d.x, q.x, -d.y * q.y)) / dot(d, d);
+                if (t <= ldf(0x819C7668u)) best = far, st16k(who + 0x12, (uint16_t)i);
+            }
+        }
+        PPC_LOOP();
+    } while (i-- > 0);
+    c->r[1] = sp, c->lr = lr;
+    if (was != ld16k(who + 0x12)) st16k(who + 0x14, (uint16_t)was);
 }
 
 void f_8005E77C_orig(Cpu* c);

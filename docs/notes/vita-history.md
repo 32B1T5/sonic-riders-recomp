@@ -231,3 +231,9 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   The checks before that (Vita run 89 too) did not cover it; the RAM comparison on the PC did.
 - **On the Vita** (500 MHz, Auto, one run each; the first two functions only): 1P 49.9 -> 52.1 steps/s, 2P 51.2 -> 51.5; undrawn step 13.1 -> 12.4 and 12.1 -> 11.9 ms. Within the spread of
   repeated runs (up to ~3 steps/s), so the gain is [likely], and small. Run 89: 0 bytes differ on the Vita.
+- **Then the other three on the Vita, and two more functions:** 8189E70C (nearest stretch of the path, with 800664FC inside) and 818508A4 (two moving balls: only the early "far apart" answer is
+  native, 153 of 154 calls). RAM as the reference in every step on the PC [confirmed]. Runs of the same program (500 MHz, Auto, steps/s, 1P / 2P): five functions 53.5 / 50.4 and 53.8 / 53.0
+  (byte check there: 0 differ), seven 56.2 / 53.2 and 50.8 / 54.4.
+- **Why runs differ:** the demo race is not the same race each time (317 to 513 draws a frame at the same point of the 1P one), so all these speeds are approximate. `SR_DETCLOCK=1` gives the same race.
+- **`SR_DET_SKIP=1` with `SR_DETCLOCK=1` freezes offline** at the third step (Vita and PC): the game's 30 fps mode waits for two retraces, the fixed clock hands out one per frame end. Without it the game runs [confirmed on the PC].
+- **Kept by the user (2026-12-29):** smoothness before speed: Auto still draws at least one step in three.
