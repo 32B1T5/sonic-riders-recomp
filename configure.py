@@ -378,7 +378,7 @@ with open(os.path.join(ROOT, "build.ninja"), "w") as f:
         n.variable("cflags", "-std=gnu11 -g %s %s" % (arch, vinc))
         n.variable("cxxflags", "-std=gnu++20 -g %s %s -fno-rtti -fno-exceptions" % (arch, vinc))
         # -Wl,-q keeps the relocations vita-elf-create needs
-        n.variable("ldflags", "-g %s -Wl,-q -Wl,--gc-sections -Wl,-Map,%s/sonicriders.map -lkubridge_stub -lScePower_stub -lSceDisplay_stub -lSceGxm_stub -lSceShaccCg_stub_weak "
+        n.variable("ldflags", "-g %s -Wl,-q -Wl,--gc-sections -Wl,-Map,%s/sonicriders.map -lkubridge_stub -lScePower_stub -lSceDisplay_stub -lSceCtrl_stub -lSceGxm_stub -lSceShaccCg_stub_weak "
                    "-lSceRtc_stub -lSceKernelDmacMgr_stub -lSceNet_stub -lSceNetCtl_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceKernelThreadMgr_stub "
                    "-lpthread -lm" % (arch, OUT))
         exe = OUT + "/sonicriders.elf"
