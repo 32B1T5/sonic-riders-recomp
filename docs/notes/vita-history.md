@@ -247,3 +247,6 @@ Legend: **[confirmed]** = verified directly; **[likely]** = strong evidence, not
   (4.07 ms a frame in one stretch), in normal play on another core; it is not in the profiles without the fixed clock [confirmed]. So the times above are too high by the mixing; their differences stand, as every
   version carried it. Without sound and idle, 1P: GX FIFO ~9 % (20 thousand stores a frame), 800630F4 3.7, 8184EDC0 3.5, 8003505C 3.4, the rest below 2.5 each.
 - **The link failed for the profile build** ("Cannot allocate 2788 bytes for SCE data at end of segment 0"): the code ended 1,428 bytes before the data, chance alone. `__sce_headroom` now keeps 64 KB free there.
+- **GX FIFO, two changes tried and taken out again** (same race, 1P / 2P, 23.00 / 25.32 ms before, one run each): a ring of 512 KB instead of 16 MB with the next lines loaded early 23.00 / 25.40; the ring's
+  counter moved for the GP thread every 256 bytes instead of every 32 23.43 / 25.81. Alone, in a timing loop on the Vita, a 32-byte burst costs 0.41 us in the ring (0.11 with the counter moved every 8th) and
+  0.05 for the copy in RAM, a barrier 0.03 [confirmed]; why the race got slower is open [uncertain: the GP thread may sleep more and finish later]. Publishing the flushed pages is not it: once in 500-800 bursts (PC).

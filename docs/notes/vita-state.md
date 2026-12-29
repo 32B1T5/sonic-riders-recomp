@@ -68,8 +68,8 @@ variables: [debug-variables.md](debug-variables.md). Everything that is not the 
 
 Order agreed with the user (2026-12-28): icons (done), videos (good enough for now), speed, sound.
 
-1. Speed: 13-14 % short on average, more in the heavy stretches. Rank functions with the exact profile only (`RECOMP_PROFEXACT=1`). Next: the GX FIFO
-   stores (~9 % of a drawn step). Compare versions with `SR_DETCLOCK=1`, without `SR_DET_SKIP` (freezes). Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
+1. Speed: 13-14 % short on average, more in the heavy stretches. Rank functions with the exact profile only (`RECOMP_PROFEXACT=1`). The GX FIFO stores
+   (~9 % of a drawn step) were tried twice without a gain (vita-history.md). Next: the game's drawing code (80030694-80034370, 8003505C). Compare versions with `SR_DETCLOCK=1`, without `SR_DET_SKIP` (freezes). Rest of stage 7: copies of the picture (speed blur), exact scissor, HUD.
 2. Sound.
 3. Later, if needed, the videos: the heavy scenes of the opening (21.6 of 24), the menu previews, and the story and tutorial movies (full size, 30 pictures a second; not measured). The game's core is
    still full: bit stream reading 21 %, colours 8 %.
